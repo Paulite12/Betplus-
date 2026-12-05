@@ -1,0 +1,8 @@
+{
+  "name": "Remix BetPulse AI",
+  "description": "An automated platform that aggregates, analyzes, and publishes daily sports betting predictions from multiple expert data sources.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
