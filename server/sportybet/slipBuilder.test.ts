@@ -236,6 +236,157 @@ test('mapPredictionToSportyBetMarket maps exact markets and flags suspended/unav
   assert.equal(htRes.status, 'VERIFIED');
   assert.equal(htRes.marketId, '60');
   assert.equal(htRes.odds, 2.1);
+
+  // Tennis Set Betting (192/193), Ice Hockey (406/412), Volleyball (186/237)
+  const tennisSetEv: SportyBetRawEvent = {
+    eventId: 'sr:match:700',
+    estimateStartTime: Date.UTC(2026, 11, 3, 15, 0, 0),
+    status: 0,
+    homeTeamName: 'Ruusuvuori E.',
+    awayTeamName: 'Martinez P.',
+    markets: [
+      {
+        id: '192',
+        desc: 'Home to win a set',
+        status: 0,
+        outcomes: [
+          { id: '74', desc: 'Yes', odds: '1.30', isActive: 1 },
+          { id: '76', desc: 'No', odds: '3.25', isActive: 1 },
+        ],
+      },
+    ],
+  };
+  const setBetRes = mapPredictionToSportyBetMarket(
+    makePrediction({
+      sport: 'Tennis',
+      homeTeam: 'Ruusuvuori E.',
+      awayTeam: 'Martinez P.',
+      market: 'Set Betting',
+      ourSelection: 'Ruusuvuori E. to Win a Set',
+      odds: 1.3,
+    }),
+    tennisSetEv
+  );
+  assert.equal(setBetRes.status, 'VERIFIED');
+  assert.equal(setBetRes.marketId, '192');
+  assert.equal(setBetRes.outcomeId, '74');
+  assert.equal(setBetRes.odds, 1.3);
+
+  const hockeyEv: SportyBetRawEvent = {
+    eventId: 'sr:match:701',
+    estimateStartTime: Date.UTC(2026, 11, 3, 18, 0, 0),
+    status: 0,
+    homeTeamName: 'Tappara',
+    awayTeamName: 'SaiPa',
+    markets: [
+      {
+        id: '406',
+        desc: 'Winner (incl. overtime and penalties)',
+        status: 0,
+        outcomes: [
+          { id: '4', desc: 'Home', odds: '1.42', isActive: 1 },
+          { id: '5', desc: 'Away', odds: '2.75', isActive: 1 },
+        ],
+      },
+      {
+        id: '412',
+        desc: 'Total (incl. overtime and penalties)',
+        specifier: 'total=5.5',
+        status: 0,
+        outcomes: [
+          { id: '12', desc: 'Over 5.5', odds: '1.85', isActive: 1 },
+          { id: '13', desc: 'Under 5.5', odds: '1.90', isActive: 1 },
+        ],
+      },
+    ],
+  };
+  const hockeyWin = mapPredictionToSportyBetMarket(
+    makePrediction({
+      sport: 'Ice Hockey',
+      homeTeam: 'Tappara',
+      awayTeam: 'SaiPa',
+      market: 'Match Winner',
+      ourSelection: 'Tappara Win (1)',
+      odds: 1.42,
+    }),
+    hockeyEv
+  );
+  assert.equal(hockeyWin.status, 'VERIFIED');
+  assert.equal(hockeyWin.marketId, '406');
+  assert.equal(hockeyWin.odds, 1.42);
+
+  const hockeyOu = mapPredictionToSportyBetMarket(
+    makePrediction({
+      sport: 'Ice Hockey',
+      homeTeam: 'Tappara',
+      awayTeam: 'SaiPa',
+      market: 'Over 5.5 Goals',
+      ourSelection: 'Over 5.5 Goals',
+      odds: 1.85,
+    }),
+    hockeyEv
+  );
+  assert.equal(hockeyOu.status, 'VERIFIED');
+  assert.equal(hockeyOu.marketId, '412');
+  assert.equal(hockeyOu.odds, 1.85);
+
+  const volleyEv: SportyBetRawEvent = {
+    eventId: 'sr:match:702',
+    estimateStartTime: Date.UTC(2026, 11, 3, 19, 0, 0),
+    status: 0,
+    homeTeamName: 'Perugia',
+    awayTeamName: 'Modena',
+    markets: [
+      {
+        id: '186',
+        desc: 'Winner',
+        status: 0,
+        outcomes: [
+          { id: '4', desc: 'Home', odds: '1.22', isActive: 1 },
+          { id: '5', desc: 'Away', odds: '3.90', isActive: 1 },
+        ],
+      },
+      {
+        id: '237',
+        desc: 'Point handicap',
+        specifier: 'hcp=-12.5',
+        status: 0,
+        outcomes: [
+          { id: '1714', desc: 'Home (-12.5)', odds: '1.85', isActive: 1 },
+          { id: '1715', desc: 'Away (+12.5)', odds: '1.85', isActive: 1 },
+        ],
+      },
+    ],
+  };
+  const volleyWin = mapPredictionToSportyBetMarket(
+    makePrediction({
+      sport: 'Volleyball',
+      homeTeam: 'Perugia',
+      awayTeam: 'Modena',
+      market: 'Match Winner',
+      ourSelection: 'Perugia Win (1)',
+      odds: 1.22,
+    }),
+    volleyEv
+  );
+  assert.equal(volleyWin.status, 'VERIFIED');
+  assert.equal(volleyWin.marketId, '186');
+  assert.equal(volleyWin.odds, 1.22);
+
+  const volleyHcp = mapPredictionToSportyBetMarket(
+    makePrediction({
+      sport: 'Volleyball',
+      homeTeam: 'Perugia',
+      awayTeam: 'Modena',
+      market: 'Handicap',
+      ourSelection: 'Modena +12.5',
+      odds: 1.85,
+    }),
+    volleyEv
+  );
+  assert.equal(volleyHcp.status, 'VERIFIED');
+  assert.equal(volleyHcp.marketId, '237');
+  assert.equal(volleyHcp.odds, 1.85);
 });
 
 test('calculateAccumulatorProbability multiplies independent probabilities and penalizes correlation', () => {
@@ -254,7 +405,7 @@ test('calculateAccumulatorProbability multiplies independent probabilities and p
   assert.ok(sameFixture.probability < 0.42);
 });
 
-test('buildAllFiveSlips allows VERY STRONG, STRONG, and justified MODERATE only, prioritizes stronger picks, and excludes HIGH RISK and REJECTED', () => {
+test('buildAllFiveSlips allows VERY STRONG predictions only and strictly excludes STRONG, MODERATE, HIGH RISK, and REJECTED', () => {
   const mkCandidate = (
     idx: number,
     sport: string,
@@ -295,15 +446,14 @@ test('buildAllFiveSlips allows VERY STRONG, STRONG, and justified MODERATE only,
   });
 
   const pool: MatchedCandidate[] = [
-    mkCandidate(1, 'Football', 1.42, 0.81, 'VERY STRONG', 'PUBLISHED'),
-    mkCandidate(2, 'Basketball', 1.41, 0.79, 'VERY STRONG', 'PUBLISHED'),
-    mkCandidate(3, 'Tennis', 1.55, 0.72, 'STRONG', 'PUBLISHED'),
-    mkCandidate(4, 'Ice Hockey', 1.65, 0.68, 'STRONG', 'PUBLISHED'),
-    // Justified MODERATE (p=0.60, odds=1.70 -> EV=+2%)
-    mkCandidate(5, 'Handball', 1.7, 0.6, 'MODERATE', 'PUBLISHED'),
-    // Unjustified MODERATE (p=0.58, odds=1.25 -> EV=-27.5%) MUST be excluded by live-odds EV guard
-    mkCandidate(6, 'Football', 1.25, 0.58, 'MODERATE', 'PUBLISHED'),
-    // HIGH RISK & REJECTED MUST NEVER enter any SportyBet Desk section
+    mkCandidate(1, 'Football', 1.42, 0.84, 'VERY STRONG', 'PUBLISHED'),
+    mkCandidate(2, 'Basketball', 1.41, 0.82, 'VERY STRONG', 'PUBLISHED'),
+    mkCandidate(3, 'Tennis', 1.55, 0.81, 'VERY STRONG', 'PUBLISHED'),
+    mkCandidate(4, 'Ice Hockey', 1.65, 0.8, 'VERY STRONG', 'PUBLISHED'),
+    mkCandidate(5, 'Handball', 1.7, 0.79, 'VERY STRONG', 'PUBLISHED'),
+    // STRONG, MODERATE, HIGH RISK & REJECTED MUST NEVER enter any SportyBet Desk section
+    mkCandidate(6, 'Football', 1.55, 0.72, 'STRONG', 'PUBLISHED'),
+    mkCandidate(12, 'Football', 1.6, 0.62, 'MODERATE', 'PUBLISHED'),
     mkCandidate(7, 'Football', 1.85, 0.54, 'HIGH RISK', 'RISKY'),
     mkCandidate(8, 'Football', 1.9, 0.35, 'REJECTED', 'REJECTED'),
     mkCandidate(9, 'Football', 1.5, 0.82, 'VERY STRONG', 'PUBLISHED', 'MARKET_UNAVAILABLE'),
@@ -331,13 +481,11 @@ test('buildAllFiveSlips allows VERY STRONG, STRONG, and justified MODERATE only,
   assert.equal(slips.length, 5);
   const twoOdds = slips.find((s) => s.category === 'TWO_ODDS')!;
   assert.ok(twoOdds.combinedOdds >= 1.8 && twoOdds.combinedOdds <= 2.2);
-  // Two Odds must use VERY STRONG (p1*p2 = 2.00) without dipping into MODERATE (p5)
-  assert.ok(twoOdds.selections.every((l) => l.predictionId !== 'p5'));
 
   const threeSeven = slips.find((s) => s.category === 'THREE_TO_SEVEN_ODDS')!;
   assert.ok(threeSeven.combinedOdds >= 3.0 && threeSeven.combinedOdds <= 7.0);
 
-  // Max eligible product (1.42 * 1.41 * 1.55 * 1.65 * 1.70 = 8.71) reaches 10 Odds lower bound cleanly with justified MODERATE p5!
+  // Max eligible VERY STRONG product (1.42 * 1.41 * 1.55 * 1.65 * 1.70 = 8.71) reaches 10 Odds lower bound cleanly
   const tenOdds = slips.find((s) => s.category === 'TEN_ODDS')!;
   assert.equal(tenOdds.status, 'READY');
   assert.ok(tenOdds.combinedOdds >= 8.5 && tenOdds.combinedOdds <= 12.0);
@@ -346,13 +494,17 @@ test('buildAllFiveSlips allows VERY STRONG, STRONG, and justified MODERATE only,
   assert.equal(maxOdds.selections.length, 5);
   assert.equal(maxOdds.riskLevel, 'HIGH');
 
-  // Strict guard: unjustified MODERATE (p6), HIGH RISK (p7), REJECTED (p8), UNAVAILABLE (p9), SETTLED (p10), STARTED (p11) must NEVER enter any slip
+  // Strict guard: STRONG (p6), MODERATE (p12), HIGH RISK (p7), REJECTED (p8), UNAVAILABLE (p9), SETTLED (p10), STARTED (p11) must NEVER enter any slip
   for (const s of slips) {
     assert.ok(
       s.selections.every(
-        (l) => !['p6', 'p7', 'p8', 'p9', 'p10', 'p11'].includes(l.predictionId)
+        (l) => !['p6', 'p7', 'p8', 'p9', 'p10', 'p11', 'p12'].includes(l.predictionId)
       ),
-      `Slip ${s.category} leaked excluded tier/EV/status/started leg`
+      `Slip ${s.category} leaked non-VERY STRONG or invalid leg`
+    );
+    assert.ok(
+      s.selections.every((l) => l.confidence === 'VERY STRONG'),
+      `Slip ${s.category} contained non-VERY STRONG leg`
     );
   }
 });
@@ -543,4 +695,52 @@ test('TWO_ODDS provides closest justified alternative when 1.80-2.20 is unreacha
   assert.equal(slips[0].closestAlternative, true);
   assert.equal(slips[0].status, 'PARTIAL');
   assert.equal(slips[0].combinedOdds, 1.48);
+});
+
+test('buildAllFiveSlips never places two legs with the same sportybetEventId on the same slip', () => {
+  const mkDup = (id: string, fixtureKey: string, odds: number): MatchedCandidate => ({
+    prediction: makePrediction({
+      id,
+      dateKey: '2099-12-08',
+      fixtureKey,
+      fixture: 'Manchester Utd vs RB Leipzig',
+      homeTeam: 'Manchester Utd',
+      awayTeam: 'RB Leipzig',
+      confidence: 'VERY STRONG',
+      estimatedProbability: 0.85,
+      decision: 'PUBLISHED',
+      odds,
+    }),
+    sportybetEventId: 'sr:match:74166064',
+    sportybetHomeTeam: 'Manchester United',
+    sportybetAwayTeam: 'RB Leipzig',
+    sportybetStartTime: '20:00',
+    sportybetMarketId: '18',
+    sportybetSpecifier: 'total=2.5',
+    sportybetOutcomeId: '12',
+    sportybetMarketDesc: 'Over/Under',
+    sportybetOutcomeDesc: 'Over 2.5',
+    sportybetOdds: odds,
+    oddsDeltaPercent: 0,
+    availabilityStatus: 'VERIFIED',
+    notes: 'Verified',
+  });
+
+  const slips = buildAllFiveSlips({
+    dateKey: '2099-12-08',
+    matchedCandidates: [
+      mkDup('p-utd', '2099-12-08::football::manchester utd::rb leipzig', 1.6),
+      mkDup('p-united', '2099-12-08::football::manchester united::rb leipzig', 1.6),
+    ],
+    maxSelectionsCap: 10,
+  });
+
+  for (const s of slips) {
+    const eventIds = s.selections.map((l) => l.sportybetEventId);
+    assert.equal(
+      new Set(eventIds).size,
+      eventIds.length,
+      `Slip ${s.category} duplicated sportybetEventId`
+    );
+  }
 });

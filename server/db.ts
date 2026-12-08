@@ -39,8 +39,19 @@ if (!fs.existsSync(DATA_DIR)) {
 const DB_PATH = path.join(DATA_DIR, 'predictions.db');
 const db = new DatabaseSync(DB_PATH);
 
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  try {
+    if (typeof raw !== 'string' || !raw.trim()) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 db.exec(`
-  PRAGMA journal_mode = WAL;
+  PRAGMA journal_mode = DELETE;
+  PRAGMA synchronous = FULL;
+  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS daily_reports (
@@ -349,7 +360,7 @@ ensureColumn('sportybet_slips', 'pending_leg_count', 'INTEGER NOT NULL DEFAULT 0
   }
 })();
 
-export const ACTIVE_MODEL_VERSION = 'v2.2.0-quant-5tier';
+export const ACTIVE_MODEL_VERSION = 'v2.3.0-quant-multisport';
 
 const seedModelStmt = db.prepare(`
   INSERT OR IGNORE INTO model_versions (version, created_at, description, calibration_notes, parameters_json)
@@ -358,12 +369,12 @@ const seedModelStmt = db.prepare(`
 seedModelStmt.run(
   ACTIVE_MODEL_VERSION,
   new Date().toISOString(),
-  'Evidence-based 5-tier multi-sport quant + Gemini research engine (VERY STRONG, STRONG, MODERATE, HIGH RISK, REJECTED) with SportyBet Desk restricted to VERY STRONG/STRONG/MODERATE.',
-  'Classifies each original market using statistical completeness, form/rating depth, market realism, expected value, and conflict checks without rigid probability cutoffs.',
+  'Full multi-sport 5-tier quant + Gemini research engine covering Football, Basketball, Ice Hockey, Tennis, Handball, Volleyball & additional SportyBet-supported markets.',
+  'Classifies every sport using dedicated quantitative models (Dixon-Coles, Basketball Normal spread/totals, Tennis Best-of-3 Elo + Set Betting, Hockey Poisson + OT, Handball & Volleyball models) without rigid cutoffs or website-confidence copying.',
   JSON.stringify({
     minSampleForCalibration: 30,
     classificationTiers: ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'REJECTED'],
-    sportybetEligibleTiers: ['VERY STRONG', 'STRONG', 'MODERATE'],
+    sportybetEligibleTiers: ['VERY STRONG'],
     scheduleCron: '0 7 * * *',
     timezone: 'Africa/Lagos',
   })
@@ -1455,6 +1466,126 @@ export function getSportyBetVerificationsByDate(dateKey: string): SportyBetVerif
   }));
 }
 
+export interface SportyBetVerifiedTarget {
+  eventId: string;
+  marketId: string | null;
+  specifier: string | null;
+  outcomeId: string | null;
+  fixtureKey: string;
+}
+
+export function getSportyBetVerifiedEventLookup(dateKeys?: string[]): {
+  byPredictionId: Map<string, SportyBetVerifiedTarget>;
+  byFixture: Map<string, SportyBetVerifiedTarget>;
+} {
+  const byPredictionId = new Map<string, SportyBetVerifiedTarget>();
+  const byFixture = new Map<string, SportyBetVerifiedTarget>();
+
+  const verRows = (
+    dateKeys && dateKeys.length > 0
+      ? db
+          .prepare(
+            `SELECT date_key, prediction_id, fixture, sportybet_event_id, sportybet_market_id, sportybet_specifier, sportybet_outcome_id
+             FROM sportybet_verifications
+             WHERE sportybet_event_id IS NOT NULL AND date_key IN (${dateKeys.map(() => '?').join(',')})`
+          )
+          .all(...dateKeys)
+      : db
+          .prepare(
+            `SELECT date_key, prediction_id, fixture, sportybet_event_id, sportybet_market_id, sportybet_specifier, sportybet_outcome_id
+             FROM sportybet_verifications
+             WHERE sportybet_event_id IS NOT NULL`
+          )
+          .all()
+  ) as Array<Record<string, unknown>>;
+
+  for (const r of verRows) {
+    const eid = r.sportybet_event_id ? String(r.sportybet_event_id) : '';
+    if (!eid) continue;
+    const pid = String(r.prediction_id);
+    const fixKey = `${String(r.date_key)}::${String(r.fixture)}`;
+    const target: SportyBetVerifiedTarget = {
+      eventId: eid,
+      marketId: r.sportybet_market_id ? String(r.sportybet_market_id) : null,
+      specifier: r.sportybet_specifier ? String(r.sportybet_specifier) : null,
+      outcomeId: r.sportybet_outcome_id ? String(r.sportybet_outcome_id) : null,
+      fixtureKey: fixKey,
+    };
+    byPredictionId.set(pid, target);
+    if (!byFixture.has(fixKey)) {
+      byFixture.set(fixKey, target);
+    }
+  }
+
+  // Also include legs stored inside sportybet_slips (handles earlier revisions cleanly)
+  const slipRows = (
+    dateKeys && dateKeys.length > 0
+      ? db
+          .prepare(
+            `SELECT date_key, selections_json FROM sportybet_slips WHERE date_key IN (${dateKeys
+              .map(() => '?')
+              .join(',')})`
+          )
+          .all(...dateKeys)
+      : db.prepare('SELECT date_key, selections_json FROM sportybet_slips').all()
+  ) as Array<Record<string, unknown>>;
+
+  for (const r of slipRows) {
+    const dKey = String(r.date_key);
+    const sels = safeJsonParse<SportyBetSlipSelection[]>(r.selections_json, []);
+    for (const s of sels) {
+      if (!s.sportybetEventId) continue;
+      const fixKey = `${dKey}::${s.fixture}`;
+      const target: SportyBetVerifiedTarget = {
+        eventId: s.sportybetEventId,
+        marketId: s.sportybetMarketId ?? null,
+        specifier: s.sportybetSpecifier ?? null,
+        outcomeId: s.sportybetOutcomeId ?? null,
+        fixtureKey: fixKey,
+      };
+      if (!byPredictionId.has(s.predictionId)) {
+        byPredictionId.set(s.predictionId, target);
+      }
+      if (!byFixture.has(fixKey)) {
+        byFixture.set(fixKey, target);
+      }
+    }
+  }
+
+  return { byPredictionId, byFixture };
+}
+
+export function getSportyBetBookingCodesForDates(dateKeys?: string[]): Array<{
+  dateKey: string;
+  bookingCode: string;
+  selections: SportyBetSlipSelection[];
+}> {
+  const rows = (
+    dateKeys && dateKeys.length > 0
+      ? db
+          .prepare(
+            `SELECT date_key, booking_code, selections_json FROM sportybet_slips
+             WHERE is_active = 1 AND booking_code IS NOT NULL AND booking_code != ''
+               AND booking_code_status IN ('VERIFIED', 'GENERATED')
+               AND date_key IN (${dateKeys.map(() => '?').join(',')})`
+          )
+          .all(...dateKeys)
+      : db
+          .prepare(
+            `SELECT date_key, booking_code, selections_json FROM sportybet_slips
+             WHERE is_active = 1 AND booking_code IS NOT NULL AND booking_code != ''
+               AND booking_code_status IN ('VERIFIED', 'GENERATED')`
+          )
+          .all()
+  ) as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    dateKey: String(r.date_key),
+    bookingCode: String(r.booking_code),
+    selections: safeJsonParse<SportyBetSlipSelection[]>(r.selections_json, []),
+  }));
+}
+
 export function getNextSlipVersionMap(dateKey: string): Partial<Record<SlipCategory, number>> {
   const rows = db
     .prepare('SELECT category, MAX(version) as max_v FROM sportybet_slips WHERE date_key = ? GROUP BY category')
@@ -1542,7 +1673,7 @@ function mapSlipRow(r: Record<string, unknown>): SportyBetSlip {
     riskSummary: String(r.risk_summary),
     explanation: String(r.explanation),
     closestAlternative: Number(r.closest_alternative) === 1,
-    selections: JSON.parse(String(r.selections_json || '[]')) as SportyBetSlipSelection[],
+    selections: safeJsonParse<SportyBetSlipSelection[]>(r.selections_json, []),
     bookingCode: r.booking_code ? String(r.booking_code) : null,
     shareUrl: r.share_url ? String(r.share_url) : null,
     bookingCodeStatus: r.booking_code_status as BookingCodeStatus,
@@ -1637,7 +1768,7 @@ export function syncSportyBetSlipsSettlement(targetDateKey?: string): number {
       ? db.prepare('SELECT * FROM sportybet_slips WHERE date_key = ?').all(targetDateKey)
       : db
           .prepare(
-            "SELECT * FROM sportybet_slips WHERE settlement_status IN ('PENDING', 'PARTIALLY SETTLED', 'RESULT UNCONFIRMED') OR (settlement_status = 'LOST' AND pending_leg_count > 0)"
+            "SELECT * FROM sportybet_slips WHERE settlement_status IN ('PENDING', 'PARTIALLY SETTLED', 'RESULT UNCONFIRMED') OR pending_leg_count > 0 OR settled_leg_count = 0"
           )
           .all()
   ) as Array<Record<string, unknown>>;
@@ -1647,9 +1778,18 @@ export function syncSportyBetSlipsSettlement(targetDateKey?: string): number {
   const slips = slipRows.map(mapSlipRow);
   const dates = Array.from(new Set(slips.map((s) => s.dateKey)));
   const predMap = new Map<string, AnalyzedPrediction>();
+  const selectPredsStmt = db.prepare('SELECT * FROM analyzed_predictions WHERE date_key = ?');
   for (const d of dates) {
-    for (const p of getAnalyzedPredictionsByDate(d)) {
+    const rows = selectPredsStmt.all(d) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const p = mapAnalyzedRow(row);
       predMap.set(p.id, p);
+      // Composite fallback key by date + fixture + market + selection (latest revision overwrites earlier)
+      const compKey = `${p.dateKey}::${p.fixtureKey}::${p.market}::${p.ourSelection}`;
+      const prev = predMap.get(compKey);
+      if (!prev || (p.revision ?? 1) >= (prev.revision ?? 1)) {
+        predMap.set(compKey, p);
+      }
     }
   }
 
@@ -1669,20 +1809,24 @@ export function syncSportyBetSlipsSettlement(targetDateKey?: string): number {
             res.settlementStatus !== 'RESULT UNCONFIRMED'
           ? slip.settledAt ?? now
           : slip.settledAt;
-    updateStmt.run(
-      JSON.stringify(res.updatedSelections),
-      res.settlementStatus,
-      settledAt,
-      res.effectiveSettledOdds,
-      res.settledLegCount,
-      res.pendingLegCount,
-      slip.id
-    );
-    if (
+    const prevJson = JSON.stringify(slip.selections);
+    const nextJson = JSON.stringify(res.updatedSelections);
+    const changed =
+      prevJson !== nextJson ||
       res.settlementStatus !== slip.settlementStatus ||
       res.settledLegCount !== (slip.settledLegCount ?? 0) ||
-      res.pendingLegCount !== (slip.pendingLegCount ?? 0)
-    ) {
+      res.pendingLegCount !== (slip.pendingLegCount ?? 0);
+
+    if (changed) {
+      updateStmt.run(
+        nextJson,
+        res.settlementStatus,
+        settledAt,
+        res.effectiveSettledOdds,
+        res.settledLegCount,
+        res.pendingLegCount,
+        slip.id
+      );
       updated++;
     }
   }

@@ -28,6 +28,7 @@ import {
   getSportyBetSlipHistoryByDate,
   getSportyBetVerificationsByDate,
   listArchiveDates,
+  syncSportyBetSlipsSettlement,
 } from './server/db';
 import {
   formatLagosDisplayDate,
@@ -273,6 +274,7 @@ async function startServer() {
       return;
     }
 
+    syncSportyBetSlipsSettlement(dateKey);
     const slips = getActiveSportyBetSlipsByDate(dateKey);
     const versionHistory = getSportyBetSlipHistoryByDate(dateKey);
     const verifications = getSportyBetVerificationsByDate(dateKey);
@@ -306,10 +308,12 @@ async function startServer() {
   });
 
   app.get('/api/sportybet/performance', (_req: Request, res: Response) => {
+    syncSportyBetSlipsSettlement();
     res.json({ categories: getSportyBetPerformance() });
   });
 
   app.get('/api/sportybet/history', (_req: Request, res: Response) => {
+    syncSportyBetSlipsSettlement();
     res.json(getSportyBetAllTimeHistory());
   });
 
@@ -323,7 +327,10 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid dateKey.' });
       return;
     }
-    const result = await buildDailySportyBetDesk({ dateKey: rawDate });
+    const result = await buildDailySportyBetDesk({
+      dateKey: rawDate,
+      forceRegenerate: Boolean(req.body?.force),
+    });
     res.status(result.ok ? 200 : 400).json(result);
   });
 
@@ -338,7 +345,11 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid slip category.' });
       return;
     }
-    const result = await buildDailySportyBetDesk({ dateKey: rawDate, onlyCategory: category });
+    const result = await buildDailySportyBetDesk({
+      dateKey: rawDate,
+      onlyCategory: category,
+      forceRegenerate: Boolean(req.body?.force),
+    });
     res.status(result.ok ? 200 : 400).json(result);
   });
 

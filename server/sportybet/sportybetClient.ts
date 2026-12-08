@@ -122,7 +122,7 @@ export async function fetchSportyBetUpcomingBySport(
 
   for (let page = 1; page <= maxPages; page++) {
     const res = await fetchSportyBetJson<UpcomingResponseData>(
-      `/factsCenter/pcUpcomingEvents?sportId=${encodeURIComponent(sportId)}&marketId=1%2C186%2C219&pageSize=100&pageNum=${page}`,
+      `/factsCenter/pcUpcomingEvents?sportId=${encodeURIComponent(sportId)}&marketId=1%2C186%2C219%2C406&pageSize=100&pageNum=${page}`,
       {
         operation: `FETCH_UPCOMING_${sportId}`,
         timeoutMs: 9000,
@@ -218,7 +218,7 @@ export async function verifyPredictionsOnSportyBet(params: {
   const sportEntries = Array.from(sportIdsNeeded);
   const fetchedLists = await Promise.all(
     sportEntries.map(async (spId) => {
-      const maxPages = spId === 'sr:sport:1' ? 20 : 6;
+      const maxPages = spId === 'sr:sport:1' ? 20 : 8;
       const evs = await fetchSportyBetUpcomingBySport(spId, params.dateKey, maxPages, params.onLog);
       return { spId, evs };
     })

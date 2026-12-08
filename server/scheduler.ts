@@ -10,6 +10,11 @@ import type {
 import { collectBet360Prediction } from './collectors/bet360Prediction';
 import { deduplicateRawPool } from './collectors/deduplicator';
 import { collectEverydayWinningTips } from './collectors/everydayWinningTips';
+import {
+  collectValidatedFullScan,
+  mergeSourceScanResult,
+  type SourceCollectorFn,
+} from './collectors/fullScanOrchestrator';
 import { collectVictorsPredict } from './collectors/victorsPredict';
 import {
   ACTIVE_MODEL_VERSION,
@@ -27,6 +32,7 @@ import {
 import { analyzeCandidates } from './engine/analyzer';
 import { runResultsVerification } from './engine/resultsTracker';
 import { formatLagosDisplayDate, getLagosDateKey } from './logic/marketMath';
+import { partitionCategoriesForBuild } from './sportybet/deskPolicy';
 import { buildDailySportyBetDesk } from './sportybet/deskService';
 
 let pipelineRunning = false;
@@ -108,43 +114,94 @@ export async function runDailyAnalysisPipeline(options: {
     status: 'STARTED',
     startedAt,
     finishedAt: null,
-    summary: `Started ${options.triggerType} scan for ${dateKey}${options.onlySourceId ? ` (${options.onlySourceId})` : ''}.`,
+    summary: `Started ${options.triggerType} full-scan pipeline for ${dateKey}${options.onlySourceId ? ` (${options.onlySourceId})` : ''}.`,
     details: { retryAttempt: options.retryAttempt ?? 0 },
     errorMessage: null,
   });
 
   try {
-    const collectorTasks: Array<
-      Promise<{ coverage: SourceCoverageReport; rawPredictions: RawPrediction[] }>
-    > = [];
-
+    const collectorSpecs: Array<{ sourceId: SourceId; collect: SourceCollectorFn }> = [];
     if (!options.onlySourceId || options.onlySourceId === 'everydaywinningtips') {
-      collectorTasks.push(collectEverydayWinningTips(dateKey, dateKey));
+      collectorSpecs.push({
+        sourceId: 'everydaywinningtips',
+        collect: () => collectEverydayWinningTips(dateKey, dateKey),
+      });
     }
     if (!options.onlySourceId || options.onlySourceId === 'victorspredict') {
-      collectorTasks.push(collectVictorsPredict(dateKey, dateKey));
+      collectorSpecs.push({
+        sourceId: 'victorspredict',
+        collect: () => collectVictorsPredict(dateKey, dateKey),
+      });
     }
     if (!options.onlySourceId || options.onlySourceId === 'bet360prediction') {
-      collectorTasks.push(collectBet360Prediction(dateKey, dateKey));
+      collectorSpecs.push({
+        sourceId: 'bet360prediction',
+        collect: () => collectBet360Prediction(dateKey, dateKey),
+      });
     }
 
-    const collected = await Promise.all(collectorTasks);
+    // Complete validated full scanning (including bounded pre-analysis retries on failed sources/sections)
+    // BEFORE deduplicating, analyzing predictions, or locking in SportyBet Desk slips.
+    const scanValidation = await collectValidatedFullScan({
+      collectors: collectorSpecs,
+      maxRetryRounds: 2,
+      retryDelayMs: 2500,
+    });
 
-    // If retrying a single failed website, merge with existing today's coverage reports
-    let coverageReports: SourceCoverageReport[] = collected.map((c) => c.coverage);
+    if (scanValidation.allSourcesFailed) {
+      const errMsg =
+        scanValidation.validationNotes.join(' ') ||
+        'All configured prediction sources were unreachable after retries; skipping prediction determination.';
+      updateScanLog(logId, {
+        status: 'FAILED',
+        finishedAt: new Date().toISOString(),
+        summary: `Scan FAILED before analysis: ${errMsg}`,
+        details: {
+          retryRoundsExecuted: scanValidation.retryRoundsExecuted,
+          retriedSources: scanValidation.retriedSources,
+          validationNotes: scanValidation.validationNotes,
+        },
+        errorMessage: errMsg,
+      });
+      return { ok: false, report: null, error: errMsg };
+    }
+
+    // If retrying a single source, merge with existing today's coverage reports cleanly
+    let coverageReports: SourceCoverageReport[] = scanValidation.coverageReports;
     if (options.onlySourceId) {
       const prevReport = getDailyReport(dateKey);
       if (prevReport) {
-        const merged = prevReport.coverageReports.filter((r) => r.sourceId !== options.onlySourceId);
-        coverageReports = [...merged, ...coverageReports];
+        const prevForSource = prevReport.coverageReports.find(
+          (r) => r.sourceId === options.onlySourceId
+        );
+        const nextResult = scanValidation.results[0];
+        if (prevForSource && nextResult) {
+          const merged = mergeSourceScanResult(
+            { coverage: prevForSource, rawPredictions: [] },
+            nextResult
+          );
+          coverageReports = [
+            ...prevReport.coverageReports.filter((r) => r.sourceId !== options.onlySourceId),
+            merged.coverage,
+          ];
+        } else {
+          coverageReports = [
+            ...prevReport.coverageReports.filter((r) => r.sourceId !== options.onlySourceId),
+            ...coverageReports,
+          ];
+        }
       }
     }
 
     const regressionAlerts = detectSourceRegressions(dateKey, coverageReports);
 
-    const rawPredictions = collected.flatMap((c) => c.rawPredictions);
+    const rawPredictions = scanValidation.rawPredictions;
     const { candidates, uniqueFixturesCount } = deduplicateRawPool(rawPredictions);
-    const { analyzed, geminiUsed, geminiError, externalStats } = await analyzeCandidates(candidates, dateKey, dateKey);
+    const { analyzed, geminiUsed, geminiError, externalStats } = await analyzeCandidates(
+      candidates,
+      dateKey,
+      dateKey
+    );
 
     const totalSectionsDiscovered = coverageReports.reduce((a, c) => a + c.sectionsDiscovered, 0);
     const totalSectionsScanned = coverageReports.reduce((a, c) => a + c.sectionsScanned, 0);
@@ -192,14 +249,31 @@ export async function runDailyAnalysisPipeline(options: {
       analyzedPredictions: analyzed,
     });
 
-    // Automatically verify SportyBet Nigeria markets, construct the 5 slips, and generate genuine booking codes
+    // Recompute sportsCovered from persisted latest revisions so immutable earlier-revision non-rejected sports are also reflected
+    const persistedLatest = getAnalyzedPredictionsByDate(dateKey);
+    const mergedSportsCovered = Array.from(
+      new Set(persistedLatest.filter((a) => a.decision !== 'REJECTED').map((a) => a.sport))
+    );
+    if (mergedSportsCovered.length > report.sportsCovered.length) {
+      report.sportsCovered = mergedSportsCovered;
+      saveDailySnapshot({
+        report,
+        rawPredictions: [],
+        analyzedPredictions: [],
+      });
+    }
+
+    // Build SportyBet Desk only after validated full scan & prediction determination;
+    // any already-verified booking codes for this date remain locked and untouched.
     let sportybetSummary = 'skipped';
     if (!options.onlySourceId && reportStatus !== 'FAILED') {
       try {
         const sbRes = await buildDailySportyBetDesk({ dateKey });
-        sportybetSummary = sbRes.sportybetReachable
-          ? `${sbRes.verifiedCount} SportyBet markets verified, ${sbRes.slips.length} slips built`
-          : 'SportyBet unreachable (verification pending)';
+        sportybetSummary = sbRes.preservedExisting
+          ? `${sbRes.slips.length} slips (${sbRes.message})`
+          : sbRes.sportybetReachable
+            ? `${sbRes.verifiedCount} SportyBet markets verified, ${sbRes.slips.length} slips built`
+            : 'SportyBet unreachable (verification pending)';
       } catch (sbErr) {
         sportybetSummary = `SportyBet desk error: ${sbErr instanceof Error ? sbErr.message : String(sbErr)}`;
       }
@@ -207,7 +281,7 @@ export async function runDailyAnalysisPipeline(options: {
 
     const alertSuffix =
       regressionAlerts.length > 0 ? ` Alerts: ${regressionAlerts.length} section regression(s).` : '';
-    const summary = `Scan ${reportStatus}: ${rawPredictions.length} raw, ${uniqueFixturesCount} unique fixtures, ${totalPublished} published, ${totalRisky} speculative, ${totalRejected} rejected. Gemini AI: ${geminiUsed ? 'active' : 'off'}. SportyBet: ${sportybetSummary}.${alertSuffix}`;
+    const summary = `Scan ${reportStatus}: ${rawPredictions.length} raw, ${uniqueFixturesCount} unique fixtures, ${totalPublished} published, ${totalRisky} speculative, ${totalRejected} rejected. Full-scan retries: ${scanValidation.retryRoundsExecuted}. Gemini AI: ${geminiUsed ? 'active' : 'off'}. SportyBet: ${sportybetSummary}.${alertSuffix}`;
     updateScanLog(logId, {
       status: reportStatus,
       finishedAt: new Date().toISOString(),
@@ -220,6 +294,10 @@ export async function runDailyAnalysisPipeline(options: {
         totalPublished,
         totalRisky,
         totalRejected,
+        retryRoundsExecuted: scanValidation.retryRoundsExecuted,
+        retriedSources: scanValidation.retriedSources,
+        isValidFullScan: scanValidation.isValidFullScan,
+        validationNotes: scanValidation.validationNotes,
         geminiUsed,
         geminiError,
         externalStats,
@@ -228,23 +306,6 @@ export async function runDailyAnalysisPipeline(options: {
       },
       errorMessage: geminiError || (regressionAlerts.length > 0 ? regressionAlerts[0] : null),
     });
-
-    // Safe automatic retry if scheduled run had a transient failure (sectionsFailed > 0) and hasn't retried yet
-    const anyTransientFailure = coverageReports.some(
-      (c) => c.scanStatus === 'FAILED' || c.sectionsFailed > 0
-    );
-    if (
-      options.triggerType === 'SCHEDULED_7AM' &&
-      anyTransientFailure &&
-      (options.retryAttempt ?? 0) < 1
-    ) {
-      setTimeout(() => {
-        void runDailyAnalysisPipeline({
-          triggerType: 'RETRY',
-          retryAttempt: (options.retryAttempt ?? 0) + 1,
-        });
-      }, 30_000);
-    }
 
     return { ok: true, report };
   } catch (err) {
@@ -256,15 +317,6 @@ export async function runDailyAnalysisPipeline(options: {
       details: {},
       errorMessage: msg,
     });
-
-    if (options.triggerType === 'SCHEDULED_7AM' && (options.retryAttempt ?? 0) < 1) {
-      setTimeout(() => {
-        void runDailyAnalysisPipeline({
-          triggerType: 'RETRY',
-          retryAttempt: (options.retryAttempt ?? 0) + 1,
-        });
-      }, 30_000);
-    }
 
     return { ok: false, report: null, error: msg };
   } finally {
@@ -370,26 +422,25 @@ export function ensureTodayDataOnStartup(): void {
   const dateKey = getLagosDateKey();
   const report = getDailyReport(dateKey);
   const existingPreds = getAnalyzedPredictionsByDate(dateKey);
-  const hasAnySettled = existingPreds.some(
-    (p) => p.decision !== 'REJECTED' && p.status !== 'PENDING'
-  );
-  const needsModelUpgradeScan =
-    Boolean(report && report.modelVersion !== ACTIVE_MODEL_VERSION && !hasAnySettled);
+
+  // Always run an initial results settlement check shortly after startup so historical slips & dashboard are up to date
+  setTimeout(() => {
+    void runScheduledResultsCheck().catch((e) =>
+      console.warn('[startup] Initial results check warn:', e)
+    );
+  }, 1500);
 
   if (
     !report ||
     report.status === 'NOT_RUN' ||
     report.status === 'FAILED' ||
-    existingPreds.length === 0 ||
-    needsModelUpgradeScan
+    existingPreds.length === 0
   ) {
     console.log(
-      needsModelUpgradeScan
-        ? `[startup] Upgrading today's edition (${dateKey}) from ${report?.modelVersion} to ${ACTIVE_MODEL_VERSION}...`
-        : `[startup] No daily edition found for ${dateKey}; triggering automatic startup scan...`
+      `[startup] No daily edition found for ${dateKey}; triggering automatic full-scan pipeline...`
     );
     void runDailyAnalysisPipeline({ triggerType: 'STARTUP' })
-      .then(() => runScheduledResultsCheck().catch((e) => console.warn('[startup] Results check warn:', e)))
+      .then(() => runScheduledResultsCheck().catch((e) => console.warn('[startup] Post-scan results check warn:', e)))
       .catch((err) => {
         console.error('[startup] Automatic startup scan failed:', err);
       });
@@ -397,17 +448,16 @@ export function ensureTodayDataOnStartup(): void {
   }
 
   const activeSlips = getActiveSportyBetSlipsByDate(dateKey);
-  if (activeSlips.length === 0) {
-    console.log(`[startup] Building missing SportyBet slips for ${dateKey}...`);
+  const { categoriesToBuild } = partitionCategoriesForBuild({
+    existingActiveSlips: activeSlips,
+  });
+  if (categoriesToBuild.length > 0) {
+    console.log(
+      `[startup] Building ${categoriesToBuild.length} missing/unverified SportyBet slip(s) for ${dateKey} while preserving locked codes...`
+    );
     void buildDailySportyBetDesk({ dateKey }).catch((err) => {
       console.error('[startup] Automatic SportyBet desk build failed:', err);
     });
   }
-
-  setTimeout(() => {
-    void runScheduledResultsCheck().catch((e) =>
-      console.warn('[startup] Delayed results check warn:', e)
-    );
-  }, 5000);
 }
 

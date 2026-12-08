@@ -57,6 +57,10 @@ const PREDICTION_URL_HINTS = [
   'volleyball',
   'baseball',
   'rugby',
+  'cricket',
+  'badminton',
+  'snooker',
+  'darts',
   'esports',
   'predictions',
   'prediction',
@@ -164,7 +168,12 @@ export async function collectBet360Prediction(
     }
   });
 
-  const discoveredList = Array.from(discoveredMap.values()).slice(0, 60);
+  const discoveredList = Array.from(discoveredMap.values())
+    .sort((a, b) => {
+      const aSport = /basket|tennis|hockey|handball|volley|baseball|rugby|cricket|esport/i.test(a.url) ? 0 : 1;
+      const bSport = /basket|tennis|hockey|handball|volley|baseball|rugby|cricket|esport/i.test(b.url) ? 0 : 1;
+      return aSport - bSport;
+    });
   const sectionAudits: SectionAudit[] = [];
   const rawPredictions: RawPrediction[] = [];
   const nowMinutesLagos = getLagosTimeMinutes();
@@ -337,7 +346,13 @@ export async function collectBet360Prediction(
       secRaw++;
 
       const sport = normalizeSport(sportHint, sec.label, league);
-      const { market, normalizedSelection } = normalizeMarketAndSelection(rawPred, sec.label, homeTeam, awayTeam);
+      const { market, normalizedSelection } = normalizeMarketAndSelection(
+        rawPred,
+        sec.label,
+        homeTeam,
+        awayTeam,
+        sport
+      );
       const oddsVal = Number.parseFloat(oddsText);
       const odds = oddsVal && Number.isFinite(oddsVal) && oddsVal > 1 ? oddsVal : null;
 

@@ -253,3 +253,128 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
   });
   assert.ok(dnb.estimatedProbability > 0.4 && dnb.estimatedProbability < 0.9);
 });
+
+test('multi-sport models evaluate Basketball Handicap, Tennis Set Betting, Hockey Handicap/DC, Handball, and Volleyball cleanly', () => {
+  const verifiedBasketSpread = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Basketball',
+      competition: 'Lithuania: NKL',
+      fixture: 'Vytis VDU vs Mazeikiai',
+      homeTeam: 'Vytis VDU',
+      awayTeam: 'Mazeikiai',
+      market: 'Handicap',
+      selection: 'Mazeikiai +13.5',
+      bestOdds: 1.48,
+      mergedContext: {
+        criteriaNotes: [],
+        homeForm: ['W', 'L', 'W', 'W', 'L'],
+        awayForm: ['L', 'W', 'W', 'L', 'W'],
+      },
+    }),
+    research: {
+      fixtureKey: '2026-12-03::basketball::vytis::mazeikiai',
+      providersQueried: ['API-Sports', 'ESPN Official Stats'],
+      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'Lithuania: NKL' },
+      notes: ['API-Sports Basketball verified'],
+    },
+  });
+  assert.match(verifiedBasketSpread.methodology, /Basketball/i);
+  assert.equal(verifiedBasketSpread.hasCompleteStatisticalData, true);
+  assert.ok(verifiedBasketSpread.estimatedProbability > 0.62);
+
+  const tennisWinSet = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Tennis',
+      competition: 'ATP Challenger Valencia',
+      fixture: 'Ruusuvuori E. vs Martinez P.',
+      homeTeam: 'Ruusuvuori E.',
+      awayTeam: 'Martinez P.',
+      market: 'Set Betting',
+      selection: 'Ruusuvuori E. to Win a Set',
+      bestOdds: 1.32,
+      mergedContext: {
+        criteriaNotes: [],
+        homeForm: ['W', 'W', 'L', 'W', 'W'],
+        awayForm: ['L', 'W', 'L', 'D', 'W'],
+      },
+    }),
+    research: {
+      fixtureKey: '2026-12-03::tennis::ruusuvuori::martinez',
+      providersQueried: ['ESPN Official Stats'],
+      eventVerification: { provider: 'ESPN', status: 'STATUS_SCHEDULED', competitionName: 'ATP' },
+      notes: ['ESPN Tennis verified'],
+    },
+  });
+  assert.match(tennisWinSet.methodology, /Elo-Logistic/i);
+  assert.ok(tennisWinSet.estimatedProbability > 0.72);
+  assert.equal(tennisWinSet.hasCompleteStatisticalData, true);
+
+  const hockeyHcp = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Ice Hockey',
+      competition: 'Finland: Liiga',
+      fixture: 'Tappara vs SaiPa',
+      homeTeam: 'Tappara',
+      awayTeam: 'SaiPa',
+      market: 'Handicap',
+      selection: 'SaiPa +2.5',
+      bestOdds: 1.38,
+    }),
+    research: {
+      fixtureKey: '2026-12-03::ice hockey::tappara::saipa',
+      providersQueried: ['API-Sports'],
+      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'Liiga' },
+      notes: ['API-Sports Hockey verified'],
+    },
+  });
+  assert.match(hockeyHcp.methodology, /Hockey/i);
+  assert.ok(hockeyHcp.estimatedProbability > 0.68);
+  assert.ok(hockeyHcp.evidenceStrength >= 0.56);
+  assert.equal(hockeyHcp.hasCompleteStatisticalData, false);
+
+  const handballDc = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Handball',
+      competition: 'Germany: Bundesliga',
+      fixture: 'Kiel vs Berlin',
+      homeTeam: 'Kiel',
+      awayTeam: 'Berlin',
+      market: 'Double Chance',
+      selection: '1X (Kiel or Draw)',
+      bestOdds: 1.44,
+    }),
+    research: {
+      fixtureKey: '2026-12-03::handball::kiel::berlin',
+      providersQueried: ['API-Sports'],
+      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'Bundesliga' },
+      notes: ['API-Sports Handball verified'],
+    },
+  });
+  assert.match(handballDc.methodology, /Handball/i);
+  assert.ok(handballDc.estimatedProbability > 0.64);
+  assert.ok(handballDc.evidenceStrength >= 0.56);
+  assert.equal(handballDc.hasCompleteStatisticalData, false);
+
+  const volleyballWin = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Volleyball',
+      competition: 'Italy: SuperLega',
+      fixture: 'Perugia vs Modena',
+      homeTeam: 'Perugia',
+      awayTeam: 'Modena',
+      market: 'Match Winner',
+      selection: 'Perugia Win (1)',
+      bestOdds: 1.35,
+    }),
+    research: {
+      fixtureKey: '2026-12-03::volleyball::perugia::modena',
+      providersQueried: ['API-Sports'],
+      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'SuperLega' },
+      notes: ['API-Sports Volleyball verified'],
+    },
+  });
+  assert.match(volleyballWin.methodology, /Volleyball/i);
+  assert.ok(volleyballWin.estimatedProbability > 0.65);
+  assert.ok(volleyballWin.evidenceStrength >= 0.56);
+  assert.equal(volleyballWin.hasCompleteStatisticalData, false);
+});

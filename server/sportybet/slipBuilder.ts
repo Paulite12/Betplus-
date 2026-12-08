@@ -379,8 +379,19 @@ export function mapPredictionToSportyBetMarket(
       return o.id === '1' || od.includes('home');
     });
   }
-  // 5. Over / Under Totals -> id 18 (football/hockey/handball) or id 225 (basketball incl OT) or id 189 (tennis)
-  else if (/^(over|under)\s+\d+(?:\.\d+)?\s+(goals|points)$/i.test(mktLow)) {
+  // 4d. Set Betting (e.g. "Player to Win a Set" in Tennis / Volleyball / Table Tennis) -> id 192 (Home Yes) / 193 (Away Yes)
+  else if (mktLow === 'set betting' || /\bwin a set\b/i.test(selLow)) {
+    const isAway =
+      selLow.includes('(2)') || (awayLow && selLow.includes(awayLow)) || selLow.includes('away');
+    const mid = isAway ? '193' : '192';
+    targetMarket = markets.find((m) => m.id === mid);
+    outcomeCheck = findActiveOutcome(
+      targetMarket,
+      (o) => o.id === '74' || o.desc.toLowerCase() === 'yes'
+    );
+  }
+  // 5. Over / Under Totals -> id 18 (football/hockey/handball), 412 (hockey incl OT), 225 (basketball incl OT), 189 (tennis), 238/314 (volleyball)
+  else if (/^(over|under)\s+\d+(?:\.\d+)?\s+(goals|points|sets|games)$/i.test(mktLow)) {
     const ouMatch = selLow.match(/\b(over|under)\s+(\d+(?:\.\d+)?)\b/i);
     if (ouMatch) {
       const side = ouMatch[1].toLowerCase();
@@ -389,9 +400,15 @@ export function mapPredictionToSportyBetMarket(
       const candidateIds =
         prediction.sport === 'Basketball'
           ? ['225', '18']
-          : prediction.sport === 'Tennis' || prediction.sport === 'Table Tennis'
-            ? ['189', '18']
-            : ['18'];
+          : prediction.sport === 'Ice Hockey'
+            ? ['18', '412']
+            : prediction.sport === 'Tennis' || prediction.sport === 'Table Tennis'
+              ? ['189', '18']
+              : prediction.sport === 'Volleyball'
+                ? mktLow.includes('sets')
+                  ? ['314', '18']
+                  : ['238', '18']
+                : ['18'];
       for (const mid of candidateIds) {
         const m = markets.find(
           (mk) => mk.id === mid && (mk.specifier ?? '').toLowerCase() === specTarget
@@ -422,7 +439,7 @@ export function mapPredictionToSportyBetMarket(
       );
     }
   }
-  // 7. Handicap -> Asian id 16 or Basketball/Tennis spread id 223 / 187 or European id 14
+  // 7. Handicap -> Asian id 16 or Basketball/Tennis/Volleyball spread id 223 / 187 / 237
   else if (mktLow === 'handicap') {
     const hMatch = prediction.ourSelection.match(/([+-]\d+(?:\.\d+)?)/);
     if (hMatch) {
@@ -436,7 +453,7 @@ export function mapPredictionToSportyBetMarket(
         `hcp=${expectedHomeHcp > 0 ? `+${expectedHomeHcp}` : expectedHomeHcp}`,
         `hcp=${lineVal}`,
       ];
-      for (const mid of ['16', '223', '187']) {
+      for (const mid of ['16', '223', '187', '237']) {
         const found = markets.find(
           (m) => m.id === mid && specCandidates.includes((m.specifier ?? '').toLowerCase())
         );
@@ -451,10 +468,10 @@ export function mapPredictionToSportyBetMarket(
       });
     }
   }
-  // 8. Match Winner / Match Result (1X2) -> id 1 (1X2), or id 219 (Basketball incl OT), or id 186 (Tennis/Table Tennis Winner)
+  // 8. Match Winner / Match Result (1X2) -> id 1 (1X2), 219 (Basketball incl OT), 406 (Hockey incl OT), or 186 (Tennis/Table Tennis/Volleyball/Baseball Winner)
   else if (
     (mktLow === 'match winner' || mktLow === 'match result (1x2)') &&
-    !/\b(win a set|set|either half|half|quarter|period|clean sheet|nil)\b/i.test(selLow)
+    !/\b(win a set|either half|half|quarter|period|clean sheet|nil)\b/i.test(selLow)
   ) {
     const wantDraw = selLow.includes('draw (x)') || selLow === 'draw';
     const wantAway =
@@ -481,9 +498,34 @@ export function mapPredictionToSportyBetMarket(
           wantHome ? o.id === '1' || o.desc.toLowerCase() === 'home' : o.id === '3' || o.desc.toLowerCase() === 'away'
         );
       }
-    } else if (prediction.sport === 'Tennis' || prediction.sport === 'Table Tennis') {
+    } else if (
+      prediction.sport === 'Tennis' ||
+      prediction.sport === 'Table Tennis' ||
+      prediction.sport === 'Volleyball' ||
+      prediction.sport === 'Baseball' ||
+      prediction.sport === 'Badminton'
+    ) {
       targetMarket = markets.find((m) => m.id === '186') ?? markets.find((m) => m.id === '1');
       if (targetMarket?.id === '186') {
+        outcomeCheck = findActiveOutcome(targetMarket, (o) =>
+          wantHome ? o.id === '4' || o.desc.toLowerCase() === 'home' : o.id === '5' || o.desc.toLowerCase() === 'away'
+        );
+      } else {
+        outcomeCheck = findActiveOutcome(targetMarket, (o) =>
+          wantHome ? o.id === '1' || o.desc.toLowerCase() === 'home' : o.id === '3' || o.desc.toLowerCase() === 'away'
+        );
+      }
+    } else if (prediction.sport === 'Ice Hockey') {
+      // For Match Result (1X2), require regulation 1X2 (id 1); for 2-way Match Winner / Moneyline, fallback to 406 (Winner incl OT)
+      const preferOt = /\b(ot|overtime|moneyline|ml)\b/i.test(selLow);
+      const m1 = markets.find((m) => m.id === '1');
+      const m406 = markets.find((m) => m.id === '406');
+      targetMarket = preferOt
+        ? (m406 ?? m1)
+        : mktLow === 'match result (1x2)'
+          ? m1
+          : (m1 ?? m406);
+      if (targetMarket?.id === '406') {
         outcomeCheck = findActiveOutcome(targetMarket, (o) =>
           wantHome ? o.id === '4' || o.desc.toLowerCase() === 'home' : o.id === '5' || o.desc.toLowerCase() === 'away'
         );
@@ -653,14 +695,7 @@ function toSlipSelection(m: MatchedCandidate, reasonOverride?: string): SportyBe
 export function isSportyBetEligible(pred: AnalyzedPrediction): boolean {
   if (pred.decision !== 'PUBLISHED') return false;
   const tier = normalizeConfidenceTier(pred.confidence);
-  return tier === 'VERY STRONG' || tier === 'STRONG' || tier === 'MODERATE';
-}
-
-function isJustifiedModerate(m: MatchedCandidate): boolean {
-  const p = m.prediction;
-  const sbEv = p.estimatedProbability * m.sportybetOdds - 1;
-  if (sbEv < -0.05) return false;
-  return p.estimatedProbability >= 0.56 || (p.estimatedProbability >= 0.5 && sbEv >= 0.02);
+  return tier === 'VERY STRONG';
 }
 
 function scoreMatchedCandidate(m: MatchedCandidate): number {
@@ -733,69 +768,40 @@ function buildBestSelectionsSlip(
   version: number,
   nowIso: string
 ): SportyBetSlip {
-  const highTier = qualified
-    .filter((m) => {
-      const t = normalizeConfidenceTier(m.prediction.confidence);
-      return (t === 'VERY STRONG' || t === 'STRONG') && m.sportybetOdds >= 1.05;
-    })
-    .sort((a, b) => scoreMatchedCandidate(b) - scoreMatchedCandidate(a));
-
-  const justifiedMod = qualified
-    .filter(
-      (m) =>
-        normalizeConfidenceTier(m.prediction.confidence) === 'MODERATE' &&
-        isJustifiedModerate(m) &&
-        m.sportybetOdds >= 1.05
-    )
+  const veryStrongPool = qualified
+    .filter((m) => normalizeConfidenceTier(m.prediction.confidence) === 'VERY STRONG' && m.sportybetOdds >= 1.05)
     .sort((a, b) => scoreMatchedCandidate(b) - scoreMatchedCandidate(a));
 
   const chosen: MatchedCandidate[] = [];
   const usedFixtures = new Set<string>();
+  const usedEvents = new Set<string>();
   const sportCounts = new Map<string, number>();
 
-  // Pass 1: best pick from each sport among VERY STRONG / STRONG
-  for (const sp of Array.from(new Set(highTier.map((e) => e.prediction.sport)))) {
+  // Pass 1: best pick from each sport among VERY STRONG selections
+  for (const sp of Array.from(new Set(veryStrongPool.map((e) => e.prediction.sport)))) {
     if (chosen.length >= 6) break;
-    const topForSport = highTier.find(
-      (e) => e.prediction.sport === sp && !usedFixtures.has(e.prediction.fixtureKey)
+    const topForSport = veryStrongPool.find(
+      (e) =>
+        e.prediction.sport === sp &&
+        !usedFixtures.has(e.prediction.fixtureKey) &&
+        !usedEvents.has(e.sportybetEventId)
     );
     if (topForSport) {
       chosen.push(topForSport);
       usedFixtures.add(topForSport.prediction.fixtureKey);
+      usedEvents.add(topForSport.sportybetEventId);
       sportCounts.set(sp, 1);
     }
   }
 
-  // Pass 2: fill up to 6 from remaining VERY STRONG / STRONG
-  for (const cand of highTier) {
+  // Pass 2: fill up to 6 from remaining VERY STRONG picks
+  for (const cand of veryStrongPool) {
     if (chosen.length >= 6) break;
-    if (usedFixtures.has(cand.prediction.fixtureKey)) continue;
+    if (usedFixtures.has(cand.prediction.fixtureKey) || usedEvents.has(cand.sportybetEventId)) continue;
     chosen.push(cand);
     usedFixtures.add(cand.prediction.fixtureKey);
+    usedEvents.add(cand.sportybetEventId);
     sportCounts.set(cand.prediction.sport, (sportCounts.get(cand.prediction.sport) ?? 0) + 1);
-  }
-
-  // Pass 3: only if fewer than 6 high-tier picks, add justified MODERATE picks (starting with uncovered sports)
-  if (chosen.length < 6 && justifiedMod.length > 0) {
-    for (const sp of Array.from(new Set(justifiedMod.map((e) => e.prediction.sport)))) {
-      if (chosen.length >= 6) break;
-      if (sportCounts.has(sp)) continue;
-      const pick = justifiedMod.find(
-        (e) => e.prediction.sport === sp && !usedFixtures.has(e.prediction.fixtureKey)
-      );
-      if (pick) {
-        chosen.push(pick);
-        usedFixtures.add(pick.prediction.fixtureKey);
-        sportCounts.set(sp, 1);
-      }
-    }
-    for (const cand of justifiedMod) {
-      if (chosen.length >= 6) break;
-      if (usedFixtures.has(cand.prediction.fixtureKey)) continue;
-      chosen.push(cand);
-      usedFixtures.add(cand.prediction.fixtureKey);
-      sportCounts.set(cand.prediction.sport, (sportCounts.get(cand.prediction.sport) ?? 0) + 1);
-    }
   }
 
   const selections = chosen.map((c) => toSlipSelection(c));
@@ -810,7 +816,6 @@ function buildBestSelectionsSlip(
   );
 
   const tierSummary = summarizeTierComposition(selections);
-  const hasModerate = selections.some((s) => normalizeConfidenceTier(s.confidence) === 'MODERATE');
 
   return {
     id: makeSlipId(dateKey, 'BEST_SELECTIONS', version),
@@ -826,15 +831,15 @@ function buildBestSelectionsSlip(
     estimatedProbability: prob.probability,
     isCorrelated: prob.isCorrelated,
     correlationNotes: prob.correlationNotes,
-    riskLevel: selections.length >= 5 || hasModerate ? 'MODERATE' : 'LOW',
+    riskLevel: selections.length >= 5 ? 'MODERATE' : 'LOW',
     riskSummary:
       selections.length > 0
-        ? `Ranked ${selections.length} SportyBet-verified opportunities (${tierSummary}) across ${sportCounts.size} sport(s); HIGH RISK and REJECTED excluded.`
-        : 'No verified SportyBet selections qualified under VERY STRONG, STRONG, or MODERATE evidence tiers.',
+        ? `Ranked ${selections.length} SportyBet-verified opportunities (${tierSummary}) across ${sportCounts.size} sport(s); STRONG, MODERATE, HIGH RISK, and REJECTED excluded.`
+        : 'No verified SportyBet selections qualified under the VERY STRONG evidence tier.',
     explanation:
       selections.length > 0
-        ? `Prioritizes VERY STRONG and STRONG verified SportyBet opportunities across multiple sports, supplemented only by justified MODERATE picks where needed.`
-        : 'Unable to populate Best Selections because zero SportyBet-verified fixtures met VERY STRONG, STRONG, or MODERATE eligibility.',
+        ? `Selects top VERY STRONG verified SportyBet opportunities across multiple sports, strictly excluding STRONG, MODERATE, HIGH RISK, and REJECTED picks.`
+        : 'Unable to populate Best Selections because zero SportyBet-verified fixtures met VERY STRONG eligibility.',
     closestAlternative: false,
     selections,
     bookingCode: null,
@@ -887,7 +892,12 @@ function searchTwoOddsCombo(pool: MatchedCandidate[]): {
     for (let j = i + 1; j < pool.length; j++) {
       const a = pool[i];
       const b = pool[j];
-      if (a.prediction.fixtureKey === b.prediction.fixtureKey) continue;
+      if (
+        a.prediction.fixtureKey === b.prediction.fixtureKey ||
+        a.sportybetEventId === b.sportybetEventId
+      ) {
+        continue;
+      }
       const prod = a.sportybetOdds * b.sportybetOdds;
       trackClosest([a, b], prod);
       if (prod >= 1.8 && prod <= 2.2) {
@@ -908,13 +918,20 @@ function searchTwoOddsCombo(pool: MatchedCandidate[]): {
   // 3-leg combinations
   for (let i = 0; i < Math.min(18, pool.length); i++) {
     for (let j = i + 1; j < Math.min(18, pool.length); j++) {
-      if (pool[i].prediction.fixtureKey === pool[j].prediction.fixtureKey) continue;
+      if (
+        pool[i].prediction.fixtureKey === pool[j].prediction.fixtureKey ||
+        pool[i].sportybetEventId === pool[j].sportybetEventId
+      ) {
+        continue;
+      }
       const twoProd = pool[i].sportybetOdds * pool[j].sportybetOdds;
       if (twoProd > 1.95) continue;
       for (let k = j + 1; k < Math.min(18, pool.length); k++) {
         if (
           pool[k].prediction.fixtureKey === pool[i].prediction.fixtureKey ||
-          pool[k].prediction.fixtureKey === pool[j].prediction.fixtureKey
+          pool[k].prediction.fixtureKey === pool[j].prediction.fixtureKey ||
+          pool[k].sportybetEventId === pool[i].sportybetEventId ||
+          pool[k].sportybetEventId === pool[j].sportybetEventId
         ) {
           continue;
         }
@@ -941,13 +958,15 @@ function searchTwoOddsCombo(pool: MatchedCandidate[]): {
     for (let start = 0; start < Math.min(6, pool.length); start++) {
       const current: MatchedCandidate[] = [pool[start]];
       const used = new Set<string>([pool[start].prediction.fixtureKey]);
+      const usedEvents = new Set<string>([pool[start].sportybetEventId]);
       let prod = pool[start].sportybetOdds;
       for (const cand of pool) {
         if (current.length >= 5 || prod >= 2.0) break;
-        if (used.has(cand.prediction.fixtureKey)) continue;
+        if (used.has(cand.prediction.fixtureKey) || usedEvents.has(cand.sportybetEventId)) continue;
         if (prod * cand.sportybetOdds > 2.2) continue;
         current.push(cand);
         used.add(cand.prediction.fixtureKey);
+        usedEvents.add(cand.sportybetEventId);
         prod *= cand.sportybetOdds;
       }
       trackClosest(current, prod);
@@ -974,40 +993,20 @@ function buildTwoOddsSlip(
   version: number,
   nowIso: string
 ): SportyBetSlip {
-  const highTierPool = qualified
-    .filter((m) => {
-      const t = normalizeConfidenceTier(m.prediction.confidence);
-      return (t === 'VERY STRONG' || t === 'STRONG') && m.sportybetOdds >= 1.05 && m.sportybetOdds <= 2.35;
-    })
-    .sort((a, b) => scoreMatchedCandidate(b) - scoreMatchedCandidate(a))
-    .slice(0, 28);
-
-  const combinedPool = qualified
-    .filter((m) => {
-      const t = normalizeConfidenceTier(m.prediction.confidence);
-      if (t !== 'VERY STRONG' && t !== 'STRONG' && !(t === 'MODERATE' && isJustifiedModerate(m))) {
-        return false;
-      }
-      return m.sportybetOdds >= 1.05 && m.sportybetOdds <= 2.35;
-    })
+  const veryStrongPool = qualified
+    .filter(
+      (m) =>
+        normalizeConfidenceTier(m.prediction.confidence) === 'VERY STRONG' &&
+        m.sportybetOdds >= 1.05 &&
+        m.sportybetOdds <= 2.35
+    )
     .sort((a, b) => scoreMatchedCandidate(b) - scoreMatchedCandidate(a))
     .slice(0, 32);
 
-  // Try VERY STRONG / STRONG first; only consult justified MODERATE if needed to hit [1.80, 2.20]
-  const highSearch = searchTwoOddsCombo(highTierPool);
-  const fullSearch =
-    highSearch.bestCombo.length > 0 ? highSearch : searchTwoOddsCombo(combinedPool);
+  const search = searchTwoOddsCombo(veryStrongPool);
+  const chosen = search.bestCombo.length > 0 ? search.bestCombo : search.closestCombo;
 
-  const chosen =
-    highSearch.bestCombo.length > 0
-      ? highSearch.bestCombo
-      : fullSearch.bestCombo.length > 0
-        ? fullSearch.bestCombo
-        : highSearch.closestCombo.length > 0
-          ? highSearch.closestCombo
-          : fullSearch.closestCombo;
-
-  const isClosestAlt = highSearch.bestCombo.length === 0 && fullSearch.bestCombo.length === 0 && chosen.length > 0;
+  const isClosestAlt = search.bestCombo.length === 0 && chosen.length > 0;
   const selections = chosen.map((c) => toSlipSelection(c));
   const combinedOdds = calcCombinedOdds(selections);
   const prob = calculateAccumulatorProbability(
@@ -1041,23 +1040,21 @@ function buildTwoOddsSlip(
     estimatedProbability: prob.probability,
     isCorrelated: prob.isCorrelated,
     correlationNotes: prob.correlationNotes,
-    riskLevel: selections.some((s) => normalizeConfidenceTier(s.confidence) === 'MODERATE')
-      ? 'MODERATE'
-      : 'LOW',
+    riskLevel: 'LOW',
     riskSummary: exactHit
-      ? `Ticket built from ${tierSummary} SportyBet-verified leg(s), excluding HIGH RISK and REJECTED selections. Subject to pre-match variance and single-leg elimination.`
+      ? `Ticket built from ${tierSummary} SportyBet-verified leg(s), excluding STRONG, MODERATE, HIGH RISK, and REJECTED selections. Subject to pre-match variance and single-leg elimination.`
       : isClosestAlt
-        ? `Exact 1.80–2.20 target was not cleanly met; presenting closest justified alternative (${tierSummary}) at ${combinedOdds.toFixed(2)} odds without forcing weak picks.`
-        : 'Insufficient VERY STRONG, STRONG, or justified MODERATE SportyBet selections today to build a responsible 2-Odds ticket.',
+        ? `Exact 1.80–2.20 target was not cleanly met using VERY STRONG picks only; presenting closest justified alternative (${tierSummary}) at ${combinedOdds.toFixed(2)} odds without downgrading tier.`
+        : 'Insufficient VERY STRONG SportyBet selections today to build a 2-Odds ticket.',
     explanation: exactHit
-      ? `Combined ${selections.length} verified selection(s) (${tierSummary}) at live SportyBet odds for ${combinedOdds.toFixed(
+      ? `Combined ${selections.length} verified VERY STRONG selection(s) at live SportyBet odds for ${combinedOdds.toFixed(
           2
         )} total odds (${(prob.probability * 100).toFixed(1)}% joint model probability).`
       : isClosestAlt
-        ? `Closest justified alternative (${selections.length} selection(s): ${tierSummary} @ ${combinedOdds.toFixed(
+        ? `Closest VERY STRONG alternative (${selections.length} selection(s): ${tierSummary} @ ${combinedOdds.toFixed(
             2
-          )}, ${(prob.probability * 100).toFixed(1)}% joint probability) selected instead of forcing HIGH RISK or weak picks.`
-        : 'Refused to force HIGH RISK, REJECTED, conflicting, or low-quality markets just to reach 2.00 odds.',
+          )}, ${(prob.probability * 100).toFixed(1)}% joint probability) selected instead of introducing lower-tier picks.`
+        : 'Refused to include STRONG, MODERATE, HIGH RISK, or REJECTED selections just to reach 2.00 odds.',
     closestAlternative: isClosestAlt,
     selections,
     bookingCode: null,
@@ -1080,7 +1077,6 @@ function buildTargetRangeSlip(params: {
   idealOdds: number;
   minLegs: number;
   maxLegs: number;
-  allowModerate: boolean;
   qualified: MatchedCandidate[];
   version: number;
   nowIso: string;
@@ -1093,19 +1089,13 @@ function buildTargetRangeSlip(params: {
     idealOdds,
     minLegs,
     maxLegs,
-    allowModerate,
     qualified,
     version,
     nowIso,
   } = params;
 
   const pool = qualified
-    .filter((m) => {
-      if (!isSportyBetEligible(m.prediction)) return false;
-      const t = normalizeConfidenceTier(m.prediction.confidence);
-      if (t === 'MODERATE' && (!allowModerate || !isJustifiedModerate(m))) return false;
-      return m.sportybetOdds >= 1.05 && m.sportybetOdds <= 3.8;
-    })
+    .filter((m) => isSportyBetEligible(m.prediction) && m.sportybetOdds >= 1.05 && m.sportybetOdds <= 3.8)
     .sort((a, b) => scoreMatchedCandidate(b) - scoreMatchedCandidate(a))
     .slice(0, 40);
 
@@ -1117,6 +1107,7 @@ function buildTargetRangeSlip(params: {
   for (let start = 0; start < Math.min(14, pool.length); start++) {
     const current: MatchedCandidate[] = [pool[start]];
     const usedFixtures = new Set<string>([pool[start].prediction.fixtureKey]);
+    const usedEvents = new Set<string>([pool[start].sportybetEventId]);
     const usedComps = new Map<string, number>([[pool[start].prediction.competition, 1]]);
     let prod = pool[start].sportybetOdds;
 
@@ -1125,7 +1116,7 @@ function buildTargetRangeSlip(params: {
       let pickedScore = -Infinity;
 
       for (const cand of pool) {
-        if (usedFixtures.has(cand.prediction.fixtureKey)) continue;
+        if (usedFixtures.has(cand.prediction.fixtureKey) || usedEvents.has(cand.sportybetEventId)) continue;
         const nextProd = prod * cand.sportybetOdds;
         if (nextProd > maxOdds) continue;
 
@@ -1144,6 +1135,7 @@ function buildTargetRangeSlip(params: {
       if (!picked) break;
       current.push(picked);
       usedFixtures.add(picked.prediction.fixtureKey);
+      usedEvents.add(picked.sportybetEventId);
       usedComps.set(
         picked.prediction.competition,
         (usedComps.get(picked.prediction.competition) ?? 0) + 1
@@ -1221,23 +1213,23 @@ function buildTargetRangeSlip(params: {
     correlationNotes: prob.correlationNotes,
     riskLevel: category === 'TEN_ODDS' ? 'ELEVATED' : 'MODERATE',
     riskSummary: !hasSelections
-      ? `Insufficient VERY STRONG, STRONG, or justified MODERATE SportyBet selections to construct a responsible ${meta.label} accumulator.`
+      ? `Insufficient VERY STRONG SportyBet selections to construct a responsible ${meta.label} accumulator.`
       : category === 'TEN_ODDS'
         ? `Multi-leg accumulator (${selections.length} legs: ${tierSummary}) carries compounding variance: joint probability is ${(
             prob.probability * 100
-          ).toFixed(1)}%. HIGH RISK and REJECTED excluded.`
+          ).toFixed(1)}%. STRONG, MODERATE, HIGH RISK, and REJECTED excluded.`
         : `Balanced ${selections.length}-leg accumulator (${tierSummary}) across ${
             new Set(selections.map((s) => s.competition)).size
           } competition(s). Any single losing leg settles the ticket as lost.`,
     explanation: !hasSelections
-      ? `No justified combination of eligible selections reached ${minOdds.toFixed(2)}–${maxOdds.toFixed(2)}; refused to include HIGH RISK, REJECTED, or unverified picks.`
+      ? `No combination of VERY STRONG SportyBet selections reached ${minOdds.toFixed(2)}–${maxOdds.toFixed(2)}; refused to include lower tiers or unverified picks.`
       : isClosestAlt
         ? `Exact target (${minOdds.toFixed(2)}–${maxOdds.toFixed(
             2
-          )}) could not be reached cleanly; showing the closest justified alternative (${tierSummary} @ ${combinedOdds.toFixed(
+          )}) could not be reached cleanly with VERY STRONG picks only; showing the closest VERY STRONG combination (${tierSummary} @ ${combinedOdds.toFixed(
             2
           )}).`
-        : `Constructed ${selections.length}-leg combination (${tierSummary}) prioritizing stronger SportyBet-verified markets, balancing joint probability (${(
+        : `Constructed ${selections.length}-leg VERY STRONG combination balancing joint probability (${(
             prob.probability * 100
           ).toFixed(1)}%) and competition diversity.`,
     closestAlternative: isClosestAlt,
@@ -1263,16 +1255,7 @@ function buildMaximumOddsSlip(
 ): SportyBetSlip {
   const cap = Math.max(3, Math.min(25, maxSelectionsCap));
   const pool = qualified
-    .filter((m) => {
-      if (!isSportyBetEligible(m.prediction)) return false;
-      if (
-        normalizeConfidenceTier(m.prediction.confidence) === 'MODERATE' &&
-        !isJustifiedModerate(m)
-      ) {
-        return false;
-      }
-      return m.sportybetOdds >= 1.05;
-    })
+    .filter((m) => isSportyBetEligible(m.prediction) && m.sportybetOdds >= 1.05)
     .sort((a, b) => {
       const sa = scoreMatchedCandidate(a) + Math.min(0.16, (a.sportybetOdds - 1) * 0.07);
       const sb = scoreMatchedCandidate(b) + Math.min(0.16, (b.sportybetOdds - 1) * 0.07);
@@ -1281,11 +1264,13 @@ function buildMaximumOddsSlip(
 
   const chosen: MatchedCandidate[] = [];
   const usedFixtures = new Set<string>();
+  const usedEvents = new Set<string>();
   for (const cand of pool) {
     if (chosen.length >= cap) break;
-    if (usedFixtures.has(cand.prediction.fixtureKey)) continue;
+    if (usedFixtures.has(cand.prediction.fixtureKey) || usedEvents.has(cand.sportybetEventId)) continue;
     chosen.push(cand);
     usedFixtures.add(cand.prediction.fixtureKey);
+    usedEvents.add(cand.sportybetEventId);
   }
 
   const selections = chosen.map((c) => toSlipSelection(c));
@@ -1309,7 +1294,7 @@ function buildMaximumOddsSlip(
     version,
     isActive: true,
     status: selections.length >= 2 ? 'READY' : selections.length === 1 ? 'PARTIAL' : 'INSUFFICIENT_PICKS',
-    targetRangeLabel: `Up to ${cap} Eligible Picks (VERY STRONG / STRONG / MODERATE) · High Variance`,
+    targetRangeLabel: `Up to ${cap} VERY STRONG Picks Only · High Variance`,
     combinedOdds,
     estimatedProbability: prob.probability,
     isCorrelated: prob.isCorrelated,
@@ -1320,11 +1305,11 @@ function buildMaximumOddsSlip(
         ? `HIGH VARIANCE accumulator (${selections.length} legs: ${tierSummary}, cap ${cap}). Joint win probability is ${(
             prob.probability * 100
           ).toFixed(2)}%—high combined odds reflect compounding failure risk across legs.`
-        : 'Insufficient VERY STRONG, STRONG, or justified MODERATE SportyBet selections to build a Maximum Odds accumulator.',
+        : 'Insufficient VERY STRONG SportyBet selections to build a Maximum Odds accumulator.',
     explanation:
       selections.length > 0
-        ? `Included ${selections.length} distinct verified fixtures (${tierSummary}) up to the ${cap}-selection cap, strictly excluding HIGH RISK and REJECTED picks.`
-        : 'No eligible SportyBet markets available for Maximum Odds generation.',
+        ? `Included ${selections.length} distinct verified VERY STRONG fixtures up to the ${cap}-selection cap, strictly excluding STRONG, MODERATE, HIGH RISK, and REJECTED picks.`
+        : 'No VERY STRONG SportyBet markets available for Maximum Odds generation.',
     closestAlternative: false,
     selections,
     bookingCode: null,
@@ -1351,7 +1336,7 @@ export function buildAllFiveSlips(params: {
   const nowDateKey = getLagosDateKey();
   const nowMinutesLagos = getLagosTimeMinutes();
 
-  // Strictly enforce: live-verified on SportyBet, PENDING (not settled/started), and ONLY VERY STRONG / STRONG / MODERATE (NEVER HIGH RISK or REJECTED)
+  // Strictly enforce: live-verified on SportyBet, PENDING (not settled/started), and ONLY VERY STRONG predictions
   const qualified = matchedCandidates.filter(
     (m) =>
       (m.availabilityStatus === 'VERIFIED' || m.availabilityStatus === 'ODDS_CHANGED') &&
@@ -1388,7 +1373,6 @@ export function buildAllFiveSlips(params: {
         idealOdds: 4.8,
         minLegs: 3,
         maxLegs: 10,
-        allowModerate: true,
         qualified,
         version: nextVersions.THREE_TO_SEVEN_ODDS ?? 1,
         nowIso,
@@ -1405,7 +1389,6 @@ export function buildAllFiveSlips(params: {
         idealOdds: 10.0,
         minLegs: 4,
         maxLegs: 14,
-        allowModerate: true,
         qualified,
         version: nextVersions.TEN_ODDS ?? 1,
         nowIso,
@@ -1438,7 +1421,10 @@ export function settleSlipFromPredictions(
   pendingLegCount: number;
 } {
   const updatedSelections = slip.selections.map((sel) => {
-    const latest = predictionMap.get(sel.predictionId);
+    const compKey = `${slip.dateKey}::${normalizeTeamName(sel.homeTeam)}::${normalizeTeamName(
+      sel.awayTeam
+    )}::${sel.market}::${sel.ourSelection}`;
+    const latest = predictionMap.get(sel.predictionId) ?? predictionMap.get(compKey);
     if (!latest) return sel;
     return {
       ...sel,

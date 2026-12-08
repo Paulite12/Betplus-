@@ -30,7 +30,7 @@ const DEFAULT_STATUS: SystemStatusResponse = {
   resultsCheckIntervalMinutes: 30,
   isPipelineRunning: false,
   lastSuccessfulScan: null,
-  activeModelVersion: 'v2.2.0-quant-5tier',
+  activeModelVersion: 'v2.3.0-quant-multisport',
   providers: [],
 };
 
@@ -39,7 +39,7 @@ const DEFAULT_REPORT: DailyReport = {
   displayDate: '',
   publishedAt: '',
   status: 'NOT_RUN',
-  modelVersion: 'v2.2.0-quant-5tier',
+  modelVersion: 'v2.3.0-quant-multisport',
   totalWebsitesScanned: 0,
   totalSectionsDiscovered: 0,
   totalSectionsScanned: 0,

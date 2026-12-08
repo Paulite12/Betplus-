@@ -24,6 +24,13 @@ test('sport and market normalization preserve distinct markets', () => {
   assert.equal(normalizeSport(undefined, 'Free Basketball Tips', 'Lithuania: NKL'), 'Basketball');
   assert.equal(normalizeSport(undefined, 'Daily Table Tennis Prediction', 'TT Cup'), 'Table Tennis');
   assert.equal(normalizeSport(undefined, 'Free Ice Hockey Prediction', 'Russia: KHL'), 'Ice Hockey');
+  // Football fixtures promoted onto Basketball/Tennis/Hockey pages must normalize as Football
+  assert.equal(
+    normalizeSport(undefined, 'Free Basketball Tips Today', 'England: Premier League'),
+    'Football'
+  );
+  assert.equal(normalizeSport(undefined, 'Free Hockey Tips', 'Spain: La Liga'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Free Hockey Tips', 'England: Championship'), 'Football');
 
   const m1 = normalizeMarketAndSelection('Over 1.5 Goals', 'Over 1.5', 'Arsenal', 'Chelsea');
   const m2 = normalizeMarketAndSelection('1X', 'Double Chance', 'Arsenal', 'Chelsea');
@@ -33,14 +40,28 @@ test('sport and market normalization preserve distinct markets', () => {
     'Israel U19 W',
     'Italy U19 W'
   );
+  const m4 = normalizeMarketAndSelection('Home/Away', 'Ice Hockey', 'Trinec', 'Sparta Prague', 'Ice Hockey');
+  const m5 = normalizeMarketAndSelection('Draw/Away', 'Ice Hockey', 'Kometa', 'Pardubice', 'Ice Hockey');
+  const m6 = normalizeMarketAndSelection('Over 131.5', 'Basketball', 'Duke', 'NC State', 'Basketball');
+  const m7 = normalizeMarketAndSelection('Over 3.5', 'Volleyball', 'Modena', 'Trentino', 'Volleyball');
   assert.equal(m1.market, 'Over 1.5 Goals');
   assert.equal(m2.market, 'Double Chance');
   assert.equal(m3.normalizedSelection, 'Italy U19 W Win & Over 1.5');
+  assert.equal(m4.market, 'Double Chance');
+  assert.equal(m4.normalizedSelection, '12 (Trinec or Sparta Prague)');
+  assert.equal(m5.market, 'Double Chance');
+  assert.equal(m5.normalizedSelection, 'X2 (Draw or Pardubice)');
+  assert.equal(m6.market, 'Over 131.5 Points');
+  assert.equal(m7.market, 'Over 3.5 Sets');
   assert.notEqual(m1.market, m2.market);
 
   const key1 = canonicalFixtureKey('2026-12-03', 'Football', 'FC Arsenal', 'Chelsea FC');
   const key2 = canonicalFixtureKey('2026-12-03', 'Football', 'Arsenal', 'Chelsea');
   assert.equal(key1, key2);
+  assert.equal(
+    canonicalFixtureKey('2026-12-08', 'Football', 'Manchester Utd', 'RB Leipzig'),
+    canonicalFixtureKey('2026-12-08', 'Football', 'Manchester United', 'RB Leipzig')
+  );
 });
 
 test('date & kickoff validation flags past events', () => {
@@ -341,5 +362,34 @@ test('prop markets do not misclassify as Match Winner and enforce exact settleme
       awayScore: 1,
     }).status,
     'LOST'
+  );
+
+  // Win Either Half settles accurately when periodScores are verified
+  assert.equal(
+    settlePredictionMarket({
+      market: 'Win Either Half',
+      selection: 'Tottenham Win Either Half',
+      homeTeam: 'Tottenham',
+      awayTeam: 'Fulham',
+      homeScore: 1,
+      awayScore: 1,
+      periodScores: [
+        { home: 0, away: 1 },
+        { home: 1, away: 0 },
+      ],
+    }).status,
+    'WON'
+  );
+  assert.equal(
+    settlePredictionMarket({
+      market: 'Set Betting',
+      selection: 'Nadal to Win a Set',
+      homeTeam: 'Nadal',
+      awayTeam: 'Zverev',
+      homeScore: 1,
+      awayScore: 2,
+      sport: 'Tennis',
+    }).status,
+    'WON'
   );
 });

@@ -66,17 +66,23 @@ const PREDICTION_PATH_HINTS = [
   '/table-tennis',
   '/baseball',
   '/rugby',
+  '/cricket',
+  '/badminton',
+  '/snooker',
+  '/darts',
   '/esports',
   '/matches/',
 ];
 
-function isPredictionLink(urlStr: string): boolean {
+function isPredictionLink(urlStr: string, isNav: boolean): boolean {
   try {
     const u = new URL(urlStr);
     if (!u.hostname.includes('victorspredict.com')) return false;
     const p = u.pathname.toLowerCase();
     if (p === '/' || p === '') return true;
     if (NON_PREDICTION_PATHS.some((np) => p.startsWith(np))) return false;
+    // Skip SEO keyword mirror subpages under /predictions/ unless linked directly in primary navigation
+    if (p.startsWith('/predictions/') && !isNav) return false;
     return PREDICTION_PATH_HINTS.some((hint) => p.startsWith(hint) || p.includes('predictions'));
   } catch {
     return false;
@@ -263,15 +269,24 @@ export async function collectVictorsPredict(
     } catch {
       return;
     }
-    if (!isPredictionLink(abs)) return;
+    const isNav = $home(el).closest('nav, header').length > 0;
+    if (!isPredictionLink(abs, isNav)) return;
     if (!discoveredMap.has(abs)) {
       const label = $home(el).text().replace(/\s+/g, ' ').trim() || abs.replace(BASE_URL, '');
-      const isNav = $home(el).closest('nav, header').length > 0;
       discoveredMap.set(abs, { url: abs, label: label.slice(0, 80), from: isNav ? 'nav' : 'sublink' });
     }
   });
 
-  const discoveredList = Array.from(discoveredMap.values()).slice(0, 45);
+  const discoveredList = Array.from(discoveredMap.values())
+    .sort((a, b) => {
+      const aSport = /\/(basketball|hockey|handball|tennis|volleyball|baseball|rugby|cricket|esports)/i.test(a.url)
+        ? 0
+        : 1;
+      const bSport = /\/(basketball|hockey|handball|tennis|volleyball|baseball|rugby|cricket|esports)/i.test(b.url)
+        ? 0
+        : 1;
+      return aSport - bSport;
+    });
   const sectionAudits: SectionAudit[] = [];
   const rawPredictions: RawPrediction[] = [];
   const nowMinutesLagos = getLagosTimeMinutes();
@@ -433,7 +448,13 @@ export async function collectVictorsPredict(
       secRaw++;
 
       const sport = normalizeSport(sportHint, sec.label, league);
-      const { market, normalizedSelection } = normalizeMarketAndSelection(rawTip, sec.label, homeTeam, awayTeam);
+      const { market, normalizedSelection } = normalizeMarketAndSelection(
+        rawTip,
+        sec.label,
+        homeTeam,
+        awayTeam,
+        sport
+      );
       const oddsVal = Number.parseFloat(rawOddsStr);
       const odds = oddsVal && Number.isFinite(oddsVal) && oddsVal > 1 ? oddsVal : null;
       const confMatch = rawConfStr.match(/(\d{1,3})%/);

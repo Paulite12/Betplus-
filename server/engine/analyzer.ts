@@ -79,9 +79,11 @@ async function runGeminiBatchEvaluation(
   }));
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Independently evaluate each sports prediction on its EXACT original market and selection (${batch.length} candidates).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Independently evaluate each sports prediction on its EXACT original market and selection (${batch.length} candidates).
 Apply strict sport-specific reasoning:
 - Football: goals/xG proxies, attacking & defensive rates, home/away splits, Elo strength gap, competition context, fixture congestion/rotation.
 - Basketball: offensive/defensive ratings, pace, scoring efficiency, rebounds/turnovers, spread/total variance.
@@ -99,35 +101,41 @@ Evidence-Based 5-Tier Classification & Integrity Rules:
 
 Candidates JSON:
 ${JSON.stringify(payload)}`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You are an institutional quantitative sports analyst evaluating exact original betting markets across five evidence-based risk tiers. Return strictly structured JSON without inventing facts or hyping outcomes.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              candidateKey: { type: Type.STRING },
-              probabilityAdjustment: { type: Type.NUMBER },
-              hasAnalyticalConflict: { type: Type.BOOLEAN },
-              hasUnresolvedRisk: { type: Type.BOOLEAN },
-              sportFactorSummary: { type: Type.STRING },
-              mainRiskWarning: { type: Type.STRING },
-              recommendedDecision: { type: Type.STRING },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are an institutional quantitative sports analyst evaluating exact original betting markets across five evidence-based risk tiers. Return strictly structured JSON without inventing facts or hyping outcomes.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                candidateKey: { type: Type.STRING },
+                probabilityAdjustment: { type: Type.NUMBER },
+                hasAnalyticalConflict: { type: Type.BOOLEAN },
+                hasUnresolvedRisk: { type: Type.BOOLEAN },
+                sportFactorSummary: { type: Type.STRING },
+                mainRiskWarning: { type: Type.STRING },
+                recommendedDecision: { type: Type.STRING },
+              },
+              required: [
+                'candidateKey',
+                'probabilityAdjustment',
+                'hasAnalyticalConflict',
+                'hasUnresolvedRisk',
+                'sportFactorSummary',
+                'mainRiskWarning',
+              ],
             },
-            required: [
-              'candidateKey',
-              'probabilityAdjustment',
-              'hasAnalyticalConflict',
-              'hasUnresolvedRisk',
-              'sportFactorSummary',
-              'mainRiskWarning',
-            ],
           },
         },
-      },
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Gemini evaluation timeout (20s)')), 20_000);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
     });
 
     const text = (response.text ?? '[]').trim();

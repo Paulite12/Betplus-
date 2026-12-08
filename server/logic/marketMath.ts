@@ -100,6 +100,9 @@ export function normalizeTeamName(name: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club)\b/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\butd\b/g, 'united')
+    .replace(/\bst\b/g, 'saint')
+    .replace(/\bath\b/g, 'athletic')
     .trim()
     .replace(/\s+/g, ' ');
 }
@@ -120,12 +123,73 @@ export function normalizeSport(
   sectionName: string,
   league: string
 ): string {
-  const combined = `${sportHint || ''} ${sectionName} ${league}`.toLowerCase();
+  const leagueLow = (league || '').toLowerCase();
 
-  if (combined.includes('table tennis') || combined.includes('tt cup') || combined.includes('setka cup')) {
+  // Check explicit league markers first so promoted football cards on sport pages are classified accurately
+  if (leagueLow.includes('tt cup') || leagueLow.includes('setka cup') || leagueLow.includes('table tennis')) {
     return 'Table Tennis';
   }
-  if (combined.includes('ice hockey') || combined.includes('nhl') || combined.includes('khl') || combined.includes('shl')) {
+  if (
+    /\b(atp|wta|itf)\b/i.test(leagueLow) ||
+    leagueLow.includes('challenger men') ||
+    leagueLow.includes('challenger women') ||
+    leagueLow.includes('grand slam')
+  ) {
+    return 'Tennis';
+  }
+  if (
+    /\b(nba|wnba|euroleague|eurocup|vtb united|basket liga|tkbl|kvindebasketligaen|liga femenina|tb2l|cba|pro a|lnb|acb|w league)\b/i.test(
+      leagueLow
+    ) ||
+    leagueLow.includes('basketball')
+  ) {
+    return 'Basketball';
+  }
+  if (
+    /\b(nhl|ahl|ohl|whl|qmjhl|khl|shl|liiga|extraleague|maxa liga|hockeyettan|hockeyallsvenskan|alps hockey league)\b/i.test(
+      leagueLow
+    ) ||
+    leagueLow.includes('ice hockey')
+  ) {
+    return 'Ice Hockey';
+  }
+  if (/\b(ehf|handbold|andebol|handball)\b/i.test(leagueLow)) {
+    return 'Handball';
+  }
+  if (/\b(cev|plusliga|superlega|volleyball)\b/i.test(leagueLow)) {
+    return 'Volleyball';
+  }
+  if (/\b(mlb|npb|kbo|baseball)\b/i.test(leagueLow)) {
+    return 'Baseball';
+  }
+  if (leagueLow.includes('rugby')) {
+    return 'Rugby';
+  }
+  if (leagueLow.includes('cricket')) {
+    return 'Cricket';
+  }
+  const hasNonFootballMarker =
+    /\b(basketball|basket|volleyball|handball|hockey|rugby|tennis|cricket|baseball|futsal|del|vhl|mhl|extraliga)\b/i.test(
+      leagueLow
+    );
+  if (
+    !hasNonFootballMarker &&
+    (/\b(premier league|championship|league one|league two|national league|efl|fa cup|carabao|la liga|laliga|laliga2|segunda|serie a|serie b|coppa italia|bundesliga|2\. bundesliga|dfb pokal|ligue 1|ligue 2|coupe de france|eredivisie|eerste divisie|primeira liga|liga portugal|jupiler|pro league|super lig|premiership|champions league|europa league|conference league|uefa youth league|copa del rey|libertadores|sudamericana|brasileirao|mls|saudi pro league|npfl|caf champions)\b/i.test(
+      leagueLow
+    ) ||
+      /\b(england|scotland|wales|ireland|spain|italy|germany|france|netherlands|portugal|belgium|turkey|greece|brazil|argentina|nigeria)\s*:\s*(premier|championship|league one|league two|national|serie [ab]|la ?liga|bundesliga|ligue [12]|eredivisie|primeira|super lig|premiership|copa|cup|segunda|primera)/i.test(
+        leagueLow
+      ))
+  ) {
+    return 'Football';
+  }
+
+  const combined = `${sportHint || ''} ${sectionName} ${league}`.toLowerCase();
+
+  if (combined.includes('table tennis') || combined.includes('table-tennis') || combined.includes('tt cup') || combined.includes('setka cup')) {
+    return 'Table Tennis';
+  }
+  if (combined.includes('ice hockey') || combined.includes('ice-hockey') || combined.includes('nhl') || combined.includes('khl') || combined.includes('shl')) {
     return 'Ice Hockey';
   }
   if (combined.includes('field hockey')) {
@@ -151,6 +215,9 @@ export function normalizeSport(
   }
   if (combined.includes('rugby')) {
     return 'Rugby';
+  }
+  if (combined.includes('cricket')) {
+    return 'Cricket';
   }
   if (combined.includes('esport') || combined.includes('dota') || combined.includes('cs2') || combined.includes('league of legends') || combined.includes('valorant')) {
     return 'Esports';
@@ -181,7 +248,8 @@ export function normalizeMarketAndSelection(
   rawSelection: string,
   sectionName: string,
   homeTeam: string,
-  awayTeam: string
+  awayTeam: string,
+  sportHint?: string
 ): { market: string; normalizedSelection: string } {
   const s = rawSelection.trim();
   const low = s.toLowerCase();
@@ -287,14 +355,37 @@ export function normalizeMarketAndSelection(
     return { market: 'Half Time Market', normalizedSelection: s };
   }
 
-  // Double Chance
-  if (low === '1x' || low === 'home or draw' || (hLow && low === `${hLow} or draw`) || low === '1 or x') {
+  // Double Chance (including slash formats like Home/Away, Draw/Away, Home/Draw)
+  if (
+    low === '1x' ||
+    low === 'home or draw' ||
+    low === 'home/draw' ||
+    low === 'draw/home' ||
+    low === '1/x' ||
+    (hLow && low === `${hLow} or draw`) ||
+    low === '1 or x'
+  ) {
     return { market: 'Double Chance', normalizedSelection: `1X (${homeTeam} or Draw)` };
   }
-  if (low === 'x2' || low === '2x' || low === 'away or draw' || (aLow && low === `${aLow} or draw`) || low === 'draw or away') {
+  if (
+    low === 'x2' ||
+    low === '2x' ||
+    low === 'away or draw' ||
+    low === 'draw/away' ||
+    low === 'away/draw' ||
+    low === 'x/2' ||
+    (aLow && low === `${aLow} or draw`) ||
+    low === 'draw or away'
+  ) {
     return { market: 'Double Chance', normalizedSelection: `X2 (Draw or ${awayTeam})` };
   }
-  if (low === '12' || low === 'home or away' || low === '1 or 2') {
+  if (
+    low === '12' ||
+    low === 'home or away' ||
+    low === 'home/away' ||
+    low === '1/2' ||
+    low === '1 or 2'
+  ) {
     return { market: 'Double Chance', normalizedSelection: `12 (${homeTeam} or ${awayTeam})` };
   }
 
@@ -303,7 +394,16 @@ export function normalizeMarketAndSelection(
   if (ouMatch) {
     const side = ouMatch[1] === 'over' ? 'Over' : 'Under';
     const line = ouMatch[2];
-    const unit = low.includes('point') ? 'Points' : 'Goals';
+    const lineNum = Number(line);
+    const spLow = (sportHint || '').toLowerCase();
+    const unit =
+      low.includes('point') || spLow === 'basketball' || lineNum >= 60
+        ? 'Points'
+        : low.includes('set') || (spLow === 'volleyball' && lineNum <= 5.5)
+          ? 'Sets'
+          : low.includes('game') || (spLow === 'tennis' && lineNum >= 10)
+            ? 'Games'
+            : 'Goals';
     return {
       market: `${side} ${line} ${unit}`,
       normalizedSelection: `${side} ${line} ${unit}`,
@@ -472,7 +572,7 @@ export function classifyConfidenceAndDecision(params: {
   if (
     p >= 0.66 &&
     evidenceStrength >= 0.52 &&
-    (hasCompleteStatisticalData || evidenceStrength >= 0.6) &&
+    (hasCompleteStatisticalData || evidenceStrength >= 0.56) &&
     (ev === null || ev >= -0.045) &&
     modelBookmakerGap <= 0.22
   ) {
@@ -490,10 +590,21 @@ export function settlePredictionMarket(params: {
   awayTeam: string;
   homeScore: number | null;
   awayScore: number | null;
+  periodScores?: Array<{ home: number; away: number }>;
   eventState?: 'FINISHED' | 'POSTPONED' | 'ABANDONED' | 'CANCELLED' | 'RETIRED' | 'UNCONFIRMED';
   sport?: string;
 }): { status: PredictionStatus; notes: string } {
-  const { market, selection, homeTeam, awayTeam, homeScore, awayScore, eventState, sport } = params;
+  const {
+    market,
+    selection,
+    homeTeam,
+    awayTeam,
+    homeScore,
+    awayScore,
+    periodScores,
+    eventState,
+    sport,
+  } = params;
 
   if (eventState === 'POSTPONED') {
     return { status: 'POSTPONED', notes: 'Event postponed; awaiting official rescheduling or void settlement.' };
@@ -625,7 +736,61 @@ export function settlePredictionMarket(params: {
     }
   }
 
-  // 7b. Period/Prop Markets (never mis-settle Half/Set props as Full-Time Match Winner)
+  // 7b. Period/Prop Markets (use half/set period scores when available; otherwise leave UNCONFIRMED)
+  if (mkt.includes('set betting') || sel.includes('win a set')) {
+    const isAway = sel.includes(aLow) || sel.includes('(2)') || sel.includes('away');
+    const setsWon = isAway ? awayScore : homeScore;
+    if (sel.includes('win a set') || sel.includes('at least 1 set')) {
+      const won = setsWon >= 1;
+      return {
+        status: won ? 'WON' : 'LOST',
+        notes: `Final set score ${homeScore}-${awayScore} (${setsWon} set(s) won).`,
+      };
+    }
+  }
+
+  if (mkt.includes('win either half') && periodScores && periodScores.length >= 2) {
+    const isAway = sel.includes(aLow) || sel.includes('(2)') || sel.includes('away');
+    const p1 = periodScores[0];
+    const p2 = periodScores[1];
+    const won = isAway
+      ? p1.away > p1.home || p2.away > p2.home
+      : p1.home > p1.away || p2.home > p2.away;
+    return {
+      status: won ? 'WON' : 'LOST',
+      notes: `Halves ${p1.home}-${p1.away}, ${p2.home}-${p2.away} (FT ${homeScore}-${awayScore}) settled for Win Either Half.`,
+    };
+  }
+
+  if (mkt.includes('win both halves') && periodScores && periodScores.length >= 2) {
+    const isAway = sel.includes(aLow) || sel.includes('(2)') || sel.includes('away');
+    const p1 = periodScores[0];
+    const p2 = periodScores[1];
+    const won = isAway
+      ? p1.away > p1.home && p2.away > p2.home
+      : p1.home > p1.away && p2.home > p2.away;
+    return {
+      status: won ? 'WON' : 'LOST',
+      notes: `Halves ${p1.home}-${p1.away}, ${p2.home}-${p2.away} (FT ${homeScore}-${awayScore}) settled for Win Both Halves.`,
+    };
+  }
+
+  if ((mkt.includes('1st half') || mkt.includes('half time')) && periodScores && periodScores.length >= 1) {
+    const h1 = periodScores[0];
+    if (sel.includes('draw') || sel === 'x') {
+      return {
+        status: h1.home === h1.away ? 'WON' : 'LOST',
+        notes: `1st Half score ${h1.home}-${h1.away} settled for HT Draw.`,
+      };
+    }
+    const isAway = sel.includes(aLow) || sel.includes('(2)') || sel.includes('away');
+    const won = isAway ? h1.away > h1.home : h1.home > h1.away;
+    return {
+      status: won ? 'WON' : 'LOST',
+      notes: `1st Half score ${h1.home}-${h1.away} settled for HT result.`,
+    };
+  }
+
   if (
     mkt.includes('win either half') ||
     mkt.includes('win both halves') ||

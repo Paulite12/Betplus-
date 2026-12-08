@@ -10,6 +10,7 @@ import {
   getNextSlipVersionMap,
   getSetting,
   getSportyBetSlipById,
+  getSportyBetVerificationsByDate,
   insertSportyBetRequestLog,
   saveSportyBetSlipsVersioned,
   saveSportyBetVerifications,
@@ -18,10 +19,10 @@ import {
   updateSportyBetSlipFields,
 } from '../db';
 import { getLagosDateKey } from '../logic/marketMath';
+import { partitionCategoriesForBuild } from './deskPolicy';
 import {
   buildAllFiveSlips,
   mapPredictionToSportyBetMarket,
-  type MatchedCandidate,
 } from './slipBuilder';
 import {
   fetchSportyBetEventDetail,
@@ -44,6 +45,7 @@ export function setSportyBetMaxSelectionsCap(cap: number): number {
 export async function buildDailySportyBetDesk(params: {
   dateKey?: string;
   onlyCategory?: SlipCategory;
+  forceRegenerate?: boolean;
 }): Promise<{
   ok: boolean;
   dateKey: string;
@@ -51,9 +53,35 @@ export async function buildDailySportyBetDesk(params: {
   slips: SportyBetSlip[];
   verifiedCount: number;
   unavailableCount: number;
+  preservedExisting?: boolean;
   message: string;
 }> {
   const dateKey = params.dateKey ?? getLagosDateKey();
+  const existingActive = getActiveSportyBetSlipsByDate(dateKey);
+  const { lockedSlips, categoriesToBuild } = partitionCategoriesForBuild({
+    existingActiveSlips: existingActive,
+    onlyCategory: params.onlyCategory,
+    forceRegenerate: params.forceRegenerate,
+  });
+
+  if (categoriesToBuild.length === 0) {
+    const existingVerifications = getSportyBetVerificationsByDate(dateKey);
+    const verifiedCount = existingVerifications.filter(
+      (v) => v.availabilityStatus === 'VERIFIED' || v.availabilityStatus === 'ODDS_CHANGED'
+    ).length;
+    const unavailableCount = existingVerifications.length - verifiedCount;
+    return {
+      ok: true,
+      dateKey,
+      sportybetReachable: true,
+      slips: existingActive,
+      verifiedCount,
+      unavailableCount,
+      preservedExisting: true,
+      message: `Daily SportyBet booking codes for ${dateKey} are verified and locked (${lockedSlips.length} slip(s) preserved unchanged).`,
+    };
+  }
+
   const predictions = getAnalyzedPredictionsByDate(dateKey);
 
   if (predictions.length === 0) {
@@ -61,7 +89,7 @@ export async function buildDailySportyBetDesk(params: {
       ok: false,
       dateKey,
       sportybetReachable: true,
-      slips: [],
+      slips: existingActive,
       verifiedCount: 0,
       unavailableCount: 0,
       message: `No BetPulse predictions found for ${dateKey}. Run the daily prediction scan first.`,
@@ -142,13 +170,14 @@ export async function buildDailySportyBetDesk(params: {
 
   const maxSelectionsCap = getSportyBetMaxSelectionsCap();
   const nextVersions = getNextSlipVersionMap(dateKey);
+  const targetCategorySet = new Set(categoriesToBuild);
   const builtSlips = buildAllFiveSlips({
     dateKey,
     matchedCandidates: verification.matchedCandidates,
     maxSelectionsCap,
     nextVersions,
     onlyCategory: params.onlyCategory,
-  });
+  }).filter((s) => targetCategorySet.has(s.category));
 
   // Refresh live SportyBet odds on selected legs immediately prior to booking-code generation
   const selectedEventIds = Array.from(
@@ -232,8 +261,9 @@ export async function buildDailySportyBetDesk(params: {
     slips: getActiveSportyBetSlipsByDate(dateKey),
     verifiedCount: verification.matchedCandidates.length,
     unavailableCount: verification.unavailableRecords.length,
+    preservedExisting: lockedSlips.length > 0,
     message: verification.sportybetReachable
-      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria and built ${builtSlips.length} slip(s).`
+      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria; built ${builtSlips.length} slip(s)${lockedSlips.length > 0 ? ` and preserved ${lockedSlips.length} locked slip(s)` : ''}.`
       : 'SportyBet Nigeria could not be reached; predictions preserved and verification marked pending.',
   };
 }
