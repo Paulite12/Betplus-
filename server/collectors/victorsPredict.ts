@@ -10,6 +10,7 @@ import {
 } from '../logic/marketMath';
 import {
   computeLayoutFingerprint,
+  discoverSitemapUrls,
   detectRestrictedAccess,
   fetchRobotsTxt,
   fetchWithRetry,
@@ -276,6 +277,18 @@ export async function collectVictorsPredict(
       discoveredMap.set(abs, { url: abs, label: label.slice(0, 80), from: isNav ? 'nav' : 'sublink' });
     }
   });
+
+  // Add prediction sections indexed by the site's published sitemap(s).
+  // Sitemap URLs are candidates only; the source-specific filter excludes unrelated pages.
+  const sitemapUrls = await discoverSitemapUrls(BASE_URL, robots);
+  for (const abs of sitemapUrls) {
+    if (!isPredictionLink(abs, true)) continue;
+    if (!discoveredMap.has(abs)) {
+      let label = abs.replace(BASE_URL, '').replace(/\/$/, '').split('/').filter(Boolean).pop() || 'Sitemap section';
+      label = decodeURIComponent(label).replace(/[-_]+/g, ' ').slice(0, 80);
+      discoveredMap.set(abs, { url: abs, label, from: 'sitemap' });
+    }
+  }
 
   const discoveredList = Array.from(discoveredMap.values())
     .sort((a, b) => {
