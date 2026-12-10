@@ -119,3 +119,72 @@ export function computeLayoutFingerprint($: cheerio.CheerioAPI, selectors: strin
 export function politeDelay(ms: number = 120): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
+
+/**
+ * Discover same-origin URLs listed in robots.txt sitemaps (and the conventional
+ * /sitemap.xml fallback). Sitemap indexes are followed with strict bounds so a
+ * malformed or unexpectedly large sitemap cannot create an unbounded scan.
+ * Callers must still apply their source-specific prediction-page filter.
+ */
+export async function discoverSitemapUrls(
+  baseUrl: string,
+  rules: RobotsRules,
+  options: { maxSitemaps?: number; maxUrls?: number } = {}
+): Promise<string[]> {
+  const maxSitemaps = Math.max(1, Math.min(12, options.maxSitemaps ?? 6));
+  const maxUrls = Math.max(1, Math.min(1000, options.maxUrls ?? 400));
+  const origin = new URL(baseUrl).origin;
+  const queue = [...rules.sitemaps, new URL('/sitemap.xml', baseUrl).toString()];
+  const visitedSitemaps = new Set<string>();
+  const discovered = new Set<string>();
+
+  while (queue.length > 0 && visitedSitemaps.size < maxSitemaps && discovered.size < maxUrls) {
+    const sitemapUrl = queue.shift()!;
+    if (visitedSitemaps.has(sitemapUrl)) continue;
+    visitedSitemaps.add(sitemapUrl);
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(sitemapUrl);
+    } catch {
+      continue;
+    }
+    if (parsedUrl.origin !== origin || !isPathAllowedByRobots(sitemapUrl, rules)) continue;
+
+    const response = await fetchWithRetry(sitemapUrl, { timeoutMs: 9000, retries: 1 });
+    if ('error' in response || response.status < 200 || response.status >= 300) continue;
+
+    const $xml = cheerio.load(response.html, { xmlMode: true });
+    const nestedSitemaps = $xml('sitemap > loc').map((_, el) => $xml(el).text().trim()).get();
+    if (nestedSitemaps.length > 0) {
+      for (const nested of nestedSitemaps) {
+        if (queue.length + visitedSitemaps.size >= maxSitemaps) break;
+        try {
+          const absolute = new URL(nested, sitemapUrl).toString();
+          if (new URL(absolute).origin === origin && !visitedSitemaps.has(absolute)) queue.push(absolute);
+        } catch {
+          // Ignore malformed sitemap entries.
+        }
+      }
+      await politeDelay(80);
+      continue;
+    }
+
+    const pageUrls = $xml('url > loc').map((_, el) => $xml(el).text().trim()).get();
+    for (const pageUrl of pageUrls) {
+      if (discovered.size >= maxUrls) break;
+      try {
+        const absolute = new URL(pageUrl, sitemapUrl);
+        absolute.hash = '';
+        if (absolute.origin !== origin || !/^https?:$/.test(absolute.protocol)) continue;
+        const normalized = absolute.toString();
+        if (isPathAllowedByRobots(normalized, rules)) discovered.add(normalized);
+      } catch {
+        // Ignore malformed sitemap entries.
+      }
+    }
+    await politeDelay(80);
+  }
+
+  return Array.from(discovered);
+}
