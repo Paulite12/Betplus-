@@ -149,15 +149,35 @@ export function teamSimilarity(a: string, b: string): number {
   if (!na || !nb) return 0;
   if (na === nb) return 1;
 
-  const ta = na.split(' ').filter((t) => t.length >= 2);
-  const tb = nb.split(' ').filter((t) => t.length >= 2);
+  const allA = na.split(' ').filter(Boolean);
+  const allB = nb.split(' ').filter(Boolean);
+  const initA = allA.filter((t) => /^[a-z]$/.test(t));
+  const initB = allB.filter((t) => /^[a-z]$/.test(t));
+  if (initA.length > 0 && initB.length > 0 && !initA.some((i) => initB.includes(i))) {
+    return 0;
+  }
+
+  const ta = allA.filter((t) => t.length >= 2);
+  const tb = allB.filter((t) => t.length >= 2);
   if (!ta.length || !tb.length) return 0;
 
-  const [shorter, longer] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+  const [shorter, longer, initShorter, initLonger] =
+    ta.length <= tb.length ? [ta, tb, initA, initB] : [tb, ta, initB, initA];
   const setLonger = new Set(longer);
   const shorterInLonger = shorter.every((t) => setLonger.has(t));
   if (shorterInLonger) {
     const extras = longer.filter((t) => !shorter.includes(t));
+    if (extras.length === 0) {
+      if (initA.length !== initB.length) return 0.72;
+      return Math.min(0.96, 0.8 + (shorter.length / longer.length) * 0.16);
+    }
+    if (initShorter.length > 0 && initLonger.length === 0) {
+      const matchedExtraByInitial = extras.some((ex) =>
+        initShorter.some((ini) => ex.startsWith(ini))
+      );
+      if (!matchedExtraByInitial) return 0;
+      if (extras.length === 1) return 0.78;
+    }
     // Containment is only trusted when the extra words are generic club suffixes/prefixes.
     if (extras.every((t) => GENERIC_CLUB_WORDS.has(t))) return Math.min(0.96, 0.8 + (shorter.length / longer.length) * 0.16);
     return 0.4;

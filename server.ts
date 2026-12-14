@@ -36,6 +36,7 @@ import {
   listArchiveDates,
   setSportyBetSelectionApproval,
 } from './server/db';
+import { MODEL_COVERAGE_MATRIX } from './server/engine/modelCoverageMatrix';
 import { serializeDiagnosticsToCsv } from './server/engine/scanDiagnostics';
 import {
   enqueueBackgroundJob,
@@ -266,6 +267,13 @@ async function startServer() {
       res.json(response);
     })
   );
+
+  app.get('/api/model-coverage', (_req: Request, res: Response) => {
+    res.json({
+      modelVersion: ACTIVE_MODEL_VERSION,
+      sports: MODEL_COVERAGE_MATRIX,
+    });
+  });
 
   app.get(
     '/api/jobs',
@@ -923,28 +931,25 @@ async function startServer() {
         return;
       }
 
-      const bypassApprovalCheck = Boolean(req.body?.bypassApprovalCheck);
-      if (!bypassApprovalCheck) {
-        const approvals = await getSportyBetApprovalsByDate(rawDate);
-        const approvedCount = Array.from(approvals.values()).filter(
-          (a) => a.approvalStatus === 'APPROVED'
-        ).length;
-        if (approvedCount === 0) {
-          res.status(400).json({
-            ok: false,
-            awaitingApproval: true,
-            message:
-              'User approval required: verify candidates on SportyBet Nigeria and approve at least one qualifying selection before generating slips.',
-          });
-          return;
-        }
+      const approvals = await getSportyBetApprovalsByDate(rawDate);
+      const approvedCount = Array.from(approvals.values()).filter(
+        (a) => a.approvalStatus === 'APPROVED'
+      ).length;
+      if (approvedCount === 0) {
+        res.status(400).json({
+          ok: false,
+          awaitingApproval: true,
+          message:
+            'User approval required: verify candidates on SportyBet Nigeria and approve at least one qualifying selection before generating slips.',
+        });
+        return;
       }
 
       const { job, deduplicated } = await enqueueBackgroundJob({
         jobType: 'SPORTYBET_BUILD',
         dateKey: rawDate,
         idempotencyKey: `sportybet-build:${rawDate}:ALL`,
-        payload: { bypassApprovalCheck },
+        payload: {},
         maxAttempts: 2,
       });
       kickBackgroundWorker();
@@ -976,28 +981,25 @@ async function startServer() {
         return;
       }
 
-      const bypassApprovalCheck = Boolean(req.body?.bypassApprovalCheck);
-      if (!bypassApprovalCheck) {
-        const approvals = await getSportyBetApprovalsByDate(rawDate);
-        const approvedCount = Array.from(approvals.values()).filter(
-          (a) => a.approvalStatus === 'APPROVED'
-        ).length;
-        if (approvedCount === 0) {
-          res.status(400).json({
-            ok: false,
-            awaitingApproval: true,
-            message:
-              'User approval required: approve at least one SportyBet-verified selection before regenerating slips.',
-          });
-          return;
-        }
+      const approvals = await getSportyBetApprovalsByDate(rawDate);
+      const approvedCount = Array.from(approvals.values()).filter(
+        (a) => a.approvalStatus === 'APPROVED'
+      ).length;
+      if (approvedCount === 0) {
+        res.status(400).json({
+          ok: false,
+          awaitingApproval: true,
+          message:
+            'User approval required: approve at least one SportyBet-verified selection before regenerating slips.',
+        });
+        return;
       }
 
       const { job, deduplicated } = await enqueueBackgroundJob({
         jobType: 'SPORTYBET_BUILD',
         dateKey: rawDate,
         idempotencyKey: `sportybet-build:${rawDate}:${category}`,
-        payload: { onlyCategory: category, bypassApprovalCheck },
+        payload: { onlyCategory: category },
         maxAttempts: 2,
       });
       kickBackgroundWorker();

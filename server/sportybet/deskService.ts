@@ -166,7 +166,6 @@ export async function verifySportyBetCandidatesForDate(dateKey?: string): Promis
 export async function buildDailySportyBetDesk(params: {
   dateKey?: string;
   onlyCategory?: SlipCategory;
-  bypassApprovalCheck?: boolean;
 }): Promise<{
   ok: boolean;
   dateKey: string;
@@ -212,7 +211,7 @@ export async function buildDailySportyBetDesk(params: {
       .map((a) => a.predictionId)
   );
 
-  if (!params.bypassApprovalCheck && approvedIds.size === 0) {
+  if (approvedIds.size === 0) {
     const liveValueReady = verification.matchedCandidates.filter(
       (m) => evaluateLiveSportyBetSelection(m.prediction, m.sportybetOdds).ok
     ).length;
@@ -239,7 +238,7 @@ export async function buildDailySportyBetDesk(params: {
     maxSelectionsCap,
     nextVersions,
     onlyCategory: params.onlyCategory,
-    approvedPredictionIds: params.bypassApprovalCheck ? undefined : approvedIds,
+    approvedPredictionIds: approvedIds,
   });
 
   // Refresh live SportyBet odds & re-check value + market mapping immediately prior to booking-code generation

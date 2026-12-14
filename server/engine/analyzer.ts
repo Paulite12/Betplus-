@@ -17,6 +17,7 @@ import {
   isFixtureAlreadyStarted,
 } from '../logic/marketMath';
 import { gatherExternalResearch, type ExternalFixtureResearch } from './externalResearch';
+import type { ModelValidationStatus } from './modelCoverageMatrix';
 import {
   evaluateCandidateQuantitative,
   type QuantModelEvaluation,
@@ -168,6 +169,8 @@ export interface CandidateDiagnosticMeta {
   hasMarketModelCoverage: boolean;
   hasCompleteStatisticalData: boolean;
   hasEmpiricalTeamStats: boolean;
+  validationStatus?: ModelValidationStatus;
+  isModelValidated?: boolean;
   evidenceStrength: number;
   marketImpliedFair: number | null;
   marketConflictDetected: boolean;
@@ -266,6 +269,8 @@ export async function analyzeCandidates(
         hasEmpiricalTeamStats: !quant.risks.some((r) =>
           /no match-specific team statistics|limited to nba|limited to nhl|not yet validated/i.test(r)
         ),
+        validationStatus: quant.validationStatus,
+        isModelValidated: quant.isModelValidated,
         evidenceStrength: quant.evidenceStrength,
         marketImpliedFair: quant.marketImpliedFair,
         marketConflictDetected: quant.marketConflictDetected,
@@ -430,6 +435,7 @@ export async function analyzeCandidates(
       isStaleOrInvalid: false,
       hasCompleteStatisticalData: quant.hasCompleteStatisticalData,
       hasMarketModelCoverage: quant.hasMarketModelCoverage,
+      isSportModelValidated: quant.isModelValidated,
       marketImpliedProbability: quant.marketImpliedFair,
       forceReject,
     });
@@ -444,7 +450,9 @@ export async function analyzeCandidates(
     const evStrPct = `${(quant.evidenceStrength * 100).toFixed(0)}%`;
 
     if (decision === 'SOURCE_ONLY') {
-      decisionReason = `SOURCE-ONLY (Not Model-Qualified): ${cand.sport} / ${chosenMarket} lacks a validated quantitative probability model on BetPulse. Retained as source-site reference only; excluded from published picks and SportyBet Desk.`;
+      decisionReason = !quant.isModelValidated
+        ? `SOURCE-ONLY (Model ${quant.validationStatus} — Not Yet Validated): ${cand.sport} (${cand.competition}) ${chosenMarket} uses ${quant.methodology} in shadow calibration mode only and is excluded from published picks and SportyBet Desk until live statistical validation is completed.`
+        : `SOURCE-ONLY (Not Model-Qualified): ${cand.sport} / ${chosenMarket} lacks a validated quantitative probability model or verified statistical inputs on BetPulse. Retained as source-site reference only; excluded from published picks and SportyBet Desk.`;
     } else if (decision === 'PUBLISHED') {
       decisionReason = `QUALIFIED (${confidence}): ${quant.methodology} estimates ${probPct} with ${evStrPct} empirical evidence (${
         quant.hasCompleteStatisticalData ? 'complete statistical profile' : 'verified multi-signal profile'
@@ -509,6 +517,8 @@ export async function analyzeCandidates(
       hasEmpiricalTeamStats: !quant.risks.some((r) =>
         /no match-specific team statistics|limited to nba|limited to nhl|not yet validated/i.test(r)
       ),
+      validationStatus: quant.validationStatus,
+      isModelValidated: quant.isModelValidated,
       evidenceStrength: quant.evidenceStrength,
       marketImpliedFair: quant.marketImpliedFair,
       marketConflictDetected: quant.marketConflictDetected,

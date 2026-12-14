@@ -1,6 +1,28 @@
 import type { DeduplicatedCandidate } from '../collectors/deduplicator';
-import { resolveSelectionSide } from '../logic/marketMath';
+import { isPeriodMarket, resolveSelectionSide } from '../logic/marketMath';
 import type { ExternalFixtureResearch } from './externalResearch';
+import {
+  getEffectiveSportValidationStatus,
+  isCompetitionSupportedForSport,
+  isDeskPublicationAllowedForStatus,
+  isMarketSupportedForSport,
+  type ModelValidationStatus,
+} from './modelCoverageMatrix';
+import {
+  computeFootballHandicapProb,
+  evaluateBaseballModel,
+  evaluateBasketballModel,
+  evaluateEsportsModel,
+  evaluateFieldHockeyModel,
+  evaluateHandballModel,
+  evaluateIceHockeyModel,
+  evaluateRugbyModel,
+  evaluateTableTennisModel,
+  evaluateTennisModel,
+  evaluateVolleyballModel,
+  normalCdf,
+  type SportSpecificEvaluationResult,
+} from './sportModels';
 
 export interface PoissonMarketMatrix {
   lambdaHome: number;
@@ -38,6 +60,8 @@ export interface QuantModelEvaluation {
   evidenceStrength: number;
   hasCompleteStatisticalData: boolean;
   hasMarketModelCoverage: boolean;
+  validationStatus: ModelValidationStatus;
+  isModelValidated: boolean;
   marketImpliedFair: number | null;
   marketConflictDetected: boolean;
   methodology: string;
@@ -137,18 +161,6 @@ export function computeFootballPoissonMatrix(
     bttsYes: clamp(bttsYes),
     bttsNo: clamp(1 - bttsYes),
   };
-}
-
-function normalCdf(z: number): number {
-  const sign = z < 0 ? -1 : 1;
-  const x = Math.abs(z) / Math.SQRT2;
-  const t = 1 / (1 + 0.3275911 * x);
-  const y =
-    1 -
-    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
-      t) *
-      Math.exp(-x * x);
-  return 0.5 * (1 + sign * y);
 }
 
 export function scoreFormArray(form?: string[]): number | null {
@@ -294,7 +306,7 @@ function lookupFootballPoissonProb(
   const hLow = homeTeam.toLowerCase();
   const aLow = awayTeam.toLowerCase();
 
-  if (/\b(1st|first|2nd|second) half\b|half time/i.test(mkt)) return null;
+  if (isPeriodMarket(market, selection) || !isMarketSupportedForSport('Football', market)) return null;
 
   if (mkt === 'double chance') {
     if (sel.startsWith('1x') || sel.includes('home or draw')) return matrix.dc1X;
@@ -328,80 +340,32 @@ function lookupFootballPoissonProb(
     }
   }
   if (mkt === 'team total') {
-    const ouMatch = sel.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
+    const ttMatch = sel.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
     const stripped = selection.replace(/(over|under)\s*\d+(?:\.\d+)?/gi, ' ');
     const side = resolveSelectionSide(stripped, homeTeam, awayTeam);
-    if (ouMatch && side) {
+    if (ttMatch && side) {
       const lam = side === 'away' ? matrix.lambdaAway : matrix.lambdaHome;
-      const line = Number(ouMatch[2]);
+      const line = Number(ttMatch[2]);
+      if (!Number.isFinite(line) || Math.abs(Math.abs(line % 1) - 0.5) >= 1e-6) {
+        return null;
+      }
       let pUnderEq = 0;
       for (let g = 0; g <= Math.floor(line); g++) pUnderEq += poissonPmf(lam, g);
-      return Number((ouMatch[1] === 'over' ? 1 - pUnderEq : pUnderEq).toFixed(4));
+      return Number((ttMatch[1].toLowerCase() === 'over' ? 1 - pUnderEq : pUnderEq).toFixed(4));
     }
   }
-  // Result+total combinations and handicaps are not modelled until exact joint/line
-  // distributions are implemented. Do not approximate them with marginal probabilities.
-  return null;
-}
-
-// Pure independent Poisson goals distribution for Ice Hockey (separate from football Dixon-Coles)
-function computeHockeyOutcomeProbability(
-  lambdaHome: number,
-  lambdaAway: number,
-  market: string,
-  selection: string,
-  homeTeam: string,
-  awayTeam: string
-): number | null {
-  const maxGoals = 12;
-  let homeReg = 0;
-  let drawReg = 0;
-  let awayReg = 0;
-  const totalDist = new Map<number, number>();
-  let mass = 0;
-
-  for (let h = 0; h <= maxGoals; h++) {
-    const pH = poissonPmf(lambdaHome, h);
-    for (let a = 0; a <= maxGoals; a++) {
-      const cell = pH * poissonPmf(lambdaAway, a);
-      mass += cell;
-      if (h > a) homeReg += cell;
-      else if (h === a) drawReg += cell;
-      else awayReg += cell;
-      totalDist.set(h + a, (totalDist.get(h + a) ?? 0) + cell);
+  if (mkt === 'handicap') {
+    const hcapMatch = selection.match(/([+-]\d+(?:\.\d+)?)/);
+    if (hcapMatch) {
+      const spread = Number(hcapMatch[1]);
+      const stripped = selection.replace(/[+-]\d+(?:\.\d+)?/g, ' ');
+      const side = resolveSelectionSide(stripped, homeTeam, awayTeam);
+      if (side && Number.isFinite(spread)) {
+        return computeFootballHandicapProb(matrix.lambdaHome, matrix.lambdaAway, spread, side);
+      }
     }
   }
-
-  const mkt = market.toLowerCase();
-  const sel = selection.toLowerCase();
-  const hLow = homeTeam.toLowerCase();
-  const aLow = awayTeam.toLowerCase();
-
-  const ouMatch = sel.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-  if (ouMatch) {
-    const threshold = Number(ouMatch[2]);
-    let pOver = 0;
-    let pUnder = 0;
-    for (const [tot, p] of totalDist.entries()) {
-      if (tot > threshold) pOver += p / mass;
-      else if (tot < threshold) pUnder += p / mass;
-    }
-    return Number((ouMatch[1].toLowerCase() === 'over' ? pOver : pUnder).toFixed(4));
-  }
-
-  if (mkt === 'double chance') {
-    if (sel.startsWith('1x') || sel.includes('home or draw')) return Number(((homeReg + drawReg) / mass).toFixed(4));
-    if (sel.startsWith('x2') || sel.includes('draw or')) return Number(((awayReg + drawReg) / mass).toFixed(4));
-    if (sel.startsWith('12') || sel.includes('home or away')) return Number(((homeReg + awayReg) / mass).toFixed(4));
-  }
-
-  if (mkt === 'match winner' || mkt === 'match result (1x2)') {
-    if (sel.includes('draw')) return Number((drawReg / mass).toFixed(4));
-    // Moneyline incl. OT splits regulation draws ~50/50 slightly favoring stronger regulation side
-    const side = resolveSelectionSide(selection, homeTeam, awayTeam);
-    if (side === 'home') return Number(((homeReg + drawReg * 0.52) / mass).toFixed(4));
-    if (side === 'away') return Number(((awayReg + drawReg * 0.48) / mass).toFixed(4));
-  }
+  // Result+total combinations and whole/quarter-line handicaps are not modelled.
   return null;
 }
 
@@ -435,6 +399,12 @@ export function evaluateCandidateQuantitative(params: {
   let hasCompleteStatisticalData = false;
   let hasMarketModelCoverage = true;
   let marketConflictDetected = false;
+  const validationStatus: ModelValidationStatus = getEffectiveSportValidationStatus(
+    cand.sport,
+    cand.competition,
+    research?.standingsContext?.competitionName
+  );
+  const isModelValidated = isDeskPublicationAllowedForStatus(validationStatus);
   let methodology = 'Sport-Specific Independent Statistical & Market Calibration Model';
   let poissonMatrix: PoissonMarketMatrix | undefined;
   const alternativeOptions: EvaluatedMarketOption[] = [];
@@ -594,56 +564,35 @@ export function evaluateCandidateQuantitative(params: {
       risks.push('Starting XI rotation, injuries, and match tempo variance remain live risks.');
     }
   } else if (sportLow === 'basketball') {
-    methodology = 'Basketball Pace-Efficiency Normal Margin & Total Distribution Model';
     const stB = research?.standingsContext;
     const hForm = scoreFormArray(stB?.homeRecentForm);
     const aForm = scoreFormArray(stB?.awayRecentForm);
-    const hasForm = hForm !== null && aForm !== null;
-    const hasRatings = Boolean(
-      stB?.homeGoalsForPerGame !== undefined &&
-        stB?.homeGoalsAgainstPerGame !== undefined &&
-        stB?.awayGoalsForPerGame !== undefined &&
-        stB?.awayGoalsAgainstPerGame !== undefined
-    );
-    hasCompleteStatisticalData = Boolean(hasRatings && hForm !== null && aForm !== null && research?.eventVerification);
+    const bballRes = evaluateBasketballModel({
+      competition: `${cand.competition} ${stB?.competitionName ?? ''}`,
+      homeTeam: cand.homeTeam,
+      awayTeam: cand.awayTeam,
+      market: cand.market,
+      selection: cand.selection,
+      homePpg: stB?.homeGoalsForPerGame,
+      homePapg: stB?.homeGoalsAgainstPerGame,
+      awayPpg: stB?.awayGoalsForPerGame,
+      awayPapg: stB?.awayGoalsAgainstPerGame,
+      homeFormScore: hForm,
+      awayFormScore: aForm,
+      verifiedFixture: Boolean(research?.eventVerification),
+    });
+    methodology = isModelValidated
+      ? bballRes.methodology
+      : `${bballRes.methodology} (Tested — Not Yet Validated)`;
 
+    const inScope = isCompetitionSupportedForSport('Basketball', cand.competition, stB?.competitionName);
     const weights: Array<{ prob: number; w: number }> = [];
-    if (hasRatings && stB) {
-      const projH = (stB.homeGoalsForPerGame! + stB.awayGoalsAgainstPerGame!) / 2;
-      const projA = (stB.awayGoalsForPerGame! + stB.homeGoalsAgainstPerGame!) / 2;
-      const projTot = projH + projA;
-      // Home advantage changes the margin, not the combined projected points total.
-      const projMargin = projH - projA + 2.2;
-      if (cand.market.toLowerCase().includes('points')) {
-        const lineMatch = cand.selection.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-        if (lineMatch) {
-          const targetLine = Number(lineMatch[2]);
-          const z = (projTot - targetLine) / 14.5;
-          const pOver = normalCdf(z);
-          const pModel = lineMatch[1].toLowerCase() === 'over' ? pOver : 1 - pOver;
-          weights.push({ prob: pModel, w: 0.55 });
-          signals.push(
-            `NBA pace-efficiency total model (proj=${projTot.toFixed(1)} vs ${targetLine}) estimates ${(
-              pModel * 100
-            ).toFixed(1)}%.`
-          );
-        }
-      } else if (cand.market === 'Match Winner') {
-        const side = resolveSelectionSide(cand.selection, cand.homeTeam, cand.awayTeam);
-        if (side) {
-          const pHome = normalCdf(projMargin / 12.2);
-          const pModel = side === 'away' ? 1 - pHome : pHome;
-          weights.push({ prob: pModel, w: 0.52 });
-          signals.push(
-            `NBA rating differential (proj margin ${projMargin >= 0 ? '+' : ''}${projMargin.toFixed(
-              1
-            )}) estimates ${(pModel * 100).toFixed(1)}%.`
-          );
-        }
-      }
+    if (bballRes.probability !== null && bballRes.hasSufficientStats) {
+      weights.push({ prob: bballRes.probability, w: 0.65 });
+      signals.push(...bballRes.signals);
     }
 
-    if ((hasRatings || hasForm) && bm?.totalLine && bm.fairOverProb && cand.market.toLowerCase().includes('points')) {
+    if (bballRes.hasSufficientStats && bm?.totalLine && bm.fairOverProb && cand.market.toLowerCase().includes('points')) {
       const lineMatch = cand.selection.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
       if (lineMatch) {
         const targetLine = Number(lineMatch[2]);
@@ -651,130 +600,228 @@ export function evaluateCandidateQuantitative(params: {
         const z = (estMean - targetLine) / 14.5;
         const pOver = normalCdf(z);
         const pModel = lineMatch[1].toLowerCase() === 'over' ? pOver : 1 - pOver;
-        weights.push({ prob: pModel, w: hasRatings ? 0.3 : 0.55 });
+        weights.push({ prob: pModel, w: 0.25 });
         signals.push(
-          `Basketball Pace-Total Normal CDF (μ=${estMean.toFixed(1)}, σ=14.5) estimates ${(
-            pModel * 100
-          ).toFixed(1)}%.`
+          `Basketball Pace-Total market cross-check (μ=${estMean.toFixed(1)}, σ=14.5) estimates ${(pModel * 100).toFixed(1)}%.`
         );
       }
-    } else if ((hasRatings || hasForm) && bm?.fairHomeProb && cand.market === 'Match Winner') {
+    } else if (bballRes.hasSufficientStats && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const pBm = cand.selection.toLowerCase().includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
       if (pBm) {
-        weights.push({ prob: pBm, w: hasRatings ? 0.28 : 0.55 });
+        weights.push({ prob: pBm, w: 0.25 });
         signals.push(`Multi-bookmaker basketball moneyline consensus: ${(pBm * 100).toFixed(1)}%.`);
       }
     }
 
-    if (hasForm && cand.market === 'Match Winner') {
-      const side = resolveSelectionSide(cand.selection, cand.homeTeam, cand.awayTeam);
-      if (side) {
-        const formMarginEdge = (side === 'home' ? hForm! - aForm! : aForm! - hForm!) * 10;
-        const pForm = normalCdf(formMarginEdge / 12.5);
-        weights.push({ prob: pForm, w: 0.25 });
+    if (!isModelValidated || !inScope || !bballRes.hasSufficientStats || weights.length === 0) {
+      hasMarketModelCoverage = false;
+      hasCompleteStatisticalData = false;
+      estimatedProbability = 0.5;
+      if (bballRes.probability !== null && !isModelValidated) {
         signals.push(
-          `Basketball form-efficiency differential estimates ${(pForm * 100).toFixed(1)}% baseline.`
+          `Shadow model (TESTED — Not Yet Validated): ${(bballRes.probability * 100).toFixed(1)}% (held SOURCE_ONLY pending settled validation).`
+        );
+      }
+      risks.push(
+        ...bballRes.risks,
+        'Basketball live Desk qualification is currently limited to NBA markets with verified team scoring/defence rates and fixture confirmation.'
+      );
+    } else {
+      const sumW = weights.reduce((a, b) => a + b.w, 0);
+      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
+      hasMarketModelCoverage = true;
+      hasCompleteStatisticalData = bballRes.hasCompleteStats;
+      if (!hasCompleteStatisticalData) {
+        risks.push(
+          'Missing detailed team offensive/defensive ratings, pace splits, or recent form verification; capped below VERY STRONG.'
         );
       }
     }
-
-    if (weights.length > 0) {
-      const sumW = weights.reduce((a, b) => a + b.w, 0);
-      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
-    }
-
-    const isNbaCompetition = /\bnba\b/i.test(cand.competition) || /\bnba\b/i.test(stB?.competitionName ?? '');
-    const isSupportedBasketballMarket = cand.market === 'Match Winner' || /^(over|under)\s+\d+(?:\.\d+)?\s+points$/i.test(cand.market);
-    if (!isNbaCompetition || !isSupportedBasketballMarket || !hasRatings || !research?.eventVerification) {
-      hasMarketModelCoverage = false;
-      hasCompleteStatisticalData = false;
-      estimatedProbability = 0.5;
-      risks.push('Basketball model is currently limited to NBA moneyline and points totals with verified team scoring/defence rates and fixture confirmation.');
-    }
-    if (!hasCompleteStatisticalData) {
-      risks.push(
-        'Missing detailed team offensive/defensive ratings, pace splits, or lineup availability; capped below VERY STRONG.'
-      );
-    }
     risks.push('Basketball totals and spreads remain sensitive to intentional fouling, pace swings, and overtime.');
-  } else if (sportLow === 'tennis' || sportLow === 'table tennis') {
-    methodology = `${cand.sport} Model Not Yet Validated`;
-    hasCompleteStatisticalData = false;
-    hasMarketModelCoverage = false;
-    estimatedProbability = 0.5;
-    risks.push(`No validated ${cand.sport} player-rating, surface/format-aware probability model is connected. Recent-form proxies and market odds are not sufficient to publish a model probability.`);
   } else if (sportLow === 'ice hockey') {
-    methodology = 'Ice Hockey Shot-Rate & Goaltending Poisson/Skellam Model';
     const stH = research?.standingsContext;
     const hForm = scoreFormArray(stH?.homeRecentForm);
     const aForm = scoreFormArray(stH?.awayRecentForm);
-    const hasRatings = Boolean(
-      stH?.homeGoalsForPerGame !== undefined &&
-        stH?.homeGoalsAgainstPerGame !== undefined &&
-        stH?.awayGoalsForPerGame !== undefined &&
-        stH?.awayGoalsAgainstPerGame !== undefined
-    );
-    hasCompleteStatisticalData = Boolean(hasRatings && hForm !== null && aForm !== null && research?.eventVerification);
+    const hockeyRes = evaluateIceHockeyModel({
+      homeTeam: cand.homeTeam,
+      awayTeam: cand.awayTeam,
+      market: cand.market,
+      selection: cand.selection,
+      homeGf: stH?.homeGoalsForPerGame,
+      homeGa: stH?.homeGoalsAgainstPerGame,
+      awayGf: stH?.awayGoalsForPerGame,
+      awayGa: stH?.awayGoalsAgainstPerGame,
+      homeFormScore: hForm,
+      awayFormScore: aForm,
+      verifiedFixture: Boolean(research?.eventVerification),
+    });
+    methodology = isModelValidated
+      ? hockeyRes.methodology
+      : `${hockeyRes.methodology} (Tested — Not Yet Validated)`;
 
-    const nhlAvg = 3.05;
-    let lambdaHome = hasRatings
-      ? nhlAvg * (stH!.homeGoalsForPerGame! / nhlAvg) * (stH!.awayGoalsAgainstPerGame! / nhlAvg) * 1.04
-      : 2.85;
-    let lambdaAway = hasRatings
-      ? nhlAvg * (stH!.awayGoalsForPerGame! / nhlAvg) * (stH!.homeGoalsAgainstPerGame! / nhlAvg) * 0.96
-      : 2.55;
-    if (hForm !== null && aForm !== null) {
-      lambdaHome *= 1 + (hForm - aForm) * 0.14;
-      lambdaAway *= 1 - (hForm - aForm) * 0.14;
-    }
-
-    const pMod = computeHockeyOutcomeProbability(
-      lambdaHome,
-      lambdaAway,
-      cand.market,
-      cand.selection,
-      cand.homeTeam,
-      cand.awayTeam
-    );
-
+    const isNhlCompetition = isCompetitionSupportedForSport('Ice Hockey', cand.competition, stH?.competitionName);
     const weights: Array<{ prob: number; w: number }> = [];
-    if (pMod !== null && (hasRatings || (hForm !== null && aForm !== null))) {
-      weights.push({ prob: pMod, w: hasRatings ? 0.62 : 0.45 });
-      signals.push(
-        `Hockey Poisson scoring distribution (λH=${lambdaHome.toFixed(2)}, λA=${lambdaAway.toFixed(
-          2
-        )}) estimates ${(pMod * 100).toFixed(1)}%.`
-      );
+    if (hockeyRes.probability !== null && hockeyRes.hasSufficientStats) {
+      weights.push({ prob: hockeyRes.probability, w: 0.65 });
+      signals.push(...hockeyRes.signals);
     }
-    if ((hasRatings || (hForm !== null && aForm !== null)) && bm?.fairHomeProb && cand.market === 'Match Winner') {
+    if (hockeyRes.hasSufficientStats && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const pBm = cand.selection.toLowerCase().includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
       if (pBm) weights.push({ prob: pBm, w: 0.25 });
     }
-    if (weights.length > 0) {
-      const sumW = weights.reduce((a, b) => a + b.w, 0);
-      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
-    }
 
-    const isNhlCompetition = /\bnhl\b/i.test(cand.competition) || /\bnhl\b/i.test(stH?.competitionName ?? '');
-    const isSupportedHockeyMarket = cand.market === 'Match Winner' || cand.market === 'Double Chance' || /^(over|under)\s+\d+(?:\.5)\s+goals$/i.test(cand.market);
-    if (!isNhlCompetition || !isSupportedHockeyMarket || !hasRatings || !research?.eventVerification) {
+    if (!isModelValidated || !isNhlCompetition || !hockeyRes.hasSufficientStats || weights.length === 0) {
       hasMarketModelCoverage = false;
       hasCompleteStatisticalData = false;
       estimatedProbability = 0.5;
-      risks.push('Hockey model is currently limited to NHL markets with verified team goal rates and fixture confirmation.');
-    }
-    if (!hasCompleteStatisticalData) {
-      risks.push('Starting goaltender confirmation and shot-rate data unavailable; held below VERY STRONG.');
+      if (hockeyRes.probability !== null && !isModelValidated) {
+        signals.push(
+          `Shadow model (TESTED — Not Yet Validated): ${(hockeyRes.probability * 100).toFixed(1)}% (held SOURCE_ONLY pending settled validation).`
+        );
+      }
+      risks.push(
+        ...hockeyRes.risks,
+        'Hockey model is currently limited to NHL markets with verified team goal rates and fixture confirmation.'
+      );
+    } else {
+      const sumW = weights.reduce((a, b) => a + b.w, 0);
+      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
+      hasMarketModelCoverage = true;
+      hasCompleteStatisticalData = hockeyRes.hasCompleteStats;
+      if (!hasCompleteStatisticalData) {
+        risks.push('Starting goaltender confirmation and recent verified form unavailable; held below VERY STRONG.');
+      }
     }
     risks.push('Ice hockey outcomes depend heavily on starting goaltender form and empty-net situations.');
   } else {
-    methodology = `${cand.sport} Model Not Yet Validated`;
+    // Remaining multi-sport engines (Tennis, Table Tennis, Volleyball, Handball, Baseball, Rugby, Field Hockey, Esports)
+    // Run exact sport-specific math when genuine empirical sportStats exist, while keeping Desk publication blocked
+    // until validationStatus reaches VALIDATED / PRODUCTION_READY.
+    let sportEval: SportSpecificEvaluationResult | null = null;
+    const stOther = research?.standingsContext;
+    const spStats = research?.sportStats;
+
+    if (sportLow === 'tennis') {
+      const tStats = spStats?.tennis;
+      sportEval = evaluateTennisModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homeRank: tStats?.homeRank,
+        awayRank: tStats?.awayRank,
+        homeRankPoints: tStats?.homeRankPoints,
+        awayRankPoints: tStats?.awayRankPoints,
+        surface: tStats?.surface,
+        bestOf: tStats?.bestOf,
+        homeFormScore: scoreFormArray(stOther?.homeRecentForm),
+        awayFormScore: scoreFormArray(stOther?.awayRecentForm),
+      });
+    } else if (sportLow === 'table tennis') {
+      sportEval = evaluateTableTennisModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homeElo: spStats?.tableTennis?.homeElo,
+        awayElo: spStats?.tableTennis?.awayElo,
+        bestOf: spStats?.tableTennis?.bestOf,
+      });
+    } else if (sportLow === 'volleyball') {
+      sportEval = evaluateVolleyballModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homePointsPerSetFor: spStats?.volleyball?.homePointsPerSetFor,
+        homePointsPerSetAgainst: spStats?.volleyball?.homePointsPerSetAgainst,
+        awayPointsPerSetFor: spStats?.volleyball?.awayPointsPerSetFor,
+        awayPointsPerSetAgainst: spStats?.volleyball?.awayPointsPerSetAgainst,
+      });
+    } else if (sportLow === 'handball') {
+      const hb = spStats?.handball;
+      sportEval = evaluateHandballModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homeGf: hb?.homeGoalsForPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.homeGoalsForPerGame : undefined),
+        homeGa: hb?.homeGoalsAgainstPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.homeGoalsAgainstPerGame : undefined),
+        awayGf: hb?.awayGoalsForPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.awayGoalsForPerGame : undefined),
+        awayGa: hb?.awayGoalsAgainstPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.awayGoalsAgainstPerGame : undefined),
+      });
+    } else if (sportLow === 'baseball') {
+      const bb = spStats?.baseball;
+      sportEval = evaluateBaseballModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homeRunsFor: bb?.homeRunsForPerGame,
+        homeRunsAgainst: bb?.homeRunsAgainstPerGame,
+        awayRunsFor: bb?.awayRunsForPerGame,
+        awayRunsAgainst: bb?.awayRunsAgainstPerGame,
+        homePitcherEra: bb?.homePitcherEra,
+        awayPitcherEra: bb?.awayPitcherEra,
+      });
+    } else if (sportLow === 'rugby') {
+      const rg = spStats?.rugby;
+      sportEval = evaluateRugbyModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homePf: rg?.homePointsForPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.homeGoalsForPerGame : undefined),
+        homePa: rg?.homePointsAgainstPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.homeGoalsAgainstPerGame : undefined),
+        awayPf: rg?.awayPointsForPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.awayGoalsForPerGame : undefined),
+        awayPa: rg?.awayPointsAgainstPerGame ?? (stOther?.provider !== 'Fixture verification only' ? stOther?.awayGoalsAgainstPerGame : undefined),
+      });
+    } else if (sportLow === 'field hockey') {
+      const fh = spStats?.fieldHockey;
+      sportEval = evaluateFieldHockeyModel({
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        homeGf: fh?.homeGoalsForPerGame,
+        homeGa: fh?.homeGoalsAgainstPerGame,
+        awayGf: fh?.awayGoalsForPerGame,
+        awayGa: fh?.awayGoalsAgainstPerGame,
+      });
+    } else if (sportLow === 'esports') {
+      const es = spStats?.esports;
+      sportEval = evaluateEsportsModel({
+        competition: cand.competition,
+        homeTeam: cand.homeTeam,
+        awayTeam: cand.awayTeam,
+        market: cand.market,
+        selection: cand.selection,
+        gameTitle: es?.gameTitle,
+        homeElo: es?.homeElo,
+        awayElo: es?.awayElo,
+        bestOf: es?.bestOf,
+      });
+    }
+
     hasCompleteStatisticalData = false;
     hasMarketModelCoverage = false;
     estimatedProbability = 0.5;
-    risks.push(
-      `No validated independent ${cand.sport} model or match-specific performance feed is connected. Market odds are retained only as a reference; this candidate must not be published as a recommendation.`
-    );
+
+    if (sportEval) {
+      methodology = sportEval.methodology;
+      if (sportEval.hasSufficientStats && sportEval.probability !== null) {
+        signals.push(
+          ...sportEval.signals,
+          `Shadow model (${validationStatus} — Not Yet Validated): ${(sportEval.probability * 100).toFixed(1)}% computed cleanly, held SOURCE_ONLY until live settled validation completes.`
+        );
+      }
+      risks.push(...sportEval.risks);
+    } else {
+      methodology = `${cand.sport} Model Not Yet Validated`;
+      risks.push(
+        `No validated independent ${cand.sport} model or match-specific performance feed is connected. Market odds are retained only as a reference; this candidate must not be published as a recommendation.`
+      );
+    }
   }
 
   // Calibration offsets are intentionally not applied: stored probabilities may already
@@ -800,9 +847,9 @@ export function evaluateCandidateQuantitative(params: {
 
   // This score represents match-specific statistical/verification evidence only.
   // Odds, bookmaker consensus and calibration are useful separate inputs, not empirical team evidence.
-  const hasValidatedSportModel =
-    hasMarketModelCoverage && ['football', 'basketball', 'ice hockey'].includes(sportLow);
-  const evidenceStrength = hasValidatedSportModel ? Math.min(
+  const hasValidatedEvidence =
+    isModelValidated && hasMarketModelCoverage && ['football', 'basketball', 'ice hockey'].includes(sportLow);
+  const evidenceStrength = hasValidatedEvidence ? Math.min(
     0.98,
     0.16 +
       (hasTeamStats ? 0.28 : 0) +
@@ -816,6 +863,8 @@ export function evaluateCandidateQuantitative(params: {
     evidenceStrength: Number(evidenceStrength.toFixed(2)),
     hasCompleteStatisticalData,
     hasMarketModelCoverage,
+    validationStatus,
+    isModelValidated,
     marketImpliedFair,
     marketConflictDetected,
     methodology,

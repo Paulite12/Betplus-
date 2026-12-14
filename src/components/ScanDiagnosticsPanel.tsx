@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   FileJson,
   FileSpreadsheet,
+  Layers,
   Search,
   ShieldAlert,
 } from 'lucide-react';
@@ -12,6 +13,8 @@ import type {
   DailyReport,
   DiagnosticBreakdownRow,
   DiagnosticFailureCategory,
+  ModelCoverageResponse,
+  ModelValidationStatus,
   ScanDiagnosticsReport,
 } from '../types/prediction';
 import { formatIsoTimestamp } from '../utils/formatters';
@@ -20,6 +23,214 @@ interface ScanDiagnosticsPanelProps {
   diagnostics: ScanDiagnosticsReport | null;
   report: DailyReport;
   loading: boolean;
+}
+
+const VALIDATION_STATUS_META: Record<
+  ModelValidationStatus,
+  { label: string; badgeClass: string }
+> = {
+  PRODUCTION_READY: {
+    label: 'PRODUCTION READY',
+    badgeClass:
+      'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/60 dark:text-emerald-300',
+  },
+  VALIDATED: {
+    label: 'VALIDATED',
+    badgeClass:
+      'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300',
+  },
+  TESTED: {
+    label: 'TESTED (GATED)',
+    badgeClass:
+      'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/60 dark:text-amber-300',
+  },
+  IMPLEMENTED: {
+    label: 'IMPLEMENTED',
+    badgeClass:
+      'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+  },
+};
+
+function ModelCoverageMatrixSection({
+  coverage,
+  coverageLoading,
+  coverageError,
+}: {
+  coverage: ModelCoverageResponse | null;
+  coverageLoading: boolean;
+  coverageError: string | null;
+}) {
+  const [filterMode, setFilterMode] = useState<'ALL' | 'DESK' | 'GATED'>('ALL');
+
+  const filteredSports = useMemo(() => {
+    if (!coverage) return [];
+    if (filterMode === 'DESK') {
+      return coverage.sports.filter((s) => s.deskPublishAllowed);
+    }
+    if (filterMode === 'GATED') {
+      return coverage.sports.filter((s) => !s.deskPublishAllowed);
+    }
+    return coverage.sports;
+  }, [coverage, filterMode]);
+
+  const counts = useMemo(() => {
+    const sports = coverage?.sports ?? [];
+    return {
+      total: sports.length,
+      production: sports.filter((s) => s.validationStatus === 'PRODUCTION_READY').length,
+      validated: sports.filter((s) => s.validationStatus === 'VALIDATED').length,
+      tested: sports.filter((s) => s.validationStatus === 'TESTED').length,
+    };
+  }, [coverage]);
+
+  return (
+    <section
+      className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+      data-testid="model-coverage-matrix"
+    >
+      <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Layers className="h-4 w-4 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Multi-Sport Quantitative Model Coverage Matrix ({counts.total} Sports)
+            </h3>
+            {coverage?.modelVersion && (
+              <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                {coverage.modelVersion}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Transparent publication safety boundary: {counts.production} Production Ready, {counts.validated} Validated, and {counts.tested} Tested (shadow-calibrated, excluded from SportyBet Desk until verified).
+          </p>
+        </div>
+
+        <div className="inline-flex flex-wrap gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800 shrink-0">
+          {(
+            [
+              { id: 'ALL', label: `All (${counts.total})` },
+              { id: 'DESK', label: `Desk Allowed (${counts.production + counts.validated})` },
+              { id: 'GATED', label: `Gated / Tested (${counts.tested})` },
+            ] as const
+          ).map((btn) => (
+            <button
+              key={btn.id}
+              type="button"
+              onClick={() => setFilterMode(btn.id)}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                filterMode === btn.id
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+              }`}
+            >
+              {btn.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {coverageLoading ? (
+        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+          Loading multi-sport quantitative model coverage matrix...
+        </div>
+      ) : coverageError ? (
+        <div className="p-6 text-center text-xs text-rose-700 dark:text-rose-400">
+          {coverageError}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              <tr>
+                <th className="px-4 py-2.5 font-medium">Sport &amp; Model</th>
+                <th className="px-3 py-2.5 font-medium">Validation &amp; Desk</th>
+                <th className="px-3 py-2.5 font-medium">Competitions &amp; Markets</th>
+                <th className="px-3 py-2.5 font-medium">Data &amp; Free Feeds</th>
+                <th className="px-4 py-2.5 font-medium">Known Limitations</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {filteredSports.map((spec) => {
+                const statusMeta = VALIDATION_STATUS_META[spec.validationStatus];
+                return (
+                  <tr key={spec.sport} className="align-top hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="px-4 py-3 min-w-[190px]">
+                      <div className="font-semibold text-slate-900 dark:text-white">{spec.sport}</div>
+                      <div className="mt-0.5 font-medium text-slate-700 dark:text-slate-200">
+                        {spec.modelName}
+                      </div>
+                      <div className="mt-1 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                        {spec.statisticalMethod}
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <span
+                        className={`inline-block rounded border px-1.5 py-0.5 text-[11px] font-semibold ${statusMeta.badgeClass}`}
+                      >
+                        {statusMeta.label}
+                      </span>
+                      <div className="mt-1.5 text-[11px] font-mono">
+                        Desk Eligible:{' '}
+                        <span
+                          className={
+                            spec.deskPublishAllowed
+                              ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                              : 'font-semibold text-amber-700 dark:text-amber-400'
+                          }
+                        >
+                          {spec.deskPublishAllowed ? 'YES' : 'NO (SOURCE_ONLY)'}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 min-w-[240px] max-w-xs space-y-1.5">
+                      <div className="text-[11px] text-slate-700 dark:text-slate-200">
+                        <span className="font-semibold">Scope:</span> {spec.supportedCompetitionsLabel}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {spec.supportedMarkets.map((mkt) => (
+                          <span
+                            key={mkt}
+                            className="rounded border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          >
+                            {mkt}
+                          </span>
+                        ))}
+                      </div>
+                      {spec.excludedMarkets.length > 0 && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-semibold">Excluded:</span>{' '}
+                          {spec.excludedMarkets.join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-3 py-3 min-w-[210px] max-w-xs space-y-1">
+                      <ul className="list-disc pl-3.5 space-y-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                        {spec.freeDataSources.map((src) => (
+                          <li key={src}>{src}</li>
+                        ))}
+                      </ul>
+                      <div className="pt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="font-semibold">Needs:</span>{' '}
+                        {spec.statisticalDataRequirements[0]}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 min-w-[210px] max-w-xs space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                      <ul className="list-disc pl-3.5 space-y-0.5">
+                        {spec.knownLimitations.map((lim) => (
+                          <li key={lim}>{lim}</li>
+                        ))}
+                      </ul>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
 }
 
 type BreakdownTab = 'reason' | 'source' | 'sport' | 'market';
@@ -143,6 +354,38 @@ export function ScanDiagnosticsPanel({
   const [categoryFilter, setCategoryFilter] = useState<DiagnosticFailureCategory | 'ALL'>('ALL');
   const [stageFilter, setStageFilter] = useState<string>('ALL');
   const [recordSearch, setRecordSearch] = useState('');
+  const [coverage, setCoverage] = useState<ModelCoverageResponse | null>(null);
+  const [coverageLoading, setCoverageLoading] = useState(true);
+  const [coverageError, setCoverageError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setCoverageLoading(true);
+    fetch('/api/model-coverage')
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as ModelCoverageResponse;
+      })
+      .then((data) => {
+        if (!cancelled) {
+          setCoverage(data);
+          setCoverageError(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCoverageError('Unable to load quantitative model coverage matrix.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCoverageLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const searchableFailedRecords = useMemo(() => {
     if (!diagnostics) return [];
@@ -216,8 +459,15 @@ export function ScanDiagnosticsPanel({
 
   if (!diagnostics) {
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-        No scan diagnostics report is available yet for {report.displayDate || 'today'}. Run a scan to generate stage-by-stage eligibility diagnostics and downloadable CSV/JSON reports.
+      <div className="space-y-6" data-testid="scan-diagnostics-panel">
+        <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+          No scan diagnostics report is available yet for {report.displayDate || 'today'}. Run a scan to generate stage-by-stage eligibility diagnostics and downloadable CSV/JSON reports.
+        </div>
+        <ModelCoverageMatrixSection
+          coverage={coverage}
+          coverageLoading={coverageLoading}
+          coverageError={coverageError}
+        />
       </div>
     );
   }
@@ -721,6 +971,12 @@ export function ScanDiagnosticsPanel({
           )}
         </div>
       </section>
+
+      <ModelCoverageMatrixSection
+        coverage={coverage}
+        coverageLoading={coverageLoading}
+        coverageError={coverageError}
+      />
     </div>
   );
 }

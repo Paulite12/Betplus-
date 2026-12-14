@@ -275,17 +275,27 @@ test('buildAllFiveSlips prioritizes VERY STRONG and STRONG, allows justified pos
     conf: AnalyzedPrediction['confidence'] = 'VERY STRONG',
     decision: AnalyzedPrediction['decision'] = 'PUBLISHED',
     avail: MatchedCandidate['availabilityStatus'] = 'VERIFIED',
-    dateKeyOverride: string = '2099-12-03'
+    dateKeyOverride: string = '2099-12-03',
+    competitionOverride?: string,
+    marketOverride?: string
   ): MatchedCandidate => ({
     prediction: makePrediction({
       id: `p${idx}`,
       dateKey: dateKeyOverride,
       fixtureKey: `${dateKeyOverride}::${sport.toLowerCase()}::h${idx}::a${idx}`,
       sport,
-      competition: `League ${idx}`,
+      competition:
+        competitionOverride ??
+        (sport === 'Basketball'
+          ? 'USA: NBA'
+          : sport === 'Ice Hockey'
+            ? 'USA: NHL'
+            : `Premier League ${idx}`),
       fixture: `Home${idx} vs Away${idx}`,
       homeTeam: `Home${idx}`,
       awayTeam: `Away${idx}`,
+      market: marketOverride ?? 'Match Winner',
+      ourSelection: `Home${idx} Win (1)`,
       estimatedProbability: prob,
       confidence: conf,
       decision,
@@ -308,11 +318,11 @@ test('buildAllFiveSlips prioritizes VERY STRONG and STRONG, allows justified pos
 
   const pool: MatchedCandidate[] = [
     mkCandidate(1, 'Football', 1.42, 0.81, 'VERY STRONG', 'PUBLISHED'),
-    mkCandidate(2, 'Basketball', 1.41, 0.79, 'VERY STRONG', 'PUBLISHED'),
-    mkCandidate(3, 'Tennis', 1.55, 0.72, 'STRONG', 'PUBLISHED'),
-    mkCandidate(4, 'Ice Hockey', 1.65, 0.68, 'STRONG', 'PUBLISHED'),
+    mkCandidate(2, 'Basketball', 1.41, 0.79, 'VERY STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'USA: NBA'),
+    mkCandidate(3, 'Ice Hockey', 1.55, 0.72, 'STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'USA: NHL'),
+    mkCandidate(4, 'Football', 1.65, 0.68, 'STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'Spain: La Liga'),
     // Justified MODERATE (p=0.60, odds=1.70 -> EV=+2%) IS eligible as fallback
-    mkCandidate(5, 'Handball', 1.7, 0.6, 'MODERATE', 'PUBLISHED'),
+    mkCandidate(5, 'Basketball', 1.7, 0.6, 'MODERATE', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'USA: NBA'),
     // Unjustified MODERATE (p=0.58, odds=1.25 -> EV=-27.5%) MUST be excluded by live-odds EV guard
     mkCandidate(6, 'Football', 1.25, 0.58, 'MODERATE', 'PUBLISHED'),
     // HIGH RISK, SOURCE ONLY, & REJECTED MUST NEVER enter any SportyBet Desk section
@@ -334,10 +344,19 @@ test('buildAllFiveSlips prioritizes VERY STRONG and STRONG, allows justified pos
     mkCandidate(11, 'Football', 1.45, 0.84, 'VERY STRONG', 'PUBLISHED', 'VERIFIED', '2020-01-01'),
     mkCandidate(12, 'Football', 1.44, 0.85, 'VERY STRONG', 'PUBLISHED', 'ODDS_CHANGED'),
     mkCandidate(13, 'Football', 1.6, 0.5, 'SOURCE ONLY', 'SOURCE_ONLY'),
+    // Defense-in-depth bypass attempts: TESTED sports / non-NBA / non-NHL / unsupported markets forged as PUBLISHED
+    mkCandidate(14, 'Tennis', 1.55, 0.81, 'VERY STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'ATP Tour'),
+    mkCandidate(15, 'Handball', 1.55, 0.81, 'VERY STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'EHF Champions League'),
+    mkCandidate(16, 'Basketball', 1.55, 0.81, 'VERY STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'Spain: ACB'),
+    mkCandidate(17, 'Football', 2.1, 0.81, 'VERY STRONG', 'PUBLISHED', 'VERIFIED', '2099-12-03', 'Premier League', 'Correct Score'),
   ];
 
   assert.equal(isSportyBetEligible(pool[4].prediction), true);
   assert.equal(isSportyBetEligible(pool[12].prediction), false);
+  assert.equal(isSportyBetEligible(pool[13].prediction), false, 'TESTED Tennis cannot bypass Desk eligibility');
+  assert.equal(isSportyBetEligible(pool[14].prediction), false, 'TESTED Handball cannot bypass Desk eligibility');
+  assert.equal(isSportyBetEligible(pool[15].prediction), false, 'Non-NBA Basketball cannot bypass Desk eligibility');
+  assert.equal(isSportyBetEligible(pool[16].prediction), false, 'Unsupported Football Correct Score cannot bypass Desk eligibility');
   assert.equal(evaluateLiveSportyBetSelection(pool[4].prediction, 1.7).ok, true);
   assert.equal(evaluateLiveSportyBetSelection(pool[5].prediction, 1.25).ok, false);
 
@@ -354,12 +373,12 @@ test('buildAllFiveSlips prioritizes VERY STRONG and STRONG, allows justified pos
     assert.match(s.explanation, /explicit user approval/i);
   }
 
-  // With approvals for eligible picks (plus an attempt to approve excluded p6/p7), only live-value eligible approved picks enter
+  // With approvals for eligible picks (plus attempts to approve excluded/TESTED picks), only live-value eligible validated picks enter
   const slips = buildAllFiveSlips({
     dateKey: '2099-12-03',
     matchedCandidates: pool,
     maxSelectionsCap: 6,
-    approvedPredictionIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p12', 'p13']),
+    approvedPredictionIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p12', 'p13', 'p14', 'p15', 'p16', 'p17']),
   });
 
   assert.equal(slips.length, 5);
@@ -378,13 +397,13 @@ test('buildAllFiveSlips prioritizes VERY STRONG and STRONG, allows justified pos
   assert.equal(maxOdds.selections.length, 6);
   assert.equal(maxOdds.riskLevel, 'HIGH');
 
-  // Strict guard: Negative-EV MODERATE (p6), HIGH RISK (p7), REJECTED (p8), UNAVAILABLE (p9), SETTLED (p10), STARTED (p11), SOURCE_ONLY (p13) NEVER enter
+  // Strict guard: Negative-EV MODERATE (p6), HIGH RISK (p7), REJECTED (p8), UNAVAILABLE (p9), SETTLED (p10), STARTED (p11), SOURCE_ONLY (p13), & forged TESTED/unmodelled rows (p14..p17) NEVER enter
   for (const s of slips) {
     assert.ok(
       s.selections.every(
-        (l) => !['p6', 'p7', 'p8', 'p9', 'p10', 'p11', 'p13'].includes(l.predictionId)
+        (l) => !['p6', 'p7', 'p8', 'p9', 'p10', 'p11', 'p13', 'p14', 'p15', 'p16', 'p17'].includes(l.predictionId)
       ),
-      `Slip ${s.category} leaked excluded tier/EV/status/started leg`
+      `Slip ${s.category} leaked excluded tier/EV/status/started/unvalidated leg`
     );
   }
 

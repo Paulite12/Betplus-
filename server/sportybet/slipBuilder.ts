@@ -19,6 +19,11 @@ import {
   parseTimeToMinutes,
   resolveSelectionSide,
 } from '../logic/marketMath';
+import {
+  getEffectiveSportValidationStatus,
+  isDeskPublicationAllowedForStatus,
+  isMarketSupportedForSport,
+} from '../engine/modelCoverageMatrix';
 
 export interface SportyBetRawOutcome {
   id: string;
@@ -605,6 +610,23 @@ function toSlipSelection(m: MatchedCandidate, reasonOverride?: string): SportyBe
 
 export function isSportyBetEligible(pred: AnalyzedPrediction): boolean {
   if (pred.decision !== 'PUBLISHED') return false;
+  if (pred.methodology && /Not Yet Validated|Unvalidated/i.test(pred.methodology)) {
+    return false;
+  }
+  if (pred.decisionReason && /not model-qualified|SOURCE-ONLY|Not Yet Validated/i.test(pred.decisionReason)) {
+    return false;
+  }
+  const validationStatus = getEffectiveSportValidationStatus(
+    pred.sport,
+    pred.competition,
+    pred.externalSignalsUsed?.join(' ')
+  );
+  if (!isDeskPublicationAllowedForStatus(validationStatus)) {
+    return false;
+  }
+  if (!isMarketSupportedForSport(pred.sport, pred.market)) {
+    return false;
+  }
   const tier = normalizeConfidenceTier(pred.confidence);
   return tier === 'VERY STRONG' || tier === 'STRONG' || tier === 'MODERATE';
 }

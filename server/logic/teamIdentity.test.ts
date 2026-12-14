@@ -56,3 +56,13 @@ test('matchup helpers', () => {
   assert.equal(isReversedMatchup('Arsenal', 'Chelsea', 'Chelsea', 'Arsenal'), true);
   assert.equal(isSameMatchup('Arsenal', 'Chelsea', 'Chelsea', 'Arsenal'), false);
 });
+
+test('single-letter player/club initials never collide across siblings while matching unambiguous full names', () => {
+  assert.equal(teamSimilarity('A. Zverev', 'M. Zverev'), 0);
+  assert.equal(teamSimilarity('S. Williams', 'V. Williams'), 0);
+  assert.equal(teamSimilarity('A. Zverev', 'Mischa Zverev'), 0);
+  assert.equal(teamSimilarity('Real Madrid', 'A. Madrid'), 0);
+  assert.ok(teamSimilarity('A. Zverev', 'Alexander Zverev') >= 0.65);
+  assert.ok(teamSimilarity('J. Sinner', 'Jannik Sinner') >= 0.65);
+  assert.ok(teamSimilarity('1. FC Koln', 'FC Koln') >= 0.9);
+});

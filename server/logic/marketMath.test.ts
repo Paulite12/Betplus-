@@ -65,6 +65,25 @@ test('sport and market normalization preserve distinct markets', () => {
   const key1 = canonicalFixtureKey('2026-12-03', 'Football', 'FC Arsenal', 'Chelsea FC');
   const key2 = canonicalFixtureKey('2026-12-03', 'Football', 'Arsenal', 'Chelsea');
   assert.equal(key1, key2);
+
+  // Expanded sport & market normalization checks
+  assert.equal(normalizeSport(undefined, 'Dota 2 Predictions', 'DreamLeague'), 'Esports');
+  assert.equal(normalizeSport(undefined, 'Field Hockey Tips', 'FIH Pro League'), 'Field Hockey');
+  assert.equal(normalizeSport(undefined, 'Rugby Union', 'Six Nations'), 'Rugby');
+  assert.equal(normalizeSport(undefined, 'Baseball Picks', 'USA: MLB'), 'Baseball');
+
+  const runLine = normalizeMarketAndSelection('Yankees -1.5', 'Run Line', 'Yankees', 'Red Sox');
+  assert.equal(runLine.market, 'Handicap');
+  assert.equal(runLine.normalizedSelection, 'Yankees -1.5');
+
+  const puckLine = normalizeMarketAndSelection('Oilers -1.5', 'Puck Line', 'Oilers', 'Sharks');
+  assert.equal(puckLine.market, 'Handicap');
+  assert.equal(puckLine.normalizedSelection, 'Oilers -1.5');
+
+  const ouSets = normalizeMarketAndSelection('Over 2.5 Sets', 'Sets Total', 'Sinner', 'Fritz');
+  assert.equal(ouSets.market, 'Over 2.5 Sets');
+  const ouMaps = normalizeMarketAndSelection('Over 2.5 Maps', 'Maps', 'Liquid', 'Tundra');
+  assert.equal(ouMaps.market, 'Over 2.5 Maps');
 });
 
 test('resolveSelectionSide disambiguates overlapping team names accurately', () => {
@@ -412,5 +431,25 @@ test('prop markets do not misclassify as Match Winner and enforce exact settleme
       awayScore: 1,
     }).status,
     'LOST'
+  );
+
+  // Period/quarter/F5/single-map selections must preserve period markers and never leak to full-match O/U
+  const f5Runs = normalizeMarketAndSelection('F5 Over 4.5 Runs', 'Baseball', 'Yankees', 'Red Sox');
+  assert.equal(f5Runs.market, 'First 5 Innings Over 4.5 Runs');
+  const q1Pts = normalizeMarketAndSelection('Over 54.5 Points', '1st Quarter Totals', 'Celtics', 'Heat');
+  assert.equal(q1Pts.market, '1st Quarter Over 54.5 Points');
+  const bballBareTotal = normalizeMarketAndSelection('Over 221.5', 'Basketball', 'Celtics', 'Heat');
+  assert.equal(bballBareTotal.market, 'Over 221.5 Points');
+  assert.equal(
+    settlePredictionMarket({
+      market: f5Runs.market,
+      selection: f5Runs.normalizedSelection,
+      homeTeam: 'Yankees',
+      awayTeam: 'Red Sox',
+      homeScore: 6,
+      awayScore: 3,
+      sport: 'Baseball',
+    }).status,
+    'RESULT UNCONFIRMED'
   );
 });

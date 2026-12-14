@@ -164,18 +164,18 @@ export function normalizeSport(
 ): string {
   const combined = `${sportHint || ''} ${sectionName} ${league}`.toLowerCase();
 
-  if (/\b(table tennis|tt cup|setka cup)\b/.test(combined)) return 'Table Tennis';
-  if (/\bfield hockey\b/.test(combined)) return 'Field Hockey';
+  if (/\b(table tennis|tt cup|setka cup|wtt)\b/.test(combined)) return 'Table Tennis';
+  if (/\b(field hockey|fih pro league|euro hockey league)\b/.test(combined)) return 'Field Hockey';
   if (/\b(ice hockey|nhl|khl|shl|ahl|liiga|del)\b/.test(combined) || /\bhockey\b/.test(combined)) return 'Ice Hockey';
-  if (/\b(volleyball|cev)\b/.test(combined)) return 'Volleyball';
-  if (/\b(handball|ehf)\b/.test(combined)) return 'Handball';
-  if (/\b(baseball|mlb|npb)\b/.test(combined)) return 'Baseball';
-  if (/\b(rugby|six nations|super rugby)\b/.test(combined)) return 'Rugby';
-  if (/\b(esports?|dota|cs2|counter[- ]strike|league of legends|valorant)\b/.test(combined)) return 'Esports';
-  if (/\b(tennis|atp|wta|itf|challenger men|challenger women)\b/.test(combined)) return 'Tennis';
+  if (/\b(volleyball|cev|plusliga|superlega)\b/.test(combined)) return 'Volleyball';
+  if (/\b(handball|ehf|ihf|handball-?bundesliga)\b/.test(combined)) return 'Handball';
+  if (/\b(baseball|mlb|npb|kbo)\b/.test(combined)) return 'Baseball';
+  if (/\b(rugby|six nations|super rugby|premiership rugby|top 14|united rugby championship|\burc\b)\b/.test(combined)) return 'Rugby';
+  if (/\b(esports?|dota\s*2?|cs2|cs:go|counter[- ]strike|league of legends|\blol\b|\blck\b|\blpl\b|\blec\b|valorant|\bvct\b)\b/.test(combined)) return 'Esports';
+  if (/\b(tennis|atp|wta|itf|challenger men|challenger women|wimbledon|roland garros|us open|australian open)\b/.test(combined)) return 'Tennis';
 
   // NCAA alone is ambiguous; do not silently classify American football as basketball.
-  if (/\bncaa\s+(?:men'?s?\s+)?basketball\b/.test(combined) || /\b(basketball|nba|euroleague|nkl|acb|wnba)\b/.test(combined)) {
+  if (/\bncaa\s+(?:men'?s?\s+)?basketball\b/.test(combined) || /\b(basketball|nba|euroleague|nkl|acb|wnba|ncb)\b/.test(combined)) {
     return 'Basketball';
   }
   if (
@@ -191,12 +191,43 @@ export function normalizeSport(
 }
 
 
-const PERIOD_RE = /\b(1st|first|2nd|second|3rd|third|4th|fourth)\s*(half|period|quarter)\b/;
+const PERIOD_RE =
+  /\b(?:1st|first|2nd|second|3rd|third|4th|fourth)\s*(?:half|period|quarter|set|map|innings?)\b|\b(?:first\s*5\s*innings|f5|map\s*\d+|set\s*\d+)\b/;
 
-/** Period/half/quarter markets require period scores; final scores are not enough. */
+/** Period/half/quarter/innings/single-set/single-map markets require period scores; final scores are not enough. */
 export function isPeriodMarket(market: string, selection: string = ''): boolean {
   const text = `${market} ${selection}`.toLowerCase();
   return PERIOD_RE.test(text) || /\bht\s*\/\s*ft\b|half\s*time/.test(text) || /^\s*(1st|2nd|3rd|4th)\s/.test(market.toLowerCase());
+}
+
+function formatPeriodLabel(text: string): string | null {
+  const f5Match = text.match(/\b(first\s*5\s*innings|f5)\b/i);
+  if (f5Match) return 'First 5 Innings';
+  const ordMatch = text.match(
+    /\b(1st|first|2nd|second|3rd|third|4th|fourth)\s*(half|quarter|period|set|map|innings?)\b/i
+  );
+  if (ordMatch) {
+    const ordLow = ordMatch[1].toLowerCase();
+    const ord =
+      ordLow === '1st' || ordLow === 'first'
+        ? '1st'
+        : ordLow === '2nd' || ordLow === 'second'
+          ? '2nd'
+          : ordLow === '3rd' || ordLow === 'third'
+            ? '3rd'
+            : '4th';
+    const unitRaw = ordMatch[2].toLowerCase();
+    const unit = unitRaw.startsWith('inning')
+      ? 'Inning'
+      : unitRaw[0].toUpperCase() + unitRaw.slice(1);
+    return `${ord} ${unit}`;
+  }
+  const numSubMatch = text.match(/\b(map|set)\s*(\d+)\b/i);
+  if (numSubMatch) {
+    const u = numSubMatch[1][0].toUpperCase() + numSubMatch[1].slice(1).toLowerCase();
+    return `${u} ${numSubMatch[2]}`;
+  }
+  return null;
 }
 
 export function normalizeMarketAndSelection(
@@ -210,25 +241,36 @@ export function normalizeMarketAndSelection(
   const hLow = homeTeam.toLowerCase().trim();
   const aLow = awayTeam.toLowerCase().trim();
 
-  // Period-specific markets must never fall through to full-match models or mappings.
+  // Period/quarter/innings/single-set/single-map markets must never fall through to full-match models or mappings.
   const sectionLow = sectionName.toLowerCase();
-  const periodMatch = sectionLow.match(/(1st|first|2nd|second)\s*half/);
-  if (periodMatch) {
-    const period = /^(1st|first)/.test(periodMatch[1]) ? '1st Half' : '2nd Half';
-    const periodOu = low.match(/\b(over|under)\s*(\d+(?:\.\d+)?)/i);
+  const isFullMatchSetOrMapBetting = /\b(to win a set|win a set|set betting|to win a map|win a map|map betting)\b/i.test(
+    `${sectionLow} ${low}`
+  );
+  const periodLabel = isFullMatchSetOrMapBetting
+    ? null
+    : formatPeriodLabel(sectionLow) ?? formatPeriodLabel(low);
+  if (periodLabel) {
+    const periodOu = low.match(/\b(over|under)\s*(\d+(?:\.\d+)?)(?:\s*(sets?|maps?|runs?|games?|points?|goals?))?/i);
     if (periodOu) {
       const side = periodOu[1][0].toUpperCase() + periodOu[1].slice(1).toLowerCase();
       const line = periodOu[2];
-      const unit = /point/i.test(sectionLow) || /point/i.test(low) ? 'Points' : 'Goals';
+      const uRaw = (periodOu[3] || '').toLowerCase();
+      const unit = uRaw.startsWith('run') || /run|inning|f5/i.test(`${sectionLow} ${low}`)
+        ? 'Runs'
+        : uRaw.startsWith('point') || /point|quarter|basketball/i.test(`${sectionLow} ${low}`)
+          ? 'Points'
+          : uRaw.startsWith('game')
+            ? 'Games'
+            : 'Goals';
       return {
-        market: `${period} ${side} ${line} ${unit}`,
+        market: `${periodLabel} ${side} ${line} ${unit}`,
         normalizedSelection: `${side} ${line} ${unit}`,
       };
     }
-    if (/1x2|result|winner|match odds/i.test(sectionLow)) {
-      return { market: `${period} 1X2`, normalizedSelection: s };
+    if (/1x2|result|winner|match odds/i.test(`${sectionLow} ${low}`)) {
+      return { market: `${periodLabel} 1X2`, normalizedSelection: s };
     }
-    return { market: `${period} Market`, normalizedSelection: s };
+    return { market: `${periodLabel} Market`, normalizedSelection: s };
   }
 
   // Correct Score e.g. "2-1", "2:1", "Correct Score (1-3)", "Correct Score 2-0"
@@ -266,9 +308,12 @@ export function normalizeMarketAndSelection(
     }
   }
 
-  // Handicap / Spread e.g. "Mazeikiai +13.5 Handicap" or "Home -1.5"
-  const hcapMatch = s.match(/([+-]\d+(?:\.\d+)?)\s*(?:handicap|ah|spread)?/i);
-  if (low.includes('handicap') || (hcapMatch && (low.includes('+') || low.includes('-')) && !low.includes('over') && !low.includes('under'))) {
+  // Handicap / Spread / Run Line / Puck Line e.g. "Mazeikiai +13.5 Handicap" or "Home -1.5"
+  const hcapMatch = s.match(/([+-]\d+(?:\.\d+)?)\s*(?:handicap|ah|spread|run\s*line|puck\s*line|sets?|maps?)?/i);
+  if (
+    /\b(handicap|run\s*line|puck\s*line)\b/i.test(low) ||
+    (hcapMatch && (low.includes('+') || low.includes('-')) && !low.includes('over') && !low.includes('under'))
+  ) {
     const val = hcapMatch?.[1] ?? '';
     if (low.includes(aLow) || low.includes('away')) {
       return { market: 'Handicap', normalizedSelection: `${awayTeam} ${val}`.trim() };
@@ -319,6 +364,9 @@ export function normalizeMarketAndSelection(
   }
   if (/\b(win a set|win 1st set|win 2nd set|1st set|2nd set|set betting)\b/i.test(low)) {
     return { market: 'Set Betting', normalizedSelection: s };
+  }
+  if (/\b(win a map|win 1 map|win 1st map|map betting)\b/i.test(low)) {
+    return { market: 'Map Betting', normalizedSelection: s };
   }
   if (low.includes('draw no bet') || /\bdnb\b/i.test(low)) {
     if (aLow && low.includes(aLow)) {
@@ -376,12 +424,29 @@ export function normalizeMarketAndSelection(
     }
   }
 
-  // Over / Under Totals
-  const ouMatch = low.match(/\b(over|under)\s*(\d+(?:\.\d+)?)\b/);
+  // Over / Under Totals (preserve Sets, Maps, Runs, Games, Points, or Goals unit)
+  const ouMatch = low.match(/\b(over|under)\s*(\d+(?:\.\d+)?)(?:\s*(sets?|maps?|runs?|games?|points?|goals?))?\b/);
   if (ouMatch) {
     const side = ouMatch[1] === 'over' ? 'Over' : 'Under';
     const line = ouMatch[2];
-    const unit = low.includes('point') ? 'Points' : 'Goals';
+    const unitRaw = (ouMatch[3] || '').toLowerCase();
+    const unit = unitRaw.startsWith('set')
+      ? 'Sets'
+      : unitRaw.startsWith('map')
+        ? 'Maps'
+        : unitRaw.startsWith('run')
+          ? 'Runs'
+          : unitRaw.startsWith('game')
+            ? 'Games'
+            : unitRaw.startsWith('point') || low.includes('point')
+              ? 'Points'
+              : unitRaw.startsWith('goal')
+                ? 'Goals'
+                : /\b(basketball|nba|wnba|ncaa|rugby)\b/.test(sectionLow)
+                  ? 'Points'
+                  : /\b(baseball|mlb)\b/.test(sectionLow)
+                    ? 'Runs'
+                    : 'Goals';
     return {
       market: `${side} ${line} ${unit}`,
       normalizedSelection: `${side} ${line} ${unit}`,
@@ -499,6 +564,7 @@ export function classifyConfidenceAndDecision(params: {
   isStaleOrInvalid: boolean;
   hasCompleteStatisticalData?: boolean;
   hasMarketModelCoverage?: boolean;
+  isSportModelValidated?: boolean;
   marketImpliedProbability?: number | null;
   forceReject?: boolean;
 }): { confidence: ConfidenceLevel; decision: DecisionStatus } {
@@ -513,10 +579,11 @@ export function classifyConfidenceAndDecision(params: {
     hasConflict,
     hasCompleteStatisticalData = true,
     hasMarketModelCoverage = true,
+    isSportModelValidated = true,
     marketImpliedProbability,
   } = params;
 
-  if (!hasMarketModelCoverage) {
+  if (!hasMarketModelCoverage || !isSportModelValidated) {
     return { confidence: 'SOURCE ONLY', decision: 'SOURCE_ONLY' };
   }
 
@@ -589,7 +656,7 @@ const SET_SCORED_SPORTS = new Set(['tennis', 'table tennis', 'volleyball', 'badm
 function stripMarketSelectionNoise(sel: string): string {
   return sel
     .replace(/\((?:1|2|x|gg|ng)\)/gi, ' ')
-    .replace(/\b(?:draw no bet|dnb|win to nil|to win either half|win either half|clean sheet|over|under|goals?|points?|win|to win|yes|no|home|away|or draw)\b/gi, ' ')
+    .replace(/\b(?:draw no bet|dnb|win to nil|to win either half|win either half|clean sheet|over|under|goals?|points?|runs?|sets?|maps?|games?|handicap|spread|run\s*line|puck\s*line|win|to win|yes|no|home|away|or draw)\b/gi, ' ')
     .replace(/[+-]\d+(?:\.\d+)?/g, ' ')
     .replace(/\b\d+(?:\.\d+)?\b/g, ' ')
     .replace(/[&/,:]+/g, ' ')

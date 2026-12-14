@@ -20,6 +20,13 @@ import {
   normalizeConfidenceTier,
 } from '../logic/marketMath';
 import type { CandidateDiagnosticMeta } from './analyzer';
+import {
+  getEffectiveSportValidationStatus,
+  getSportCoverageSpec,
+  isCompetitionSupportedForSport,
+  isDeskPublicationAllowedForStatus,
+  isMarketSupportedForSport,
+} from './modelCoverageMatrix';
 
 export const DIAGNOSTIC_STAGES: Array<{
   stage: DiagnosticStageNumber;
@@ -82,35 +89,7 @@ const STAGE_NAME_MAP = new Map<DiagnosticStageNumber, string>(
   DIAGNOSTIC_STAGES.map((s) => [s.stage, s.name])
 );
 
-const SUPPORTED_FOOTBALL_MARKETS = new Set([
-  'match winner',
-  'match result (1x2)',
-  'double chance',
-  'both teams to score',
-  'over 0.5 goals',
-  'over 1.5 goals',
-  'under 1.5 goals',
-  'over 2.5 goals',
-  'under 2.5 goals',
-  'over 3.5 goals',
-  'under 3.5 goals',
-  'draw no bet',
-  'team total',
-]);
-
-function isSupportedBasketballMarket(market: string): boolean {
-  return (
-    market === 'Match Winner' || /^(over|under)\s+\d+(?:\.\d+)?\s+points$/i.test(market)
-  );
-}
-
-function isSupportedHockeyMarket(market: string): boolean {
-  return (
-    market === 'Match Winner' ||
-    market === 'Double Chance' ||
-    /^(over|under)\s+\d+(?:\.\d+)?\s+goals$/i.test(market)
-  );
-}
+// Sport/competition/market coverage is governed centrally by ./modelCoverageMatrix.ts
 
 function pct(num: number, den: number): number {
   if (den <= 0) return 0;
@@ -186,7 +165,7 @@ function inferMetaFromAnalyzed(
       /kickoff elapsed/i.test(analyzed.analyticalExplanation || ''));
 
   const hasPoissonOrRatingSignal =
-    /Dixon-Coles Poisson|Team Elo differential|NBA pace-efficiency|NBA rating differential|Hockey Poisson scoring|Basketball form-efficiency/i.test(
+    /Dixon-Coles Poisson|Team Elo differential|NBA pace-efficiency|NBA rating differential|Hockey Poisson scoring|Basketball form-efficiency|Pace-efficiency|Spread Normal|Elo Surface|Set Markov|Overdispersed Scoring|Negative Binomial|Cluster-Scoring|Title-Specific Elo|60-Minute Regulation/i.test(
       signalsJoined
     );
   const missingEmpiricalFlag =
@@ -498,64 +477,104 @@ export function buildScanDiagnostics(params: {
     // Stages 5-10 run on unique candidates (not already dropped as Stage 4 duplicates or Stages 1-3 errors)
     if (!isPrimaryDuplicateDrop) {
       const sportLow = raw.sport.toLowerCase();
-      const isSupportedSport = ['football', 'basketball', 'ice hockey'].includes(sportLow);
-      const isNbaComp = /\bnba\b/i.test(raw.competition);
-      const isNhlComp = /\bnhl\b/i.test(raw.competition);
+      const compContext = analyzed?.externalSignalsUsed?.join(' ') ?? '';
+      const coverageSpec = getSportCoverageSpec(raw.sport);
+      const validationStatus = getEffectiveSportValidationStatus(
+        raw.sport,
+        raw.competition,
+        compContext
+      );
+      const isDeskValidatedSport = isDeskPublicationAllowedForStatus(validationStatus);
+      const isSupportedComp = isCompetitionSupportedForSport(
+        raw.sport,
+        raw.competition,
+        compContext
+      );
+      const marketSupported = isMarketSupportedForSport(raw.sport, raw.market);
 
-      if (!isSupportedSport && !unknownSport && !isPublishedEligible) {
+      if (!coverageSpec && !unknownSport && !isPublishedEligible) {
         addReason({
           code: 'UNSUPPORTED_SPORT_MODEL',
-          label: `No validated quantitative model for ${raw.sport}`,
+          label: `No quantitative model for ${raw.sport}`,
           category: 'UNSUPPORTED_MARKET',
           stage: 5,
           detail: `${raw.sport} is retained as source-only until an independent sport-specific model is connected.`,
         });
       } else if (sportLow === 'basketball' && !isPublishedEligible) {
-        if (!isNbaComp) {
-          addReason({
-            code: 'NON_NBA_BASKETBALL_SCOPE',
-            label: 'Non-NBA basketball league unsupported',
-            category: 'UNSUPPORTED_MARKET',
-            stage: 5,
-            detail: `Basketball model covers NBA only; "${raw.competition}" lacks validated pace/rating coverage.`,
-          });
+        if (!/\bnba\b/i.test(`${raw.competition} ${compContext}`) || /\bwnba\b/i.test(raw.competition)) {
+          if (isSupportedComp) {
+            addReason({
+              code: 'UNVALIDATED_SPORT_MODEL',
+              label: `Basketball (${raw.competition}) model is TESTED (not yet validated for Desk)`,
+              category: 'UNSUPPORTED_MARKET',
+              stage: 5,
+              detail: `${raw.competition} runs shadow Pace-Efficiency math under TESTED status and is excluded from SportyBet Desk until live calibration completes.`,
+            });
+          } else {
+            addReason({
+              code: 'NON_NBA_BASKETBALL_SCOPE',
+              label: 'Non-NBA basketball league unsupported',
+              category: 'UNSUPPORTED_MARKET',
+              stage: 5,
+              detail: `Validated Basketball Desk scope covers NBA only; "${raw.competition}" lacks verified pace/rating coverage.`,
+            });
+          }
         }
-        if (!isSupportedBasketballMarket(raw.market)) {
+        if (!marketSupported) {
           addReason({
             code: 'UNSUPPORTED_BASKETBALL_MARKET',
             label: `Unsupported basketball market (${raw.market})`,
             category: 'UNSUPPORTED_MARKET',
             stage: 5,
-            detail: 'Basketball model covers Match Winner and full-game Points totals only.',
+            detail:
+              'Basketball model covers Match Winner, Half-Point Spread/Handicap, Team Total, and full-game Points totals only.',
           });
         }
       } else if (sportLow === 'ice hockey' && !isPublishedEligible) {
-        if (!isNhlComp) {
+        if (!isSupportedComp) {
           addReason({
             code: 'NON_NHL_HOCKEY_SCOPE',
             label: 'Non-NHL ice hockey league unsupported',
             category: 'UNSUPPORTED_MARKET',
             stage: 5,
-            detail: `Ice Hockey model covers NHL only; "${raw.competition}" lacks validated rating feeds.`,
+            detail: `Ice Hockey Desk scope covers NHL only; "${raw.competition}" lacks validated rating feeds.`,
           });
         }
-        if (!isSupportedHockeyMarket(raw.market)) {
+        if (!marketSupported) {
           addReason({
             code: 'UNSUPPORTED_HOCKEY_MARKET',
             label: `Unsupported hockey market (${raw.market})`,
             category: 'UNSUPPORTED_MARKET',
             stage: 5,
-            detail: 'Ice Hockey model covers Match Winner, Double Chance, and O/U Goals only.',
+            detail:
+              'Ice Hockey model covers Match Winner (incl. OT), 1X2 Regulation, Double Chance, Draw No Bet, Puck Line, Team Total, and O/U Goals only.',
           });
         }
       } else if (sportLow === 'football' && !isPublishedEligible) {
-        if (!SUPPORTED_FOOTBALL_MARKETS.has(raw.market.toLowerCase())) {
+        if (!marketSupported) {
           addReason({
             code: 'UNSUPPORTED_FOOTBALL_MARKET',
             label: `Unsupported football market (${raw.market})`,
             category: 'UNSUPPORTED_MARKET',
             stage: 5,
             detail: `No validated Dixon-Coles probability distribution exists for exact market "${raw.market}".`,
+          });
+        }
+      } else if (coverageSpec && !isDeskValidatedSport && !unknownSport && !isPublishedEligible) {
+        addReason({
+          code: 'UNVALIDATED_SPORT_MODEL',
+          label: `${raw.sport} quantitative model is ${validationStatus} (excluded from Desk)`,
+          category: 'UNSUPPORTED_MARKET',
+          stage: 5,
+          detail: `${raw.sport} (${coverageSpec.modelName}) is ${validationStatus} and remains SOURCE_ONLY until live statistical calibration and data coverage are validated.`,
+        });
+        if (!marketSupported) {
+          addReason({
+            code: 'UNSUPPORTED_SPORT_MARKET',
+            label: `Unsupported ${raw.sport} market (${raw.market})`,
+            category: 'UNSUPPORTED_MARKET',
+            stage: 5,
+            detail: `${raw.sport} market "${raw.market}" is excluded even under shadow calibration.`,
           });
         }
       }
@@ -611,7 +630,7 @@ export function buildScanDiagnostics(params: {
 
       // Stage 7: Model coverage (external statistical data availability)
       const missingStatsOnSupportedMarket =
-        isSupportedSport &&
+        isDeskValidatedSport &&
         !reasons.some((r) => r.stage === 5) &&
         !meta.hasEmpiricalTeamStats &&
         !isPublishedEligible;

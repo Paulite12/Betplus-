@@ -76,3 +76,16 @@ test('ESPN target selector reserves NBA/NHL slots and includes Greek Super Leagu
   assert.ok(paths.includes('hockey/nhl'), 'NHL must not be truncated by football leagues');
   assert.ok(paths.includes('soccer/gre.1'), 'Greek Super League must be included');
 });
+
+test('ESPN target selector includes WNBA, NCAAM, and MLB when present in candidates', () => {
+  const candidates = [
+    { sport: 'Basketball', competition: 'USA: WNBA' },
+    { sport: 'Basketball', competition: 'USA: NCAA Basketball' },
+    { sport: 'Baseball', competition: 'USA: MLB' },
+  ];
+  const paths = selectEspnTargets(candidates, 15).map((t) => t.path);
+  assert.ok(paths.includes('basketball/wnba'));
+  assert.ok(paths.includes('basketball/mens-college-basketball'));
+  assert.ok(paths.includes('baseball/mlb'));
+});
+

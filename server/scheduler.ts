@@ -630,7 +630,6 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
     if (job.jobType === 'SPORTYBET_BUILD') {
       const payload = job.payload as {
         onlyCategory?: SlipCategory;
-        bypassApprovalCheck?: boolean;
       };
       await heartbeatBackgroundJob({
         jobId: job.id,
@@ -645,7 +644,6 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
       const res = await buildDailySportyBetDesk({
         dateKey: job.dateKey,
         onlyCategory: payload.onlyCategory,
-        bypassApprovalCheck: payload.bypassApprovalCheck,
       });
       if (!res.ok) {
         await failOrRetryBackgroundJob({

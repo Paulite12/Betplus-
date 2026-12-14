@@ -41,6 +41,60 @@ export interface ExternalFixtureResearch {
     awaySiteGoalsAgainstPerGame?: number;
     awayRecentForm?: string[];
   };
+  sportStats?: {
+    tennis?: {
+      tour: 'ATP' | 'WTA';
+      homeRank?: number;
+      awayRank?: number;
+      homeRankPoints?: number;
+      awayRankPoints?: number;
+      surface?: 'Hard' | 'Clay' | 'Grass' | 'Unknown';
+      bestOf?: 3 | 5;
+    };
+    tableTennis?: {
+      homeElo: number;
+      awayElo: number;
+      bestOf?: 5 | 7;
+    };
+    volleyball?: {
+      homePointsPerSetFor: number;
+      homePointsPerSetAgainst: number;
+      awayPointsPerSetFor: number;
+      awayPointsPerSetAgainst: number;
+    };
+    handball?: {
+      homeGoalsForPerGame: number;
+      homeGoalsAgainstPerGame: number;
+      awayGoalsForPerGame: number;
+      awayGoalsAgainstPerGame: number;
+    };
+    baseball?: {
+      homeRunsForPerGame: number;
+      homeRunsAgainstPerGame: number;
+      awayRunsForPerGame: number;
+      awayRunsAgainstPerGame: number;
+      homePitcherEra?: number;
+      awayPitcherEra?: number;
+    };
+    rugby?: {
+      homePointsForPerGame: number;
+      homePointsAgainstPerGame: number;
+      awayPointsForPerGame: number;
+      awayPointsAgainstPerGame: number;
+    };
+    fieldHockey?: {
+      homeGoalsForPerGame: number;
+      homeGoalsAgainstPerGame: number;
+      awayGoalsForPerGame: number;
+      awayGoalsAgainstPerGame: number;
+    };
+    esports?: {
+      gameTitle: 'dota2' | 'cs2' | 'lol' | 'valorant' | 'esports';
+      homeElo: number;
+      awayElo: number;
+      bestOf?: 1 | 3 | 5;
+    };
+  };
   eventVerification?: {
     provider: string;
     status: string;
@@ -476,6 +530,15 @@ async function fetchApiSportsFixtures(
   if (candidateSports.has('handball')) {
     endpoints.push({ sport: 'Handball', url: `https://v1.handball.api-sports.io/games?date=${dateKey}` });
   }
+  if (candidateSports.has('baseball')) {
+    endpoints.push({ sport: 'Baseball', url: `https://v1.baseball.api-sports.io/games?date=${dateKey}` });
+  }
+  if (candidateSports.has('rugby')) {
+    endpoints.push({ sport: 'Rugby', url: `https://v1.rugby.api-sports.io/games?date=${dateKey}` });
+  }
+  if (candidateSports.has('volleyball')) {
+    endpoints.push({ sport: 'Volleyball', url: `https://v1.volleyball.api-sports.io/games?date=${dateKey}` });
+  }
 
   const fixtures: Array<{
     sport: string;
@@ -613,10 +676,34 @@ export function selectEspnTargets(
   const sportsSet = new Set(candidates.map((c) => c.sport.toLowerCase()));
   const reservedNonFootball: EspnTargetDescriptor[] = [];
   if (sportsSet.has('basketball')) {
-    reservedNonFootball.push({ sport: 'Basketball', path: 'basketball/nba', name: 'NBA', fetchStandings: true });
+    const bbComps = candidates
+      .filter((c) => c.sport.toLowerCase() === 'basketball')
+      .map((c) => c.competition.toLowerCase());
+    if (bbComps.some((c) => /\bnba\b/.test(c) && !/\bwnba\b/.test(c)) || bbComps.every((c) => !/\b(wnba|ncaa|college)\b/.test(c))) {
+      reservedNonFootball.push({ sport: 'Basketball', path: 'basketball/nba', name: 'NBA', fetchStandings: true });
+    }
+    if (bbComps.some((c) => /\bwnba\b/.test(c))) {
+      reservedNonFootball.push({ sport: 'Basketball', path: 'basketball/wnba', name: 'WNBA', fetchStandings: true });
+    }
+    if (bbComps.some((c) => /\b(ncaa|college)\b/.test(c))) {
+      reservedNonFootball.push({
+        sport: 'Basketball',
+        path: 'basketball/mens-college-basketball',
+        name: "NCAA Men's Basketball",
+        fetchStandings: true,
+      });
+    }
   }
   if (sportsSet.has('ice hockey')) {
     reservedNonFootball.push({ sport: 'Ice Hockey', path: 'hockey/nhl', name: 'NHL', fetchStandings: true });
+  }
+  if (sportsSet.has('baseball')) {
+    const baseComps = candidates
+      .filter((c) => c.sport.toLowerCase() === 'baseball')
+      .map((c) => c.competition.toLowerCase());
+    if (baseComps.some((c) => /\bmlb\b|major league baseball|usa/.test(c))) {
+      reservedNonFootball.push({ sport: 'Baseball', path: 'baseball/mlb', name: 'MLB', fetchStandings: true });
+    }
   }
 
   const footballTargets: EspnTargetDescriptor[] = [];
@@ -758,18 +845,21 @@ async function fetchEspnMultiSportResearch(
           const totalFor = statMap.get('pointsFor');
           const totalAg = statMap.get('pointsAgainst');
 
-          const forPerGame =
-            avgFor !== undefined
+          const hasReliableSample = played >= 3;
+          const forPerGame = hasReliableSample
+            ? avgFor !== undefined
               ? Number(avgFor.toFixed(2))
-              : played > 0 && totalFor !== undefined
+              : totalFor !== undefined
                 ? Number((totalFor / played).toFixed(2))
-                : undefined;
-          const againstPerGame =
-            avgAg !== undefined
+                : undefined
+            : undefined;
+          const againstPerGame = hasReliableSample
+            ? avgAg !== undefined
               ? Number(avgAg.toFixed(2))
-              : played > 0 && totalAg !== undefined
+              : totalAg !== undefined
                 ? Number((totalAg / played).toFixed(2))
-                : undefined;
+                : undefined
+            : undefined;
 
           leagueMap.set(canonicalizeExternalTeam(teamName), {
             teamName,
@@ -808,6 +898,199 @@ function findEspnStanding(
   return best;
 }
 
+interface EspnTennisRankingEntry {
+  playerName: string;
+  rank: number;
+  points: number;
+  tour: 'ATP' | 'WTA';
+}
+
+interface EspnTennisMatchItem {
+  tour: 'ATP' | 'WTA';
+  homePlayer: string;
+  awayPlayer: string;
+  status: string;
+  competitionName: string;
+  bestOf?: 3 | 5;
+  homeForm?: string[];
+  awayForm?: string[];
+}
+
+interface OpenDotaTeamEntry {
+  name: string;
+  rating: number;
+  wins: number;
+  losses: number;
+}
+
+async function fetchEspnTennisResearch(
+  dateKey: string,
+  candidates: DeduplicatedCandidate[]
+): Promise<{
+  rankingsByTour: Map<'ATP' | 'WTA', EspnTennisRankingEntry[]>;
+  matches: EspnTennisMatchItem[];
+}> {
+  const hasTennis = candidates.some((c) => c.sport.toLowerCase() === 'tennis');
+  const rankingsByTour = new Map<'ATP' | 'WTA', EspnTennisRankingEntry[]>();
+  const matches: EspnTennisMatchItem[] = [];
+  if (!hasTennis) return { rankingsByTour, matches };
+
+  const yyyymmdd = dateKey.replace(/-/g, '');
+  await Promise.all(
+    (['atp', 'wta'] as const).map(async (tourLow) => {
+      const tour = tourLow === 'atp' ? 'ATP' : 'WTA';
+      try {
+        const [rkRes, sbRes] = await Promise.all([
+          fetch(`https://site.api.espn.com/apis/site/v2/sports/tennis/${tourLow}/rankings`),
+          fetch(`https://site.api.espn.com/apis/site/v2/sports/tennis/${tourLow}/scoreboard?dates=${yyyymmdd}`),
+        ]);
+
+        if (rkRes.ok) {
+          const rkJson = (await rkRes.json()) as {
+            rankings?: Array<{
+              ranks?: Array<{
+                current?: number;
+                points?: number;
+                athlete?: { displayName?: string; shortName?: string };
+              }>;
+            }>;
+          };
+          const list: EspnTennisRankingEntry[] = [];
+          for (const block of rkJson.rankings ?? []) {
+            for (const row of block.ranks ?? []) {
+              const name = row.athlete?.displayName || row.athlete?.shortName;
+              if (!name || !row.current || !row.points) continue;
+              list.push({
+                playerName: name,
+                rank: row.current,
+                points: row.points,
+                tour,
+              });
+            }
+          }
+          rankingsByTour.set(tour, list);
+        }
+
+        if (sbRes.ok) {
+          const sbJson = (await sbRes.json()) as {
+            events?: Array<{
+              name?: string;
+              groupings?: Array<{
+                competitions?: Array<{
+                  status?: { type?: { name?: string; state?: string } };
+                  format?: { regulation?: { periods?: number } };
+                  competitors?: Array<{
+                    homeAway?: string;
+                    form?: string;
+                    athlete?: { displayName?: string; shortName?: string };
+                  }>;
+                }>;
+              }>;
+            }>;
+          };
+          for (const ev of sbJson.events ?? []) {
+            for (const grp of ev.groupings ?? []) {
+              for (const comp of grp.competitions ?? []) {
+                const competitors = comp.competitors ?? [];
+                const home = competitors[0];
+                const away = competitors[1];
+                const homeName = home?.athlete?.displayName || home?.athlete?.shortName;
+                const awayName = away?.athlete?.displayName || away?.athlete?.shortName;
+                if (!homeName || !awayName) continue;
+                const periods = comp.format?.regulation?.periods;
+                matches.push({
+                  tour,
+                  homePlayer: homeName,
+                  awayPlayer: awayName,
+                  status: comp.status?.type?.name ?? comp.status?.type?.state ?? 'SCHEDULED',
+                  competitionName: ev.name ?? `${tour} Tour`,
+                  bestOf: periods === 5 ? 5 : 3,
+                  homeForm: home?.form ? home.form.split('').filter(Boolean) : undefined,
+                  awayForm: away?.form ? away.form.split('').filter(Boolean) : undefined,
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore transient ESPN tennis timeout
+      }
+    })
+  );
+
+  return { rankingsByTour, matches };
+}
+
+async function fetchOpenDotaTeams(
+  candidates: DeduplicatedCandidate[]
+): Promise<OpenDotaTeamEntry[]> {
+  const hasDota = candidates.some(
+    (c) =>
+      c.sport.toLowerCase() === 'esports' &&
+      /\bdota\b/i.test(`${c.competition} ${c.fixture} ${c.market}`)
+  );
+  if (!hasDota) return [];
+  try {
+    const res = await fetch('https://api.opendota.com/api/teams');
+    if (!res.ok) return [];
+    const data = (await res.json()) as Array<{
+      name?: string;
+      rating?: number;
+      wins?: number;
+      losses?: number;
+    }>;
+    return data
+      .filter(
+        (t) =>
+          t.name &&
+          typeof t.rating === 'number' &&
+          Number.isFinite(t.rating) &&
+          (t.wins ?? 0) + (t.losses ?? 0) >= 10
+      )
+      .slice(0, 400)
+      .map((t) => ({
+        name: t.name!,
+        rating: t.rating!,
+        wins: t.wins ?? 0,
+        losses: t.losses ?? 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function findTennisRanking(
+  entries: EspnTennisRankingEntry[],
+  playerName: string
+): EspnTennisRankingEntry | undefined {
+  let best: EspnTennisRankingEntry | undefined;
+  let bestScore = 0;
+  for (const row of entries) {
+    const score = teamMatchScore(playerName, row.playerName);
+    if (score >= 0.65 && score > bestScore) {
+      bestScore = score;
+      best = row;
+    }
+  }
+  return best;
+}
+
+function findOpenDotaTeam(
+  entries: OpenDotaTeamEntry[],
+  teamName: string
+): OpenDotaTeamEntry | undefined {
+  let best: OpenDotaTeamEntry | undefined;
+  let bestScore = 0;
+  for (const row of entries) {
+    const score = teamMatchScore(teamName, row.name);
+    if (score >= 0.7 && score > bestScore) {
+      bestScore = score;
+      best = row;
+    }
+  }
+  return best;
+}
+
 export async function gatherExternalResearch(
   dateKey: string,
   candidates: DeduplicatedCandidate[]
@@ -823,11 +1106,13 @@ export async function gatherExternalResearch(
     };
   }
 
-  const [oddsData, fdData, apiSportsData, espnData] = await Promise.all([
+  const [oddsData, fdData, apiSportsData, espnData, tennisData, dotaTeams] = await Promise.all([
     fetchTheOddsApiConsensus(candidates),
     fetchFootballDataResearch(dateKey, candidates),
     fetchApiSportsFixtures(dateKey, candidates),
     fetchEspnMultiSportResearch(dateKey, candidates),
+    fetchEspnTennisResearch(dateKey, candidates),
+    fetchOpenDotaTeams(candidates),
   ]);
 
   if (oddsData.warning) providerWarnings.push(oddsData.warning);
@@ -1012,12 +1297,28 @@ export async function gatherExternalResearch(
             awayGoalsAgainstPerGame: aSt?.againstPerGame,
             awayRecentForm: espnMatch.awayForm,
           };
-          const unit = sample.sport === 'Basketball' ? 'PPG' : 'GF/g';
+          const unit =
+            sample.sport === 'Basketball'
+              ? 'PPG'
+              : sample.sport === 'Baseball'
+                ? 'RF/g'
+                : 'GF/g';
           const summaryBits: string[] = [];
           if (hSt?.forPerGame !== undefined && aSt?.forPerGame !== undefined) {
             summaryBits.push(
               `${hSt.teamName} (${hSt.forPerGame} ${unit} / ${hSt.againstPerGame ?? '—'} GA) vs ${aSt.teamName} (${aSt.forPerGame} ${unit} / ${aSt.againstPerGame ?? '—'} GA)`
             );
+            if (sample.sport === 'Baseball' && hSt.againstPerGame !== undefined && aSt.againstPerGame !== undefined) {
+              research.sportStats = {
+                ...(research.sportStats ?? {}),
+                baseball: {
+                  homeRunsForPerGame: hSt.forPerGame,
+                  homeRunsAgainstPerGame: hSt.againstPerGame,
+                  awayRunsForPerGame: aSt.forPerGame,
+                  awayRunsAgainstPerGame: aSt.againstPerGame,
+                },
+              };
+            }
           }
           if (espnMatch.homeForm && espnMatch.awayForm) {
             summaryBits.push(
@@ -1035,6 +1336,71 @@ export async function gatherExternalResearch(
         if (!research.standingsContext.awayRecentForm) {
           research.standingsContext.awayRecentForm = espnMatch.awayForm;
         }
+      }
+    }
+
+    // 5. Match ESPN Tennis rankings + scoreboard (ATP/WTA)
+    if (sample.sport === 'Tennis') {
+      const tour: 'ATP' | 'WTA' = /\bwta\b|women/i.test(`${sample.competition} ${sample.fixture}`) ? 'WTA' : 'ATP';
+      const tennisMatch = tennisData.matches.find((m) =>
+        isSameMatchup(sample.homeTeam, sample.awayTeam, m.homePlayer, m.awayPlayer)
+      );
+      const rankingsList = tennisData.rankingsByTour.get(tennisMatch?.tour ?? tour) ?? [];
+      const hRank = findTennisRanking(rankingsList, sample.homeTeam);
+      const aRank = findTennisRanking(rankingsList, sample.awayTeam);
+      if (tennisMatch && !research.eventVerification) {
+        espnMatched++;
+        research.providersQueried.push('ESPN Tennis (unofficial)');
+        research.eventVerification = {
+          provider: 'ESPN Tennis (unofficial)',
+          status: tennisMatch.status,
+          competitionName: tennisMatch.competitionName,
+        };
+      }
+      if (hRank && aRank) {
+        const compLow = `${sample.competition} ${tennisMatch?.competitionName ?? ''}`.toLowerCase();
+        const surface: 'Hard' | 'Clay' | 'Grass' | 'Unknown' = /clay|roland garros|french open|rome|madrid|monte carlo|barcelona/i.test(compLow)
+          ? 'Clay'
+          : /grass|wimbledon|halle|queen'?s/i.test(compLow)
+            ? 'Grass'
+            : 'Hard';
+        const isSlamMen = (tennisMatch?.tour ?? tour) === 'ATP' && /wimbledon|roland garros|us open|australian open/i.test(compLow);
+        research.sportStats = {
+          ...(research.sportStats ?? {}),
+          tennis: {
+            tour: hRank.tour,
+            homeRank: hRank.rank,
+            awayRank: aRank.rank,
+            homeRankPoints: hRank.points,
+            awayRankPoints: aRank.points,
+            surface,
+            bestOf: tennisMatch?.bestOf ?? (isSlamMen ? 5 : 3),
+          },
+        };
+        research.notes.push(
+          `ESPN ${hRank.tour} Rankings: #${hRank.rank} ${hRank.playerName} (${hRank.points} pts) vs #${aRank.rank} ${aRank.playerName} (${aRank.points} pts).`
+        );
+      }
+    }
+
+    // 6. Match OpenDota public Elo for Dota 2 esports
+    if (sample.sport === 'Esports' && dotaTeams.length > 0 && /\bdota\b/i.test(`${sample.competition} ${sample.fixture}`)) {
+      const hTeam = findOpenDotaTeam(dotaTeams, sample.homeTeam);
+      const aTeam = findOpenDotaTeam(dotaTeams, sample.awayTeam);
+      if (hTeam && aTeam) {
+        research.providersQueried.push('OpenDota public API');
+        research.sportStats = {
+          ...(research.sportStats ?? {}),
+          esports: {
+            gameTitle: 'dota2',
+            homeElo: hTeam.rating,
+            awayElo: aTeam.rating,
+            bestOf: /bo5|best of 5/i.test(`${sample.competition} ${sample.market}`) ? 5 : /bo1|best of 1/i.test(`${sample.competition} ${sample.market}`) ? 1 : 3,
+          },
+        };
+        research.notes.push(
+          `OpenDota Elo: ${hTeam.name} (${Math.round(hTeam.rating)}) vs ${aTeam.name} (${Math.round(aTeam.rating)}).`
+        );
       }
     }
 

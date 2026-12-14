@@ -698,4 +698,28 @@ export interface ScanDiagnosticsReport {
   records?: DiagnosticRecordTrace[];
 }
 
+export type ModelValidationStatus =
+  | 'IMPLEMENTED'
+  | 'TESTED'
+  | 'VALIDATED'
+  | 'PRODUCTION_READY';
 
+export interface SportCoverageSpec {
+  sport: string;
+  modelName: string;
+  statisticalMethod: string;
+  validationStatus: ModelValidationStatus;
+  deskPublishAllowed: boolean;
+  supportedCompetitionsLabel: string;
+  supportedMarkets: string[];
+  excludedMarkets: string[];
+  statisticalDataRequirements: string[];
+  freeDataSources: string[];
+  knownLimitations: string[];
+  testsPassed: string[];
+}
+
+export interface ModelCoverageResponse {
+  modelVersion: string;
+  sports: SportCoverageSpec[];
+}
