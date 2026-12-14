@@ -7,7 +7,7 @@ import type {
   SourceAgreementStatus,
 } from '../../src/types/prediction';
 import type { DeduplicatedCandidate } from '../collectors/deduplicator';
-import { ACTIVE_MODEL_VERSION, getHistoricalCalibrationAdjustments } from '../db';
+import { ACTIVE_MODEL_VERSION } from '../db';
 import {
   calculateExpectedValue,
   calculateImpliedProbability,
@@ -39,7 +39,7 @@ function getGeminiClient(): GoogleGenAI | null {
 
 interface GeminiBatchItemResult {
   candidateKey: string;
-  probabilityAdjustment: number; // -0.10 to +0.05
+  probabilityAdjustment: number; // retained in response schema; must be 0 (quant model owns probability)
   hasAnalyticalConflict: boolean;
   hasUnresolvedRisk: boolean;
   sportFactorSummary: string;
@@ -79,11 +79,9 @@ async function runGeminiBatchEvaluation(
   }));
 
   try {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Independently evaluate each sports prediction on its EXACT original market and selection (${batch.length} candidates).
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: `Independently evaluate each sports prediction on its EXACT original market and selection (${batch.length} candidates).
 Apply strict sport-specific reasoning:
 - Football: goals/xG proxies, attacking & defensive rates, home/away splits, Elo strength gap, competition context, fixture congestion/rotation.
 - Basketball: offensive/defensive ratings, pace, scoring efficiency, rebounds/turnovers, spread/total variance.
@@ -95,47 +93,41 @@ Evidence-Based 5-Tier Classification & Integrity Rules:
 2. BetPulse classifies every prediction across five evidence-based tiers (VERY STRONG, STRONG, MODERATE, HIGH RISK, REJECTED) using statistical merit, market realism, and risk—NOT a rigid percentage threshold.
 3. Set recommendedDecision="QUALIFY" when the original market/selection has coherent statistical backing without major unresolved contradictions (whether VERY STRONG, STRONG, or MODERATE).
 4. Set hasUnresolvedRisk=true and recommendedDecision="HIGH_RISK" if severe match volatility, missing critical context, or an unresolved analytical/market conflict undermines reliability. Set recommendedDecision="REJECT" only when the bet has weak/incoherent probability, negative value with poor backing, or fatal contradictions.
-5. Keep probabilityAdjustment strictly bounded between -0.10 and +0.05 relative to quantitativeEstimatedProb. Never inflate weak picks.
+5. Do not change the quantitative probability. Always return probabilityAdjustment=0; Gemini is an explanation and risk-review layer only.
 6. NEVER invent statistics, injuries, suspensions, lineups, or probabilities not present in verifiedSignals. If data is missing, state so honestly.
 7. Provide a concise 1-2 sentence sportFactorSummary (main evidence/findings) and a clear 1-sentence mainRiskWarning.
 
 Candidates JSON:
 ${JSON.stringify(payload)}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'You are an institutional quantitative sports analyst evaluating exact original betting markets across five evidence-based risk tiers. Return strictly structured JSON without inventing facts or hyping outcomes.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                candidateKey: { type: Type.STRING },
-                probabilityAdjustment: { type: Type.NUMBER },
-                hasAnalyticalConflict: { type: Type.BOOLEAN },
-                hasUnresolvedRisk: { type: Type.BOOLEAN },
-                sportFactorSummary: { type: Type.STRING },
-                mainRiskWarning: { type: Type.STRING },
-                recommendedDecision: { type: Type.STRING },
-              },
-              required: [
-                'candidateKey',
-                'probabilityAdjustment',
-                'hasAnalyticalConflict',
-                'hasUnresolvedRisk',
-                'sportFactorSummary',
-                'mainRiskWarning',
-              ],
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction:
+          'You are an institutional quantitative sports analyst evaluating exact original betting markets across five evidence-based risk tiers. Return strictly structured JSON without inventing facts or hyping outcomes.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              candidateKey: { type: Type.STRING },
+              probabilityAdjustment: { type: Type.NUMBER },
+              hasAnalyticalConflict: { type: Type.BOOLEAN },
+              hasUnresolvedRisk: { type: Type.BOOLEAN },
+              sportFactorSummary: { type: Type.STRING },
+              mainRiskWarning: { type: Type.STRING },
+              recommendedDecision: { type: Type.STRING },
             },
+            required: [
+              'candidateKey',
+              'probabilityAdjustment',
+              'hasAnalyticalConflict',
+              'hasUnresolvedRisk',
+              'sportFactorSummary',
+              'mainRiskWarning',
+            ],
           },
         },
-      }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Gemini evaluation timeout (20s)')), 20_000);
-      }),
-    ]).finally(() => {
-      if (timer) clearTimeout(timer);
+      },
     });
 
     const text = (response.text ?? '[]').trim();
@@ -168,6 +160,22 @@ function isFatalGeminiError(msg: string): boolean {
   return /429|403|401|RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAUTHENTICATED|API_KEY/i.test(msg);
 }
 
+export interface CandidateDiagnosticMeta {
+  candidateKey: string;
+  alreadySettledOnSite: boolean;
+  alreadyStarted: boolean;
+  settledStatusLabel?: string;
+  hasMarketModelCoverage: boolean;
+  hasCompleteStatisticalData: boolean;
+  hasEmpiricalTeamStats: boolean;
+  evidenceStrength: number;
+  marketImpliedFair: number | null;
+  marketConflictDetected: boolean;
+  aiConflict: boolean;
+  aiUnresolvedRisk: boolean;
+  aiForceReject: boolean;
+}
+
 export async function analyzeCandidates(
   candidates: DeduplicatedCandidate[],
   dateKey: string,
@@ -176,6 +184,7 @@ export async function analyzeCandidates(
   analyzed: AnalyzedPrediction[];
   geminiUsed: boolean;
   geminiError: string | null;
+  diagnosticMeta: Map<string, CandidateDiagnosticMeta>;
   externalStats?: {
     oddsApiMatched: number;
     footballDataMatched: number;
@@ -185,7 +194,6 @@ export async function analyzeCandidates(
   };
 }> {
   const nowMinutesLagos = getLagosTimeMinutes();
-  const calibrationMap = getHistoricalCalibrationAdjustments();
 
   // Gather genuine external statistical/standings/bookmaker consensus research strictly for candidate pool fixtures
   let researchMap = new Map<string, ExternalFixtureResearch>();
@@ -219,6 +227,7 @@ export async function analyzeCandidates(
   }> = [];
 
   const staleResults: AnalyzedPrediction[] = [];
+  const diagnosticMeta = new Map<string, CandidateDiagnosticMeta>();
 
   for (const cand of candidates) {
     const research = researchMap.get(cand.fixtureKey);
@@ -238,16 +247,32 @@ export async function analyzeCandidates(
       20
     );
 
-    const calOffset = calibrationMap.get(`${cand.sport}::${cand.market}`);
     const quant = evaluateCandidateQuantitative({
       candidate: cand,
       research,
-      calibrationOffset: calOffset,
     });
     const impliedProbability = calculateImpliedProbability(cand.bestOdds);
 
     if (alreadySettledOnSite || alreadyStarted) {
       const expectedValue = calculateExpectedValue(quant.estimatedProbability, cand.bestOdds);
+      diagnosticMeta.set(cand.candidateKey, {
+        candidateKey: cand.candidateKey,
+        alreadySettledOnSite,
+        alreadyStarted,
+        settledStatusLabel:
+          research?.eventVerification?.status ?? cand.mergedContext.statusTextOnSource,
+        hasMarketModelCoverage: quant.hasMarketModelCoverage,
+        hasCompleteStatisticalData: quant.hasCompleteStatisticalData,
+        hasEmpiricalTeamStats: !quant.risks.some((r) =>
+          /no match-specific team statistics|limited to nba|limited to nhl|not yet validated/i.test(r)
+        ),
+        evidenceStrength: quant.evidenceStrength,
+        marketImpliedFair: quant.marketImpliedFair,
+        marketConflictDetected: quant.marketConflictDetected,
+        aiConflict: false,
+        aiUnresolvedRisk: false,
+        aiForceReject: false,
+      });
       const id = crypto
         .createHash('sha1')
         .update(`${dateKey}|${cand.fixtureKey}|${cand.market}|${cand.selection}`)
@@ -301,12 +326,15 @@ export async function analyzeCandidates(
     activeBatch.push({ candidate: cand, quant });
   }
 
-  // Sort purely by independent statistical evidence strength (not source website count)
-  const prioritizedForGemini = [...activeBatch].sort((a, b) => {
-    const scoreA = a.quant.evidenceStrength + a.quant.estimatedProbability;
-    const scoreB = b.quant.evidenceStrength + b.quant.estimatedProbability;
-    return scoreB - scoreA;
-  });
+  // Sort purely by independent statistical evidence strength (not source website count);
+  // skip Gemini review for unsupported markets so they stay clearly source-only without spending quota.
+  const prioritizedForGemini = [...activeBatch]
+    .filter((item) => item.quant.hasMarketModelCoverage)
+    .sort((a, b) => {
+      const scoreA = a.quant.evidenceStrength + a.quant.estimatedProbability;
+      const scoreB = b.quant.evidenceStrength + b.quant.estimatedProbability;
+      return scoreB - scoreA;
+    });
 
   const aiInsights = new Map<string, GeminiBatchItemResult>();
   if (ai && prioritizedForGemini.length > 0) {
@@ -370,12 +398,8 @@ export async function analyzeCandidates(
     const { candidate: cand, quant } = item;
     const aiRes = aiInsights.get(cand.candidateKey);
 
-    const adj = aiRes
-      ? Math.max(-0.1, Math.min(0.05, Number(aiRes.probabilityAdjustment) || 0))
-      : 0;
-    const estimatedProbability = Number(
-      Math.min(0.95, Math.max(0.05, quant.estimatedProbability + adj)).toFixed(4)
-    );
+    // Gemini may explain risks or reject a candidate, but it cannot modify the model probability.
+    const estimatedProbability = Number(quant.estimatedProbability.toFixed(4));
     const chosenMarket = cand.market;
     const chosenSelection = cand.selection;
     const chosenOdds = cand.bestOdds;
@@ -405,6 +429,7 @@ export async function analyzeCandidates(
       hasConflict,
       isStaleOrInvalid: false,
       hasCompleteStatisticalData: quant.hasCompleteStatisticalData,
+      hasMarketModelCoverage: quant.hasMarketModelCoverage,
       marketImpliedProbability: quant.marketImpliedFair,
       forceReject,
     });
@@ -418,7 +443,9 @@ export async function analyzeCandidates(
     const probPct = `${(estimatedProbability * 100).toFixed(1)}%`;
     const evStrPct = `${(quant.evidenceStrength * 100).toFixed(0)}%`;
 
-    if (decision === 'PUBLISHED') {
+    if (decision === 'SOURCE_ONLY') {
+      decisionReason = `SOURCE-ONLY (Not Model-Qualified): ${cand.sport} / ${chosenMarket} lacks a validated quantitative probability model on BetPulse. Retained as source-site reference only; excluded from published picks and SportyBet Desk.`;
+    } else if (decision === 'PUBLISHED') {
       decisionReason = `QUALIFIED (${confidence}): ${quant.methodology} estimates ${probPct} with ${evStrPct} empirical evidence (${
         quant.hasCompleteStatisticalData ? 'complete statistical profile' : 'verified multi-signal profile'
       })${evText}. Eligible for SportyBet Desk.`;
@@ -473,6 +500,23 @@ export async function analyzeCandidates(
       .digest('hex')
       .slice(0, 16);
 
+    diagnosticMeta.set(cand.candidateKey, {
+      candidateKey: cand.candidateKey,
+      alreadySettledOnSite: false,
+      alreadyStarted: false,
+      hasMarketModelCoverage: quant.hasMarketModelCoverage,
+      hasCompleteStatisticalData: quant.hasCompleteStatisticalData,
+      hasEmpiricalTeamStats: !quant.risks.some((r) =>
+        /no match-specific team statistics|limited to nba|limited to nhl|not yet validated/i.test(r)
+      ),
+      evidenceStrength: quant.evidenceStrength,
+      marketImpliedFair: quant.marketImpliedFair,
+      marketConflictDetected: quant.marketConflictDetected,
+      aiConflict: Boolean(aiRes?.hasAnalyticalConflict),
+      aiUnresolvedRisk: Boolean(aiRes?.hasUnresolvedRisk || aiRes?.recommendedDecision === 'HIGH_RISK'),
+      aiForceReject: forceReject,
+    });
+
     analyzedActive.push({
       id,
       dateKey,
@@ -523,6 +567,7 @@ export async function analyzeCandidates(
     analyzed: [...analyzedActive, ...staleResults],
     geminiUsed,
     geminiError,
+    diagnosticMeta,
     externalStats,
   };
 }

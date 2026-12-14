@@ -72,7 +72,9 @@ export function PredictionCard({
       ? { label: 'QUALIFIED', cls: 'text-emerald-700 dark:text-emerald-400' }
       : prediction.decision === 'RISKY'
         ? { label: 'HIGH RISK', cls: 'text-amber-700 dark:text-amber-400' }
-        : { label: 'REJECTED', cls: 'text-rose-700 dark:text-rose-400' };
+        : prediction.decision === 'SOURCE_ONLY'
+          ? { label: 'SOURCE ONLY', cls: 'text-slate-600 dark:text-slate-400' }
+          : { label: 'REJECTED', cls: 'text-rose-700 dark:text-rose-400' };
 
   let sportybetLabel = 'Not Checked';
   let sportybetClass = 'text-slate-500 dark:text-slate-400';
@@ -90,6 +92,8 @@ export function PredictionCard({
     }
   } else if (prediction.decision === 'RISKY') {
     sportybetLabel = 'Excluded (High Risk)';
+  } else if (prediction.decision === 'SOURCE_ONLY') {
+    sportybetLabel = 'Excluded (Source Only)';
   } else if (prediction.decision === 'REJECTED') {
     sportybetLabel = 'Excluded (Rejected)';
   }
@@ -201,7 +205,9 @@ export function PredictionCard({
             <span className="font-semibold">Risk Factors:</span> {prediction.mainRiskWarning}
           </span>
         </p>
-        {(showDecisionReason || prediction.decision === 'REJECTED') && (
+        {(showDecisionReason ||
+          prediction.decision === 'REJECTED' ||
+          prediction.decision === 'SOURCE_ONLY') && (
           <p className="text-xs text-slate-600 dark:text-slate-400">
             <span className="font-semibold">Qualification Decision:</span> {prediction.decisionReason}
           </p>

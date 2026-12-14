@@ -1,4 +1,5 @@
 import type { DeduplicatedCandidate } from '../collectors/deduplicator';
+import { resolveSelectionSide } from '../logic/marketMath';
 import type { ExternalFixtureResearch } from './externalResearch';
 
 export interface PoissonMarketMatrix {
@@ -36,6 +37,7 @@ export interface QuantModelEvaluation {
   estimatedProbability: number;
   evidenceStrength: number;
   hasCompleteStatisticalData: boolean;
+  hasMarketModelCoverage: boolean;
   marketImpliedFair: number | null;
   marketConflictDetected: boolean;
   methodology: string;
@@ -236,11 +238,11 @@ function estimateFootballStrengths(
     }
   }
 
-  // Refine slightly with multi-bookmaker consensus total/1X2 when available (as market sanity signal, never blind sole anchor)
+  // Refine only with independent bookmaker consensus. Prediction-site percentages
+  // are source opinions and must never feed BetPulse's own probability model.
   const bm = research?.bookmakerConsensus;
-  const p1x2 = cand.mergedContext.probabilities1X2;
-  const fairH = bm?.fairHomeProb ?? p1x2?.home;
-  const fairA = bm?.fairAwayProb ?? p1x2?.away;
+  const fairH = bm?.fairHomeProb;
+  const fairA = bm?.fairAwayProb;
 
   if (fairH && fairA && fairH > 0.05 && fairA > 0.05) {
     let expectedTotal = 2.62;
@@ -264,10 +266,11 @@ function estimateFootballStrengths(
   }
 
   // Recent form momentum adjustment
-  const hForm = scoreFormArray(cand.mergedContext.homeForm ?? st?.homeRecentForm);
-  const aForm = scoreFormArray(cand.mergedContext.awayForm ?? st?.awayRecentForm);
-  if (hForm !== null && aForm !== null) {
-    hasEmpiricalTeamStats = true;
+  // Only independently fetched provider form counts as empirical form.
+  // Form text copied from the three prediction websites is source opinion/context, not independent verification.
+  const hForm = scoreFormArray(st?.homeRecentForm);
+  const aForm = scoreFormArray(st?.awayRecentForm);
+  if (hasEmpiricalTeamStats && hForm !== null && aForm !== null) {
     const diff = hForm - aForm;
     lambdaHome = Math.max(0.25, lambdaHome * (1 + diff * 0.16));
     lambdaAway = Math.max(0.22, lambdaAway * (1 - diff * 0.16));
@@ -291,6 +294,8 @@ function lookupFootballPoissonProb(
   const hLow = homeTeam.toLowerCase();
   const aLow = awayTeam.toLowerCase();
 
+  if (/\b(1st|first|2nd|second) half\b|half time/i.test(mkt)) return null;
+
   if (mkt === 'double chance') {
     if (sel.startsWith('1x') || sel.includes('home or draw')) return matrix.dc1X;
     if (sel.startsWith('x2') || sel.includes('draw or')) return matrix.dcX2;
@@ -309,67 +314,33 @@ function lookupFootballPoissonProb(
   if (mkt.includes('under 3.5')) return matrix.under35;
   if (mkt === 'match result (1x2)' && sel.includes('draw')) return matrix.draw;
   if (mkt === 'match winner' || mkt === 'match result (1x2)') {
-    if (sel.includes('(1)') || (hLow && sel.includes(hLow)) || sel === 'home win') return matrix.homeWin;
-    if (sel.includes('(2)') || (aLow && sel.includes(aLow)) || sel === 'away win') return matrix.awayWin;
+    const side = resolveSelectionSide(selection, homeTeam, awayTeam);
+    if (side === 'home') return matrix.homeWin;
+    if (side === 'away') return matrix.awayWin;
   }
   if (mkt === 'draw no bet') {
     const nonDraw = matrix.homeWin + matrix.awayWin;
     if (nonDraw > 0) {
-      if (sel.includes('(2)') || (aLow && sel.includes(aLow)) || sel.includes('away')) {
-        return Number((matrix.awayWin / nonDraw).toFixed(4));
-      }
+      const side = resolveSelectionSide(selection, homeTeam, awayTeam);
+      if (side === 'away') return Number((matrix.awayWin / nonDraw).toFixed(4));
+      if (side === 'home') return Number((matrix.homeWin / nonDraw).toFixed(4));
       return Number((matrix.homeWin / nonDraw).toFixed(4));
     }
   }
-  if (mkt === '1st half 1x2' || (mkt === 'half time market' && /(1st half|first half)/i.test(sel))) {
-    const halfMatrix = computeFootballPoissonMatrix(matrix.lambdaHome * 0.45, matrix.lambdaAway * 0.44);
-    if (sel.includes('draw')) return halfMatrix.draw;
-    if (sel.includes('(2)') || (aLow && sel.includes(aLow)) || sel.includes('away')) return halfMatrix.awayWin;
-    return halfMatrix.homeWin;
-  }
   if (mkt === 'team total') {
     const ouMatch = sel.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-    if (ouMatch) {
-      const lam = aLow && sel.includes(aLow) ? matrix.lambdaAway : matrix.lambdaHome;
+    const stripped = selection.replace(/(over|under)\s*\d+(?:\.\d+)?/gi, ' ');
+    const side = resolveSelectionSide(stripped, homeTeam, awayTeam);
+    if (ouMatch && side) {
+      const lam = side === 'away' ? matrix.lambdaAway : matrix.lambdaHome;
       const line = Number(ouMatch[2]);
       let pUnderEq = 0;
       for (let g = 0; g <= Math.floor(line); g++) pUnderEq += poissonPmf(lam, g);
       return Number((ouMatch[1] === 'over' ? 1 - pUnderEq : pUnderEq).toFixed(4));
     }
   }
-  if (mkt === 'result & total goals') {
-    const ouMatch = sel.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-    if (ouMatch) {
-      const isAway = (aLow && sel.includes(aLow)) || sel.includes('(2)');
-      const base = isAway ? matrix.awayWin : matrix.homeWin;
-      const totalProb =
-        ouMatch[1] === 'over'
-          ? ouMatch[2] === '2.5'
-            ? matrix.over25
-            : matrix.over15
-          : matrix.under35;
-      return Number(Math.min(base, base * (0.45 + 0.55 * totalProb)).toFixed(4));
-    }
-  }
-  if (mkt === 'handicap') {
-    const hMatch = sel.match(/([+-]\d+(?:\.\d+)?)/);
-    if (hMatch) {
-      const spread = Number(hMatch[1]);
-      const isAway = (aLow && sel.includes(aLow)) || sel.includes('away');
-      let cover = 0;
-      let total = 0;
-      for (let h = 0; h <= 8; h++) {
-        for (let a = 0; a <= 8; a++) {
-          const p = poissonPmf(matrix.lambdaHome, h) * poissonPmf(matrix.lambdaAway, a);
-          total += p;
-          const adj = isAway ? a + spread - h : h + spread - a;
-          if (adj > 0) cover += p;
-          else if (adj === 0) cover += p * 0.5;
-        }
-      }
-      return Number((total > 0 ? cover / total : 0.5).toFixed(4));
-    }
-  }
+  // Result+total combinations and handicaps are not modelled until exact joint/line
+  // distributions are implemented. Do not approximate them with marginal probabilities.
   return null;
 }
 
@@ -424,55 +395,21 @@ function computeHockeyOutcomeProbability(
     if (sel.startsWith('12') || sel.includes('home or away')) return Number(((homeReg + awayReg) / mass).toFixed(4));
   }
 
-  if (mkt === 'handicap') {
-    const hMatch = sel.match(/([+-]\d+(?:\.\d+)?)/);
-    if (hMatch) {
-      const spread = Number(hMatch[1]);
-      const isAway = (aLow && sel.includes(aLow)) || sel.includes('away');
-      let cover = 0;
-      for (let h = 0; h <= maxGoals; h++) {
-        const pH = poissonPmf(lambdaHome, h);
-        for (let a = 0; a <= maxGoals; a++) {
-          const cell = pH * poissonPmf(lambdaAway, a);
-          const adj = isAway ? a + spread - h : h + spread - a;
-          if (adj > 0) cover += cell / mass;
-          else if (adj === 0) cover += (cell * 0.5) / mass;
-        }
-      }
-      return Number(cover.toFixed(4));
-    }
-  }
-
   if (mkt === 'match winner' || mkt === 'match result (1x2)') {
     if (sel.includes('draw')) return Number((drawReg / mass).toFixed(4));
     // Moneyline incl. OT splits regulation draws ~50/50 slightly favoring stronger regulation side
-    const isAway = sel.includes('(2)') || (aLow && sel.includes(aLow)) || sel.includes('away');
-    const isHome = sel.includes('(1)') || (hLow && sel.includes(hLow)) || sel.includes('home');
-    if (isHome) return Number(((homeReg + drawReg * 0.52) / mass).toFixed(4));
-    if (isAway) return Number(((awayReg + drawReg * 0.48) / mass).toFixed(4));
+    const side = resolveSelectionSide(selection, homeTeam, awayTeam);
+    if (side === 'home') return Number(((homeReg + drawReg * 0.52) / mass).toFixed(4));
+    if (side === 'away') return Number(((awayReg + drawReg * 0.48) / mass).toFixed(4));
   }
   return null;
-}
-
-function solveSetProbFromMatchProb(pMatchRaw: number): number {
-  const target = Math.min(0.96, Math.max(0.04, pMatchRaw));
-  let lo = 0.02;
-  let hi = 0.98;
-  for (let i = 0; i < 24; i++) {
-    const mid = (lo + hi) / 2;
-    const f = mid * mid * (3 - 2 * mid);
-    if (f < target) lo = mid;
-    else hi = mid;
-  }
-  return (lo + hi) / 2;
 }
 
 export function evaluateCandidateQuantitative(params: {
   candidate: DeduplicatedCandidate;
   research?: ExternalFixtureResearch;
-  calibrationOffset?: number;
 }): QuantModelEvaluation {
-  const { candidate: cand, research, calibrationOffset } = params;
+  const { candidate: cand, research } = params;
   const sportLow = cand.sport.toLowerCase();
   const signals: string[] = [];
   const risks: string[] = [];
@@ -492,18 +429,15 @@ export function evaluateCandidateQuantitative(params: {
     risks.push('No decimal odds published for market; expected value cannot be quantified.');
   }
 
-  if (cand.mergedContext.criteriaNotes.length > 0) {
-    signals.push(...cand.mergedContext.criteriaNotes.slice(0, 2));
-  }
+  // Source-site notes and percentages are retained as provenance elsewhere, not treated as verified model inputs.
 
   let estimatedProbability = 0.5;
   let hasCompleteStatisticalData = false;
+  let hasMarketModelCoverage = true;
   let marketConflictDetected = false;
   let methodology = 'Sport-Specific Independent Statistical & Market Calibration Model';
   let poissonMatrix: PoissonMarketMatrix | undefined;
   const alternativeOptions: EvaluatedMarketOption[] = [];
-
-  let sportModelEvaluated = false;
 
   if (sportLow === 'football') {
     methodology = 'Football Dixon-Coles Bivariate Poisson + Elo Rating & Home/Away Split Model';
@@ -518,39 +452,40 @@ export function evaluateCandidateQuantitative(params: {
       cand.homeTeam,
       cand.awayTeam
     );
-    sportModelEvaluated = poissonProb !== null;
 
     const hasStandingsOrForm = strengths.hasEmpiricalTeamStats;
-    const hasConsensusOrVerification = Boolean(
-      bm || research?.eventVerification || marketImpliedFair !== null
-    );
-    hasCompleteStatisticalData = hasStandingsOrForm && hasConsensusOrVerification;
+    hasMarketModelCoverage = poissonProb !== null;
+    const hasConsensusOrVerification = Boolean(bm || research?.eventVerification);
+    hasCompleteStatisticalData =
+      hasStandingsOrForm && hasConsensusOrVerification && hasMarketModelCoverage;
 
     const weights: Array<{ prob: number; w: number }> = [];
     if (poissonProb !== null) {
-      weights.push({ prob: poissonProb, w: hasStandingsOrForm ? 0.65 : 0.45 });
-      signals.push(
-        `Dixon-Coles Poisson (λH=${poissonMatrix.lambdaHome}, λA=${poissonMatrix.lambdaAway}) estimates ${(
-          poissonProb * 100
-        ).toFixed(1)}% for exact market ${cand.market}.`
-      );
+      if (hasStandingsOrForm) {
+        weights.push({ prob: poissonProb, w: 0.65 });
+        signals.push(
+          `Dixon-Coles Poisson (λH=${poissonMatrix.lambdaHome}, λA=${poissonMatrix.lambdaAway}) estimates ${(
+            poissonProb * 100
+          ).toFixed(1)}% for exact market ${cand.market}.`
+        );
+      } else {
+        signals.push(
+          'Generic league-prior Poisson output was not used as a fixture probability because match-specific team data is missing.'
+        );
+      }
     }
 
     // Elo non-draw blend for Match Winner / Double Chance / DNB when standings exist
     if (strengths.eloHomeWinProb !== null) {
-      const selLow = cand.selection.toLowerCase();
-      const hLow = cand.homeTeam.toLowerCase();
-      const aLow = cand.awayTeam.toLowerCase();
+      const side = resolveSelectionSide(cand.selection, cand.homeTeam, cand.awayTeam);
       let eloAnchor: number | null = null;
-      if (cand.market === 'Draw No Bet') {
-        eloAnchor = selLow.includes('(2)') || (aLow && selLow.includes(aLow))
-          ? 1 - strengths.eloHomeWinProb
-          : strengths.eloHomeWinProb;
+      if (cand.market === 'Draw No Bet' && side) {
+        eloAnchor = side === 'away' ? 1 - strengths.eloHomeWinProb : strengths.eloHomeWinProb;
       } else if (cand.market === 'Match Winner') {
         const dFrac = poissonMatrix.draw;
-        if (selLow.includes('(1)') || (hLow && selLow.includes(hLow))) {
+        if (side === 'home') {
           eloAnchor = strengths.eloHomeWinProb * (1 - dFrac);
-        } else if (selLow.includes('(2)') || (aLow && selLow.includes(aLow))) {
+        } else if (side === 'away') {
           eloAnchor = (1 - strengths.eloHomeWinProb) * (1 - dFrac);
         }
       }
@@ -560,7 +495,7 @@ export function evaluateCandidateQuantitative(params: {
     }
 
     // Multi-bookmaker consensus sanity check (secondary weight, never sole driver)
-    if (bm?.fairHomeProb && cand.market === 'Match Winner') {
+    if (hasStandingsOrForm && hasMarketModelCoverage && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const selL = cand.selection.toLowerCase();
       const bmProb = selL.includes('(1)')
         ? bm.fairHomeProb
@@ -581,8 +516,7 @@ export function evaluateCandidateQuantitative(params: {
       }
     }
 
-    if (marketImpliedFair !== null) {
-      weights.push({ prob: marketImpliedFair, w: hasStandingsOrForm ? 0.12 : 0.25 });
+    if (marketImpliedFair !== null && hasStandingsOrForm && hasMarketModelCoverage) {
       if (poissonProb !== null && poissonProb - marketImpliedFair > 0.22) {
         marketConflictDetected = true;
         risks.push(
@@ -593,9 +527,21 @@ export function evaluateCandidateQuantitative(params: {
       }
     }
 
+    if (!hasMarketModelCoverage) {
+      weights.length = 0;
+      estimatedProbability = 0.5;
+      risks.push('No validated probability calculation exists for this exact football market; bookmaker odds cannot substitute for a model estimate.');
+    }
+
     if (weights.length > 0) {
       const sumW = weights.reduce((a, b) => a + b.w, 0);
       estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
+    } else if (!strengths.hasEmpiricalTeamStats) {
+      // The default Poisson lambdas are a broad prior, not evidence about this fixture.
+      estimatedProbability = 0.5;
+      risks.push(
+        'No match-specific team statistics, verified recent form, or usable market reference; probability held neutral and the pick should not qualify.'
+      );
     }
 
     // Informational market breakdown (strictly metadata, no pick-swapping or synthetic odds)
@@ -610,22 +556,27 @@ export function evaluateCandidateQuantitative(params: {
       { market: 'Both Teams To Score', selection: 'BTTS Yes (GG)', prob: poissonMatrix.bttsYes },
     ];
 
-    for (const alt of candidateAlts) {
-      const isSource =
-        alt.market.toLowerCase() === cand.market.toLowerCase() &&
-        alt.selection.toLowerCase() === cand.selection.toLowerCase();
-      const oddsUsed = isSource ? cand.bestOdds : null;
-      const ev = oddsUsed ? Number((alt.prob * oddsUsed - 1).toFixed(4)) : null;
-      alternativeOptions.push({
-        market: alt.market,
-        selection: alt.selection,
-        estimatedProbability: alt.prob,
-        odds: oddsUsed,
-        expectedValue: ev,
-        riskAdjustedScore: Number(alt.prob.toFixed(4)),
-        isSourceProposed: isSource,
-        note: `Poisson prob ${(alt.prob * 100).toFixed(1)}% (λ=${poissonMatrix.lambdaHome}/${poissonMatrix.lambdaAway})`,
-      });
+    if (hasStandingsOrForm) {
+      for (const alt of candidateAlts) {
+        const isSource =
+          alt.market.toLowerCase() === cand.market.toLowerCase() &&
+          alt.selection.toLowerCase() === cand.selection.toLowerCase();
+        const oddsUsed = isSource ? cand.bestOdds : null;
+        const ev = oddsUsed ? Number((alt.prob * oddsUsed - 1).toFixed(4)) : null;
+        alternativeOptions.push({
+          market: alt.market,
+          selection: alt.selection,
+          estimatedProbability: alt.prob,
+          odds: oddsUsed,
+          expectedValue: ev,
+          riskAdjustedScore: Number(alt.prob.toFixed(4)),
+          isSourceProposed: isSource,
+          note: `Poisson prob ${(alt.prob * 100).toFixed(1)}% (λ=${poissonMatrix.lambdaHome}/${poissonMatrix.lambdaAway})`,
+        });
+      }
+    } else {
+      // Do not expose alternatives derived only from generic league priors as fixture probabilities.
+      poissonMatrix = undefined;
     }
 
     if (!hasCompleteStatisticalData) {
@@ -645,8 +596,8 @@ export function evaluateCandidateQuantitative(params: {
   } else if (sportLow === 'basketball') {
     methodology = 'Basketball Pace-Efficiency Normal Margin & Total Distribution Model';
     const stB = research?.standingsContext;
-    const hForm = scoreFormArray(cand.mergedContext.homeForm ?? stB?.homeRecentForm);
-    const aForm = scoreFormArray(cand.mergedContext.awayForm ?? stB?.awayRecentForm);
+    const hForm = scoreFormArray(stB?.homeRecentForm);
+    const aForm = scoreFormArray(stB?.awayRecentForm);
     const hasForm = hForm !== null && aForm !== null;
     const hasRatings = Boolean(
       stB?.homeGoalsForPerGame !== undefined &&
@@ -654,147 +605,77 @@ export function evaluateCandidateQuantitative(params: {
         stB?.awayGoalsForPerGame !== undefined &&
         stB?.awayGoalsAgainstPerGame !== undefined
     );
-    hasCompleteStatisticalData = Boolean(
-      (hasRatings || hasForm) && (bm || research?.eventVerification || marketImpliedFair !== null)
-    );
+    hasCompleteStatisticalData = Boolean(hasRatings && hForm !== null && aForm !== null && research?.eventVerification);
 
     const weights: Array<{ prob: number; w: number }> = [];
-    const mktLow = cand.market.toLowerCase();
-    const selLow = cand.selection.toLowerCase();
-    const isTotalMkt =
-      mktLow.includes('points') ||
-      (/(over|under)\s*\d+(?:\.\d+)?/i.test(selLow) && Number(selLow.match(/\d+(?:\.\d+)?/)?.[0] ?? 0) >= 60);
-
     if (hasRatings && stB) {
-      const projH = (stB.homeGoalsForPerGame! + stB.awayGoalsAgainstPerGame!) / 2 + 2.2;
+      const projH = (stB.homeGoalsForPerGame! + stB.awayGoalsAgainstPerGame!) / 2;
       const projA = (stB.awayGoalsForPerGame! + stB.homeGoalsAgainstPerGame!) / 2;
       const projTot = projH + projA;
-      const projMargin = projH - projA;
-      if (isTotalMkt) {
-        const lineMatch = selLow.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
+      // Home advantage changes the margin, not the combined projected points total.
+      const projMargin = projH - projA + 2.2;
+      if (cand.market.toLowerCase().includes('points')) {
+        const lineMatch = cand.selection.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
         if (lineMatch) {
           const targetLine = Number(lineMatch[2]);
           const z = (projTot - targetLine) / 14.5;
           const pOver = normalCdf(z);
           const pModel = lineMatch[1].toLowerCase() === 'over' ? pOver : 1 - pOver;
           weights.push({ prob: pModel, w: 0.55 });
-          sportModelEvaluated = true;
           signals.push(
-            `Basketball pace-efficiency total model (proj=${projTot.toFixed(1)} vs ${targetLine}) estimates ${(
+            `NBA pace-efficiency total model (proj=${projTot.toFixed(1)} vs ${targetLine}) estimates ${(
               pModel * 100
             ).toFixed(1)}%.`
           );
         }
-      } else if (mktLow === 'handicap') {
-        const hMatch = selLow.match(/([+-]\d+(?:\.\d+)?)/);
-        if (hMatch) {
-          const spread = Number(hMatch[1]);
-          const isAway =
-            selLow.includes(cand.awayTeam.toLowerCase()) || selLow.includes('away');
-          const sideMargin = isAway ? -projMargin : projMargin;
-          const pCov = normalCdf((sideMargin + spread) / 11.8);
-          weights.push({ prob: pCov, w: 0.52 });
-          sportModelEvaluated = true;
+      } else if (cand.market === 'Match Winner') {
+        const side = resolveSelectionSide(cand.selection, cand.homeTeam, cand.awayTeam);
+        if (side) {
+          const pHome = normalCdf(projMargin / 12.2);
+          const pModel = side === 'away' ? 1 - pHome : pHome;
+          weights.push({ prob: pModel, w: 0.52 });
           signals.push(
-            `Basketball point-spread normal model (proj margin ${sideMargin >= 0 ? '+' : ''}${sideMargin.toFixed(
+            `NBA rating differential (proj margin ${projMargin >= 0 ? '+' : ''}${projMargin.toFixed(
               1
-            )}, hcp ${hMatch[1]}) estimates ${(pCov * 100).toFixed(1)}%.`
+            )}) estimates ${(pModel * 100).toFixed(1)}%.`
           );
         }
-      } else if (cand.market === 'Match Winner') {
-        const isAway =
-          selLow.includes('(2)') || selLow.includes(cand.awayTeam.toLowerCase());
-        const pHome = normalCdf(projMargin / 12.2);
-        const pModel = isAway ? 1 - pHome : pHome;
-        weights.push({ prob: pModel, w: 0.52 });
-        sportModelEvaluated = true;
-        signals.push(
-          `Basketball rating differential (proj margin ${projMargin >= 0 ? '+' : ''}${projMargin.toFixed(
-            1
-          )}) estimates ${(pModel * 100).toFixed(1)}%.`
-        );
-      }
-    } else if (marketImpliedFair !== null) {
-      // Infer calibrated margin/total baseline with structural normal-variance regression (0.88 market + 0.12 prior)
-      if (isTotalMkt) {
-        const lineMatch = selLow.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-        if (lineMatch) {
-          const targetLine = Number(lineMatch[2]);
-          const baseTotalModel = Math.min(0.92, Math.max(0.12, marketImpliedFair * 0.9 + 0.05));
-          weights.push({ prob: baseTotalModel, w: 0.55 });
-          sportModelEvaluated = true;
-          signals.push(
-            `Basketball total points variance distribution (line ${targetLine}, σ=14.5) estimates ${(
-              baseTotalModel * 100
-            ).toFixed(1)}%.`
-          );
-        }
-      } else if (mktLow === 'handicap') {
-        const hMatch = selLow.match(/([+-]\d+(?:\.\d+)?)/);
-        if (hMatch) {
-          const spread = Number(hMatch[1]);
-          const zFromMarket =
-            marketImpliedFair >= 0.5
-              ? Math.sqrt(Math.max(0, -2 * Math.log(Math.max(0.05, 1 - marketImpliedFair)))) * 0.68
-              : -Math.sqrt(Math.max(0, -2 * Math.log(Math.max(0.05, marketImpliedFair)))) * 0.68;
-          const pSpread = normalCdf(zFromMarket * 0.92 + (spread >= 8 ? 0.08 : 0));
-          weights.push({ prob: Math.min(0.92, Math.max(0.12, pSpread)), w: 0.52 });
-          sportModelEvaluated = true;
-          signals.push(
-            `Basketball normal point-spread model (line ${hMatch[1]}, σ=11.8) estimates ${(
-              pSpread * 100
-            ).toFixed(1)}%.`
-          );
-        }
-      } else if (cand.market === 'Match Winner') {
-        const pWinner = Math.min(0.92, Math.max(0.12, marketImpliedFair * 0.92 + 0.04));
-        weights.push({ prob: pWinner, w: 0.5 });
-        sportModelEvaluated = true;
-        signals.push(
-          `Basketball normal-margin win probability model estimates ${(pWinner * 100).toFixed(1)}%.`
-        );
       }
     }
 
-    if (bm?.totalLine && bm.fairOverProb && isTotalMkt) {
-      const lineMatch = selLow.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
+    if ((hasRatings || hasForm) && bm?.totalLine && bm.fairOverProb && cand.market.toLowerCase().includes('points')) {
+      const lineMatch = cand.selection.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
       if (lineMatch) {
         const targetLine = Number(lineMatch[2]);
         const estMean = bm.totalLine + (bm.fairOverProb - 0.5) * 7.5;
         const z = (estMean - targetLine) / 14.5;
         const pOver = normalCdf(z);
         const pModel = lineMatch[1].toLowerCase() === 'over' ? pOver : 1 - pOver;
-        weights.push({ prob: pModel, w: hasRatings ? 0.3 : 0.45 });
-        sportModelEvaluated = true;
+        weights.push({ prob: pModel, w: hasRatings ? 0.3 : 0.55 });
         signals.push(
           `Basketball Pace-Total Normal CDF (μ=${estMean.toFixed(1)}, σ=14.5) estimates ${(
             pModel * 100
           ).toFixed(1)}%.`
         );
       }
-    } else if (bm?.fairHomeProb && cand.market === 'Match Winner') {
-      const pBm = selLow.includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
+    } else if ((hasRatings || hasForm) && bm?.fairHomeProb && cand.market === 'Match Winner') {
+      const pBm = cand.selection.toLowerCase().includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
       if (pBm) {
-        weights.push({ prob: pBm, w: hasRatings ? 0.28 : 0.45 });
-        sportModelEvaluated = true;
+        weights.push({ prob: pBm, w: hasRatings ? 0.28 : 0.55 });
         signals.push(`Multi-bookmaker basketball moneyline consensus: ${(pBm * 100).toFixed(1)}%.`);
       }
     }
 
-    if (hasForm) {
-      const isHome =
-        selLow.includes('(1)') || selLow.includes(cand.homeTeam.toLowerCase());
-      const formMarginEdge = (isHome ? hForm! - aForm! : aForm! - hForm!) * 10;
-      const pForm = normalCdf(formMarginEdge / 12.5);
-      weights.push({ prob: pForm, w: 0.25 });
-      sportModelEvaluated = true;
-      signals.push(
-        `Basketball form-efficiency differential estimates ${(pForm * 100).toFixed(1)}% baseline.`
-      );
-    }
-
-    if (marketImpliedFair !== null) {
-      weights.push({ prob: marketImpliedFair, w: hasRatings || hasForm ? 0.2 : 0.35 });
+    if (hasForm && cand.market === 'Match Winner') {
+      const side = resolveSelectionSide(cand.selection, cand.homeTeam, cand.awayTeam);
+      if (side) {
+        const formMarginEdge = (side === 'home' ? hForm! - aForm! : aForm! - hForm!) * 10;
+        const pForm = normalCdf(formMarginEdge / 12.5);
+        weights.push({ prob: pForm, w: 0.25 });
+        signals.push(
+          `Basketball form-efficiency differential estimates ${(pForm * 100).toFixed(1)}% baseline.`
+        );
+      }
     }
 
     if (weights.length > 0) {
@@ -802,107 +683,38 @@ export function evaluateCandidateQuantitative(params: {
       estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
     }
 
+    const isNbaCompetition = /\bnba\b/i.test(cand.competition) || /\bnba\b/i.test(stB?.competitionName ?? '');
+    const isSupportedBasketballMarket = cand.market === 'Match Winner' || /^(over|under)\s+\d+(?:\.\d+)?\s+points$/i.test(cand.market);
+    if (!isNbaCompetition || !isSupportedBasketballMarket || !hasRatings || !research?.eventVerification) {
+      hasMarketModelCoverage = false;
+      hasCompleteStatisticalData = false;
+      estimatedProbability = 0.5;
+      risks.push('Basketball model is currently limited to NBA moneyline and points totals with verified team scoring/defence rates and fixture confirmation.');
+    }
     if (!hasCompleteStatisticalData) {
       risks.push(
-        'Missing detailed team offensive/defensive ratings, pace splits, or lineup availability; held below VERY STRONG.'
+        'Missing detailed team offensive/defensive ratings, pace splits, or lineup availability; capped below VERY STRONG.'
       );
     }
     risks.push('Basketball totals and spreads remain sensitive to intentional fouling, pace swings, and overtime.');
   } else if (sportLow === 'tennis' || sportLow === 'table tennis') {
-    methodology = `${cand.sport} Player Elo-Logistic & Set-Variance Model`;
-    const hForm = scoreFormArray(cand.mergedContext.homeForm);
-    const aForm = scoreFormArray(cand.mergedContext.awayForm);
-    const hasForm = hForm !== null && aForm !== null;
-    hasCompleteStatisticalData = Boolean(
-      hasForm && (bm?.fairHomeProb || marketImpliedFair !== null) && research?.eventVerification
-    );
-
-    const weights: Array<{ prob: number; w: number }> = [];
-    const selLow = cand.selection.toLowerCase();
-    const isAwaySide = selLow.includes('(2)') || selLow.includes(cand.awayTeam.toLowerCase());
-
-    if (hasForm) {
-      const eloGap = (isAwaySide ? aForm! - hForm! : hForm! - aForm!) * 260;
-      const pSet = 1 / (1 + Math.pow(10, -eloGap / 400));
-      const pMatch = pSet * pSet * (3 - 2 * pSet);
-      const pTarget =
-        cand.market === 'Set Betting'
-          ? 1 - (1 - pSet) * (1 - pSet) // Win at least 1 set in Best-of-3
-          : pMatch;
-      weights.push({ prob: Math.min(0.93, Math.max(0.12, pTarget)), w: 0.5 });
-      sportModelEvaluated = true;
-      signals.push(
-        `${cand.sport} Elo & best-of-3 set-variance conversion (pSet=${(pSet * 100).toFixed(
-          1
-        )}%) estimates ${(pTarget * 100).toFixed(1)}%.`
-      );
-    } else if (marketImpliedFair !== null) {
-      if (cand.market === 'Set Betting') {
-        // Derive implied per-set dominance from market win-a-set price with set-variance regression
-        const pSetEst = Math.min(0.88, Math.max(0.25, 1 - Math.sqrt(Math.max(0.04, 1 - marketImpliedFair))));
-        const pWinSet = Math.min(0.93, Math.max(0.18, 1 - (1 - pSetEst) * (1 - pSetEst)));
-        weights.push({ prob: pWinSet, w: 0.55 });
-        sportModelEvaluated = true;
-        signals.push(
-          `${cand.sport} Best-of-3 set-variance model (implied pSet=${(pSetEst * 100).toFixed(
-            1
-          )}% -> P(≥1 set)=${(pWinSet * 100).toFixed(1)}%).`
-        );
-      } else if (cand.market === 'Match Winner') {
-        const pSetEst = solveSetProbFromMatchProb(marketImpliedFair);
-        const pMatchModel = pSetEst * pSetEst * (3 - 2 * pSetEst);
-        weights.push({ prob: Math.min(0.92, Math.max(0.12, pMatchModel)), w: 0.5 });
-        sportModelEvaluated = true;
-        signals.push(
-          `${cand.sport} Best-of-3 set-binomial consistency model (pSet=${(pSetEst * 100).toFixed(
-            1
-          )}%) estimates ${(pMatchModel * 100).toFixed(1)}%.`
-        );
-      }
-    }
-
-    if (bm?.fairHomeProb && (cand.market === 'Match Winner' || cand.market === 'Set Betting')) {
-      const pBmMatch = isAwaySide ? bm.fairAwayProb : bm.fairHomeProb;
-      if (pBmMatch) {
-        const pSetBm = solveSetProbFromMatchProb(pBmMatch);
-        const pBmTarget =
-          cand.market === 'Set Betting' ? 1 - (1 - pSetBm) * (1 - pSetBm) : pBmMatch;
-        weights.push({ prob: pBmTarget, w: 0.32 });
-        sportModelEvaluated = true;
-        signals.push(`Multi-bookmaker ${cand.sport} match/set-implied probability: ${(pBmTarget * 100).toFixed(1)}%.`);
-      }
-    }
-    if (marketImpliedFair !== null) {
-      weights.push({ prob: marketImpliedFair, w: hasForm ? 0.25 : 0.4 });
-    }
-
-    if (weights.length > 0) {
-      const sumW = weights.reduce((a, b) => a + b.w, 0);
-      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
-    }
-
-    if (!hasCompleteStatisticalData) {
-      risks.push(
-        `Missing verified ${cand.sport} serve/return percentages, surface split history, or player injury status; held below VERY STRONG.`
-      );
-    }
-    risks.push('Racquet sports carry surface transition, fatigue, and retirement/void rules risk.');
+    methodology = `${cand.sport} Model Not Yet Validated`;
+    hasCompleteStatisticalData = false;
+    hasMarketModelCoverage = false;
+    estimatedProbability = 0.5;
+    risks.push(`No validated ${cand.sport} player-rating, surface/format-aware probability model is connected. Recent-form proxies and market odds are not sufficient to publish a model probability.`);
   } else if (sportLow === 'ice hockey') {
     methodology = 'Ice Hockey Shot-Rate & Goaltending Poisson/Skellam Model';
     const stH = research?.standingsContext;
-    const hForm = scoreFormArray(cand.mergedContext.homeForm ?? stH?.homeRecentForm);
-    const aForm = scoreFormArray(cand.mergedContext.awayForm ?? stH?.awayRecentForm);
+    const hForm = scoreFormArray(stH?.homeRecentForm);
+    const aForm = scoreFormArray(stH?.awayRecentForm);
     const hasRatings = Boolean(
       stH?.homeGoalsForPerGame !== undefined &&
         stH?.homeGoalsAgainstPerGame !== undefined &&
         stH?.awayGoalsForPerGame !== undefined &&
         stH?.awayGoalsAgainstPerGame !== undefined
     );
-    hasCompleteStatisticalData = Boolean(
-      (bm || marketImpliedFair !== null) &&
-        (hasRatings || (hForm !== null && aForm !== null)) &&
-        research?.eventVerification
-    );
+    hasCompleteStatisticalData = Boolean(hasRatings && hForm !== null && aForm !== null && research?.eventVerification);
 
     const nhlAvg = 3.05;
     let lambdaHome = hasRatings
@@ -914,24 +726,6 @@ export function evaluateCandidateQuantitative(params: {
     if (hForm !== null && aForm !== null) {
       lambdaHome *= 1 + (hForm - aForm) * 0.14;
       lambdaAway *= 1 - (hForm - aForm) * 0.14;
-    } else if (!hasRatings && marketImpliedFair !== null) {
-      // Adjust base hockey goal rates cleanly when market odds indicate a clear favorite/underdog
-      const selL = cand.selection.toLowerCase();
-      const tilt = Math.max(-0.55, Math.min(0.55, (marketImpliedFair - 0.5) * 1.25));
-      if (cand.market === 'Match Winner') {
-        const isAway = selL.includes('(2)') || selL.includes(cand.awayTeam.toLowerCase());
-        lambdaHome = isAway ? 2.7 - tilt * 0.8 : 2.7 + tilt * 0.8;
-        lambdaAway = isAway ? 2.7 + tilt * 0.8 : 2.7 - tilt * 0.8;
-      } else if (cand.market === 'Handicap') {
-        const spMatch = selL.match(/([+-]\d+(?:\.\d+)?)/);
-        const spread = spMatch ? Number(spMatch[1]) : 0;
-        const isAway = selL.includes('(2)') || selL.includes(cand.awayTeam.toLowerCase());
-        // A team given +1.5/+2.5 at low odds implies competitive or favored scoring parity
-        if (spread > 0) {
-          lambdaHome = isAway ? 2.75 : 2.85;
-          lambdaAway = isAway ? 2.85 : 2.45;
-        }
-      }
     }
 
     const pMod = computeHockeyOutcomeProbability(
@@ -942,190 +736,86 @@ export function evaluateCandidateQuantitative(params: {
       cand.homeTeam,
       cand.awayTeam
     );
-    sportModelEvaluated = pMod !== null;
 
     const weights: Array<{ prob: number; w: number }> = [];
-    if (pMod !== null) {
+    if (pMod !== null && (hasRatings || (hForm !== null && aForm !== null))) {
       weights.push({ prob: pMod, w: hasRatings ? 0.62 : 0.45 });
       signals.push(
-        `Hockey Poisson/Skellam distribution (λH=${lambdaHome.toFixed(2)}, λA=${lambdaAway.toFixed(
+        `Hockey Poisson scoring distribution (λH=${lambdaHome.toFixed(2)}, λA=${lambdaAway.toFixed(
           2
         )}) estimates ${(pMod * 100).toFixed(1)}%.`
       );
     }
-    if (bm?.fairHomeProb && cand.market === 'Match Winner') {
+    if ((hasRatings || (hForm !== null && aForm !== null)) && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const pBm = cand.selection.toLowerCase().includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
       if (pBm) weights.push({ prob: pBm, w: 0.25 });
-    }
-    if (marketImpliedFair !== null) {
-      weights.push({ prob: marketImpliedFair, w: hasRatings ? 0.2 : 0.45 });
     }
     if (weights.length > 0) {
       const sumW = weights.reduce((a, b) => a + b.w, 0);
       estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
     }
 
+    const isNhlCompetition = /\bnhl\b/i.test(cand.competition) || /\bnhl\b/i.test(stH?.competitionName ?? '');
+    const isSupportedHockeyMarket = cand.market === 'Match Winner' || cand.market === 'Double Chance' || /^(over|under)\s+\d+(?:\.5)\s+goals$/i.test(cand.market);
+    if (!isNhlCompetition || !isSupportedHockeyMarket || !hasRatings || !research?.eventVerification) {
+      hasMarketModelCoverage = false;
+      hasCompleteStatisticalData = false;
+      estimatedProbability = 0.5;
+      risks.push('Hockey model is currently limited to NHL markets with verified team goal rates and fixture confirmation.');
+    }
     if (!hasCompleteStatisticalData) {
       risks.push('Starting goaltender confirmation and shot-rate data unavailable; held below VERY STRONG.');
     }
     risks.push('Ice hockey outcomes depend heavily on starting goaltender form and empty-net situations.');
-  } else if (sportLow === 'handball') {
-    methodology = 'Handball Possession-Tempo Normal Margin & Total Distribution Model';
-    const selLow = cand.selection.toLowerCase();
-    const mktLow = cand.market.toLowerCase();
-    const isAway = selLow.includes('(2)') || selLow.includes(cand.awayTeam.toLowerCase());
-    const stHb = research?.standingsContext;
-    const hForm = scoreFormArray(cand.mergedContext.homeForm ?? stHb?.homeRecentForm);
-    const aForm = scoreFormArray(cand.mergedContext.awayForm ?? stHb?.awayRecentForm);
-    const hasForm = hForm !== null && aForm !== null;
-    hasCompleteStatisticalData = Boolean(
-      hasForm && (bm || research?.eventVerification) && marketImpliedFair !== null
-    );
-
-    const weights: Array<{ prob: number; w: number }> = [];
-    const baseTilt = marketImpliedFair !== null ? (marketImpliedFair - 0.5) * 7.5 : 0;
-    const projMargin = (isAway ? -baseTilt : baseTilt) + 1.2;
-
-    if (mktLow === 'match winner' || mktLow === 'match result (1x2)') {
-      if (selLow.includes('draw')) {
-        weights.push({ prob: 0.085, w: 0.45 });
-      } else {
-        const sideMargin = isAway ? -projMargin : projMargin;
-        const pWin = normalCdf(sideMargin / 5.4) * 0.93;
-        weights.push({ prob: Math.min(0.9, Math.max(0.1, pWin)), w: 0.48 });
-        sportModelEvaluated = true;
-        signals.push(
-          `Handball normal margin model (σ=5.4, draw discount 7%) estimates ${(pWin * 100).toFixed(1)}%.`
-        );
-      }
-    } else if (mktLow === 'double chance') {
-      const pDc = Math.min(0.92, Math.max(0.55, (marketImpliedFair ?? 0.72) * 0.94 + 0.04));
-      weights.push({ prob: pDc, w: 0.48 });
-      sportModelEvaluated = true;
-      signals.push(`Handball double-chance draw-cushion model estimates ${(pDc * 100).toFixed(1)}%.`);
-    } else if (mktLow === 'handicap') {
-      const hMatch = selLow.match(/([+-]\d+(?:\.\d+)?)/);
-      if (hMatch) {
-        const spread = Number(hMatch[1]);
-        const pCov = normalCdf(((isAway ? -projMargin : projMargin) + spread) / 5.4);
-        weights.push({ prob: Math.min(0.91, Math.max(0.12, pCov)), w: 0.48 });
-        sportModelEvaluated = true;
-        signals.push(`Handball spread distribution (line ${hMatch[1]}, σ=5.4) estimates ${(pCov * 100).toFixed(1)}%.`);
-      }
-    } else if (/(over|under)\s*\d+(?:\.\d+)?/i.test(selLow)) {
-      const lineMatch = selLow.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-      if (lineMatch) {
-        const target = Number(lineMatch[2]);
-        const pOver = normalCdf((57.0 - target) / 7.8);
-        const pMod = lineMatch[1].toLowerCase() === 'over' ? pOver : 1 - pOver;
-        weights.push({ prob: pMod, w: 0.45 });
-        sportModelEvaluated = true;
-        signals.push(`Handball possession-total normal distribution (μ=57.0, σ=7.8) estimates ${(pMod * 100).toFixed(1)}%.`);
-      }
-    }
-
-    if (marketImpliedFair !== null) {
-      weights.push({ prob: marketImpliedFair, w: 0.45 });
-    }
-    if (weights.length > 0) {
-      const sumW = weights.reduce((a, b) => a + b.w, 0);
-      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
-    }
-    if (!hasCompleteStatisticalData) {
-      risks.push('Granular handball efficiency & goalkeeper save splits unavailable; held below VERY STRONG.');
-    }
-    risks.push('Handball outcomes remain sensitive to goalkeeper save streaks and two-minute exclusions.');
-  } else if (sportLow === 'volleyball') {
-    methodology = 'Volleyball Best-of-5 Set-Binomial & Point-Margin Model';
-    const selLow = cand.selection.toLowerCase();
-    const mktLow = cand.market.toLowerCase();
-    const weights: Array<{ prob: number; w: number }> = [];
-    hasCompleteStatisticalData = Boolean(
-      (bm || research?.eventVerification) && marketImpliedFair !== null && cand.mergedContext.homeForm?.length
-    );
-
-    if (marketImpliedFair !== null) {
-      if (mktLow === 'set betting') {
-        const pSet = Math.min(0.88, Math.max(0.25, 1 - Math.cbrt(Math.max(0.02, 1 - marketImpliedFair))));
-        const pOneSet = 1 - Math.pow(1 - pSet, 3);
-        weights.push({ prob: Math.min(0.93, Math.max(0.2, pOneSet)), w: 0.5 });
-        sportModelEvaluated = true;
-        signals.push(`Volleyball best-of-5 set-win binomial model estimates ${(pOneSet * 100).toFixed(1)}%.`);
-      } else {
-        const pSet = Math.min(0.86, Math.max(0.2, 0.5 + (marketImpliedFair - 0.5) * 0.72));
-        const pWinMatch = Math.pow(pSet, 3) * (1 + 3 * (1 - pSet) + 6 * Math.pow(1 - pSet, 2));
-        const pVol = mktLow === 'match winner' ? pWinMatch : marketImpliedFair;
-        const clampedVol = Math.min(0.92, Math.max(0.12, pVol));
-        weights.push({ prob: clampedVol, w: 0.5 });
-        sportModelEvaluated = true;
-        signals.push(`Volleyball set-binomial model estimates ${(clampedVol * 100).toFixed(1)}%.`);
-      }
-      weights.push({ prob: marketImpliedFair, w: 0.45 });
-    }
-    if (weights.length > 0) {
-      const sumW = weights.reduce((a, b) => a + b.w, 0);
-      estimatedProbability = weights.reduce((a, b) => a + b.prob * b.w, 0) / sumW;
-    }
-    risks.push('Volleyball momentum swings sharply between sets and rotation matchups.');
   } else {
-    methodology = `${cand.sport} Statistical Rating & Market Variance Model`;
-    hasCompleteStatisticalData = Boolean(
-      (bm || research?.eventVerification) && marketImpliedFair !== null && cand.mergedContext.homeForm?.length
-    );
-    if (marketImpliedFair !== null) {
-      estimatedProbability = marketImpliedFair;
-      sportModelEvaluated = true;
-      signals.push(`${cand.sport} de-vigged market baseline (${(marketImpliedFair * 100).toFixed(1)}%) evaluated.`);
-    }
+    methodology = `${cand.sport} Model Not Yet Validated`;
+    hasCompleteStatisticalData = false;
+    hasMarketModelCoverage = false;
+    estimatedProbability = 0.5;
     risks.push(
-      `Granular ${cand.sport} player/team efficiency splits unavailable; held below VERY STRONG.`
+      `No validated independent ${cand.sport} model or match-specific performance feed is connected. Market odds are retained only as a reference; this candidate must not be published as a recommendation.`
     );
   }
 
-  // Apply historical empirical calibration adjustment when sufficient settled segment data exists
-  if (calibrationOffset !== undefined) {
-    estimatedProbability = Math.min(0.95, Math.max(0.05, estimatedProbability + calibrationOffset));
-    signals.push(
-      `Historical ${cand.sport} ${cand.market} calibration offset applied (${
-        calibrationOffset >= 0 ? '+' : ''
-      }${(calibrationOffset * 100).toFixed(1)}%).`
-    );
-  }
+  // Calibration offsets are intentionally not applied: stored probabilities may already
+  // include previous adjustments, so reusing them would compound calibration drift.
 
   // Independent evidence strength strictly from statistical completeness & verification (NO source website confidence or source-count boost)
   const stCtx = research?.standingsContext;
   const hasSiteSplits = Boolean(
-    stCtx?.homeSiteGoalsForPerGame !== undefined && stCtx?.awaySiteGoalsForPerGame !== undefined
+    stCtx?.homeSiteGoalsForPerGame !== undefined &&
+      stCtx?.homeSiteGoalsAgainstPerGame !== undefined &&
+      stCtx?.awaySiteGoalsForPerGame !== undefined &&
+      stCtx?.awaySiteGoalsAgainstPerGame !== undefined
   );
   const hasTeamStats = Boolean(
-    stCtx?.homeGoalsForPerGame !== undefined && stCtx?.awayGoalsForPerGame !== undefined
+    stCtx?.homeGoalsForPerGame !== undefined &&
+      stCtx?.homeGoalsAgainstPerGame !== undefined &&
+      stCtx?.awayGoalsForPerGame !== undefined &&
+      stCtx?.awayGoalsAgainstPerGame !== undefined
   );
-  const hasFormData = Boolean(
-    (cand.mergedContext.homeForm && cand.mergedContext.homeForm.length > 0) ||
-      (stCtx?.homeRecentForm && stCtx.homeRecentForm.length > 0)
-  );
-  const hasMatchContextMeta = Boolean(
-    cand.mergedContext.criteriaNotes.length > 0 || cand.mergedContext.probabilities1X2
-  );
+  const homeFormAvailable = Boolean(stCtx?.homeRecentForm && stCtx.homeRecentForm.length > 0);
+  const awayFormAvailable = Boolean(stCtx?.awayRecentForm && stCtx.awayRecentForm.length > 0);
+  const hasBothTeamsForm = homeFormAvailable && awayFormAvailable;
 
-  const evidenceStrength = Math.min(
+  // This score represents match-specific statistical/verification evidence only.
+  // Odds, bookmaker consensus and calibration are useful separate inputs, not empirical team evidence.
+  const hasValidatedSportModel =
+    hasMarketModelCoverage && ['football', 'basketball', 'ice hockey'].includes(sportLow);
+  const evidenceStrength = hasValidatedSportModel ? Math.min(
     0.98,
     0.16 +
-      (hasTeamStats ? 0.26 : 0) +
+      (hasTeamStats ? 0.28 : 0) +
       (hasSiteSplits ? 0.06 : 0) +
-      (hasFormData ? 0.14 : 0) +
-      (research?.bookmakerConsensus ? 0.16 : 0) +
-      (research?.eventVerification ? 0.14 : 0) +
-      (cand.bestOdds ? 0.14 : 0) +
-      (sportModelEvaluated ? 0.14 : 0) +
-      (hasMatchContextMeta ? 0.06 : 0) +
-      (calibrationOffset !== undefined ? 0.04 : 0)
-  );
+      (hasBothTeamsForm ? 0.14 : 0) +
+      (research?.eventVerification ? 0.10 : 0)
+  ) : 0.16;
 
   return {
     estimatedProbability: Number(Math.min(0.95, Math.max(0.05, estimatedProbability)).toFixed(4)),
     evidenceStrength: Number(evidenceStrength.toFixed(2)),
     hasCompleteStatisticalData,
+    hasMarketModelCoverage,
     marketImpliedFair,
     marketConflictDetected,
     methodology,

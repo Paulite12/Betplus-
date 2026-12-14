@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  AnalyzedPrediction,
   SlipCategory,
   SportyBetSlip,
   SportyBetVerificationRecord,
@@ -9,6 +10,7 @@ import {
   getAnalyzedPredictionsByDate,
   getNextSlipVersionMap,
   getSetting,
+  getSportyBetApprovalsByDate,
   getSportyBetSlipById,
   getSportyBetVerificationsByDate,
   insertSportyBetRequestLog,
@@ -19,10 +21,13 @@ import {
   updateSportyBetSlipFields,
 } from '../db';
 import { getLagosDateKey } from '../logic/marketMath';
-import { partitionCategoriesForBuild } from './deskPolicy';
 import {
   buildAllFiveSlips,
+  calculateAccumulatorProbability,
+  evaluateLiveSportyBetSelection,
   mapPredictionToSportyBetMarket,
+  revalidateSlipAtLiveOdds,
+  type MatchedCandidate,
 } from './slipBuilder';
 import {
   fetchSportyBetEventDetail,
@@ -31,83 +36,23 @@ import {
   verifySportyBetBookingCode,
 } from './sportybetClient';
 
-export function getSportyBetMaxSelectionsCap(): number {
-  const val = Number(getSetting('sportybet_max_selections', '12'));
+export async function getSportyBetMaxSelectionsCap(): Promise<number> {
+  const val = Number(await getSetting('sportybet_max_selections', '12'));
   return Number.isFinite(val) && val >= 3 && val <= 25 ? val : 12;
 }
 
-export function setSportyBetMaxSelectionsCap(cap: number): number {
+export async function setSportyBetMaxSelectionsCap(cap: number): Promise<number> {
   const clamped = Math.max(3, Math.min(25, Math.round(cap)));
-  setSetting('sportybet_max_selections', String(clamped));
+  await setSetting('sportybet_max_selections', String(clamped));
   return clamped;
 }
 
-export async function buildDailySportyBetDesk(params: {
-  dateKey?: string;
-  onlyCategory?: SlipCategory;
-  forceRegenerate?: boolean;
-}): Promise<{
-  ok: boolean;
-  dateKey: string;
-  sportybetReachable: boolean;
-  slips: SportyBetSlip[];
-  verifiedCount: number;
-  unavailableCount: number;
-  preservedExisting?: boolean;
-  message: string;
-}> {
-  const dateKey = params.dateKey ?? getLagosDateKey();
-  const existingActive = getActiveSportyBetSlipsByDate(dateKey);
-  const { lockedSlips, categoriesToBuild } = partitionCategoriesForBuild({
-    existingActiveSlips: existingActive,
-    onlyCategory: params.onlyCategory,
-    forceRegenerate: params.forceRegenerate,
-  });
-
-  if (categoriesToBuild.length === 0) {
-    const existingVerifications = getSportyBetVerificationsByDate(dateKey);
-    const verifiedCount = existingVerifications.filter(
-      (v) => v.availabilityStatus === 'VERIFIED' || v.availabilityStatus === 'ODDS_CHANGED'
-    ).length;
-    const unavailableCount = existingVerifications.length - verifiedCount;
-    return {
-      ok: true,
-      dateKey,
-      sportybetReachable: true,
-      slips: existingActive,
-      verifiedCount,
-      unavailableCount,
-      preservedExisting: true,
-      message: `Daily SportyBet booking codes for ${dateKey} are verified and locked (${lockedSlips.length} slip(s) preserved unchanged).`,
-    };
-  }
-
-  const predictions = getAnalyzedPredictionsByDate(dateKey);
-
-  if (predictions.length === 0) {
-    return {
-      ok: false,
-      dateKey,
-      sportybetReachable: true,
-      slips: existingActive,
-      verifiedCount: 0,
-      unavailableCount: 0,
-      message: `No BetPulse predictions found for ${dateKey}. Run the daily prediction scan first.`,
-    };
-  }
-
-  const onLog = (entry: Parameters<typeof insertSportyBetRequestLog>[0] extends infer T ? Omit<T, 'dateKey'> : never) => {
-    insertSportyBetRequestLog({ dateKey, ...entry });
-  };
-
-  const verification = await verifyPredictionsOnSportyBet({
-    predictions,
-    dateKey,
-    onLog,
-  });
-
+function buildVerificationRecords(
+  dateKey: string,
+  verification: Awaited<ReturnType<typeof verifyPredictionsOnSportyBet>>
+): SportyBetVerificationRecord[] {
   const nowIso = new Date().toISOString();
-  const verificationRecords: SportyBetVerificationRecord[] = [
+  return [
     ...verification.matchedCandidates.map((m) => ({
       id: crypto.createHash('sha1').update(`${dateKey}|${m.prediction.id}`).digest('hex').slice(0, 16),
       dateKey,
@@ -165,25 +110,143 @@ export async function buildDailySportyBetDesk(params: {
       verifiedAt: nowIso,
     })),
   ];
+}
 
-  saveSportyBetVerifications(dateKey, verificationRecords);
+export async function verifySportyBetCandidatesForDate(dateKey?: string): Promise<{
+  ok: boolean;
+  dateKey: string;
+  sportybetReachable: boolean;
+  verifiedCount: number;
+  unavailableCount: number;
+  verifications: SportyBetVerificationRecord[];
+  message: string;
+}> {
+  const targetDateKey = dateKey ?? getLagosDateKey();
+  const predictions = await getAnalyzedPredictionsByDate(targetDateKey);
+  if (predictions.length === 0) {
+    return {
+      ok: false,
+      dateKey: targetDateKey,
+      sportybetReachable: true,
+      verifiedCount: 0,
+      unavailableCount: 0,
+      verifications: [],
+      message: `No BetPulse predictions found for ${targetDateKey}. Run the daily prediction scan first.`,
+    };
+  }
 
-  const maxSelectionsCap = getSportyBetMaxSelectionsCap();
-  const nextVersions = getNextSlipVersionMap(dateKey);
-  const targetCategorySet = new Set(categoriesToBuild);
+  const onLog = (entry: Parameters<typeof insertSportyBetRequestLog>[0] extends infer T ? Omit<T, 'dateKey'> : never) => {
+    void insertSportyBetRequestLog({ dateKey: targetDateKey, ...entry }).catch((error) =>
+      console.warn('[sportybet] request log write failed:', error)
+    );
+  };
+
+  const verification = await verifyPredictionsOnSportyBet({
+    predictions,
+    dateKey: targetDateKey,
+    onLog,
+  });
+
+  const verificationRecords = buildVerificationRecords(targetDateKey, verification);
+  await saveSportyBetVerifications(targetDateKey, verificationRecords);
+
+  return {
+    ok: verification.sportybetReachable,
+    dateKey: targetDateKey,
+    sportybetReachable: verification.sportybetReachable,
+    verifiedCount: verification.matchedCandidates.length,
+    unavailableCount: verification.unavailableRecords.length,
+    verifications: await getSportyBetVerificationsByDate(targetDateKey),
+    message: verification.sportybetReachable
+      ? `Checked ${verificationRecords.length} model-qualified candidate(s): ${verification.matchedCandidates.length} available on SportyBet Nigeria (${verification.unavailableRecords.length} unavailable). Review & approve picks before generating slips.`
+      : 'SportyBet Nigeria feed could not be reached; candidate verification deferred.',
+  };
+}
+
+export async function buildDailySportyBetDesk(params: {
+  dateKey?: string;
+  onlyCategory?: SlipCategory;
+  bypassApprovalCheck?: boolean;
+}): Promise<{
+  ok: boolean;
+  dateKey: string;
+  sportybetReachable: boolean;
+  awaitingApproval?: boolean;
+  slips: SportyBetSlip[];
+  verifiedCount: number;
+  unavailableCount: number;
+  message: string;
+}> {
+  const dateKey = params.dateKey ?? getLagosDateKey();
+  const predictions = await getAnalyzedPredictionsByDate(dateKey);
+
+  if (predictions.length === 0) {
+    return {
+      ok: false,
+      dateKey,
+      sportybetReachable: true,
+      slips: [],
+      verifiedCount: 0,
+      unavailableCount: 0,
+      message: `No BetPulse predictions found for ${dateKey}. Run the daily prediction scan first.`,
+    };
+  }
+
+  const onLog = (entry: Parameters<typeof insertSportyBetRequestLog>[0] extends infer T ? Omit<T, 'dateKey'> : never) => {
+    void insertSportyBetRequestLog({ dateKey, ...entry }).catch((error) => console.warn('[sportybet] request log write failed:', error));
+  };
+
+  const verification = await verifyPredictionsOnSportyBet({
+    predictions,
+    dateKey,
+    onLog,
+  });
+
+  const verificationRecords = buildVerificationRecords(dateKey, verification);
+  await saveSportyBetVerifications(dateKey, verificationRecords);
+
+  const approvals = await getSportyBetApprovalsByDate(dateKey);
+  const approvedIds = new Set<string>(
+    Array.from(approvals.values())
+      .filter((a) => a.approvalStatus === 'APPROVED')
+      .map((a) => a.predictionId)
+  );
+
+  if (!params.bypassApprovalCheck && approvedIds.size === 0) {
+    const liveValueReady = verification.matchedCandidates.filter(
+      (m) => evaluateLiveSportyBetSelection(m.prediction, m.sportybetOdds).ok
+    ).length;
+    return {
+      ok: false,
+      dateKey,
+      sportybetReachable: verification.sportybetReachable,
+      awaitingApproval: true,
+      slips: await getActiveSportyBetSlipsByDate(dateKey),
+      verifiedCount: verification.matchedCandidates.length,
+      unavailableCount: verification.unavailableRecords.length,
+      message:
+        liveValueReady > 0
+          ? `Approval required: ${liveValueReady} SportyBet-verified candidate(s) passed live-price checks. Approve at least one selection before generating slips.`
+          : 'No user-approved selections found for this date. Verify candidates and approve qualifying picks first.',
+    };
+  }
+
+  const maxSelectionsCap = await getSportyBetMaxSelectionsCap();
+  const nextVersions = await getNextSlipVersionMap(dateKey);
   const builtSlips = buildAllFiveSlips({
     dateKey,
     matchedCandidates: verification.matchedCandidates,
     maxSelectionsCap,
     nextVersions,
     onlyCategory: params.onlyCategory,
-  }).filter((s) => targetCategorySet.has(s.category));
+    approvedPredictionIds: params.bypassApprovalCheck ? undefined : approvedIds,
+  });
 
-  // Refresh live SportyBet odds on selected legs immediately prior to booking-code generation
+  // Refresh live SportyBet odds & re-check value + market mapping immediately prior to booking-code generation
   const selectedEventIds = Array.from(
     new Set(builtSlips.flatMap((s) => s.selections.map((sel) => sel.sportybetEventId)))
   );
-  const predMap = new Map(predictions.map((p) => [p.id, p]));
+  const predMap = new Map<string, AnalyzedPrediction>(predictions.map((p) => [p.id, p]));
   const freshDetails = new Map<string, Awaited<ReturnType<typeof fetchSportyBetEventDetail>>>();
   for (let i = 0; i < selectedEventIds.length; i += 8) {
     const slice = selectedEventIds.slice(i, i + 8);
@@ -192,23 +255,70 @@ export async function buildDailySportyBetDesk(params: {
   }
 
   for (const slip of builtSlips) {
+    if (slip.selections.length === 0) continue;
+    const keptSelections: typeof slip.selections = [];
+    const droppedReasons: string[] = [];
+
     for (const sel of slip.selections) {
       const ev = freshDetails.get(sel.sportybetEventId);
       const pred = predMap.get(sel.predictionId);
-      if (!ev || !pred) continue;
+      if (!ev || !pred) {
+        keptSelections.push(sel);
+        continue;
+      }
+
       const remapped = mapPredictionToSportyBetMarket(pred, ev);
-      if (remapped.odds && remapped.odds > 1 && remapped.odds !== sel.sportybetOdds) {
+      if (
+        (remapped.status !== 'VERIFIED' && remapped.status !== 'ODDS_CHANGED') ||
+        !remapped.odds ||
+        remapped.odds <= 1
+      ) {
+        droppedReasons.push(`${sel.fixture} (${remapped.notes})`);
+        continue;
+      }
+
+      const evCheck = evaluateLiveSportyBetSelection(pred, remapped.odds);
+      if (!evCheck.ok) {
+        droppedReasons.push(`${sel.fixture} (${evCheck.reason})`);
+        continue;
+      }
+
+      if (remapped.odds !== sel.sportybetOdds) {
         sel.sportybetOdds = remapped.odds;
         sel.oddsDeltaPercent =
           sel.sourceOdds && sel.sourceOdds > 1
             ? Number((((remapped.odds - sel.sourceOdds) / sel.sourceOdds) * 100).toFixed(1))
             : null;
       }
+      keptSelections.push(sel);
     }
-    if (slip.selections.length > 0) {
+
+    slip.selections = keptSelections;
+    if (keptSelections.length > 0) {
       slip.combinedOdds = Number(
-        slip.selections.reduce((acc, s) => acc * s.sportybetOdds, 1).toFixed(2)
+        keptSelections.reduce((acc, s) => acc * s.sportybetOdds, 1).toFixed(2)
       );
+      const prob = calculateAccumulatorProbability(
+        keptSelections.map((s) => ({
+          estimatedProbability: s.estimatedProbability,
+          fixtureKey: predMap.get(s.predictionId)?.fixtureKey,
+          competition: s.competition,
+          sport: s.sport,
+        }))
+      );
+      slip.estimatedProbability = prob.probability;
+      slip.isCorrelated = prob.isCorrelated;
+      slip.correlationNotes = prob.correlationNotes;
+      if (droppedReasons.length > 0) {
+        slip.status = 'PARTIAL';
+        slip.riskSummary = `${slip.riskSummary} Excluded on pre-mint live re-check: ${droppedReasons.join('; ')}.`;
+      }
+    } else {
+      slip.combinedOdds = 0;
+      slip.estimatedProbability = 0;
+      slip.status = 'UNAVAILABLE';
+      slip.bookingCodeStatus = 'UNAVAILABLE';
+      slip.bookingCodeError = `All legs failed live pre-mint re-check: ${droppedReasons.join('; ')}.`;
     }
   }
 
@@ -251,19 +361,18 @@ export async function buildDailySportyBetDesk(params: {
     })
   );
 
-  saveSportyBetSlipsVersioned(builtSlips);
-  syncSportyBetSlipsSettlement(dateKey);
+  await saveSportyBetSlipsVersioned(builtSlips);
+  await syncSportyBetSlipsSettlement(dateKey);
 
   return {
     ok: true,
     dateKey,
     sportybetReachable: verification.sportybetReachable,
-    slips: getActiveSportyBetSlipsByDate(dateKey),
+    slips: await getActiveSportyBetSlipsByDate(dateKey),
     verifiedCount: verification.matchedCandidates.length,
     unavailableCount: verification.unavailableRecords.length,
-    preservedExisting: lockedSlips.length > 0,
     message: verification.sportybetReachable
-      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria; built ${builtSlips.length} slip(s)${lockedSlips.length > 0 ? ` and preserved ${lockedSlips.length} locked slip(s)` : ''}.`
+      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria and built ${builtSlips.length} approved slip(s).`
       : 'SportyBet Nigeria could not be reached; predictions preserved and verification marked pending.',
   };
 }
@@ -272,19 +381,21 @@ export async function refreshActiveSlipsOdds(dateKey: string): Promise<{
   ok: boolean;
   slips: SportyBetSlip[];
   updatedCount: number;
+  issues: string[];
   message: string;
 }> {
-  const slips = getActiveSportyBetSlipsByDate(dateKey);
+  const slips = await getActiveSportyBetSlipsByDate(dateKey);
   if (slips.length === 0) {
     return {
       ok: false,
       slips: [],
       updatedCount: 0,
+      issues: [],
       message: `No SportyBet slips found for ${dateKey}. Generate slips first.`,
     };
   }
 
-  const predMap = new Map(getAnalyzedPredictionsByDate(dateKey).map((p) => [p.id, p]));
+  const predMap = new Map((await getAnalyzedPredictionsByDate(dateKey)).map((p) => [p.id, p]));
   const onLog = (entry: {
     operation: string;
     endpoint: string;
@@ -293,7 +404,9 @@ export async function refreshActiveSlipsOdds(dateKey: string): Promise<{
     bizCode: number | null;
     message: string;
   }) => {
-    insertSportyBetRequestLog({ dateKey, ...entry });
+    void insertSportyBetRequestLog({ dateKey, ...entry }).catch((error) =>
+      console.warn('[sportybet] request log write failed:', error)
+    );
   };
 
   // Collect all unique SportyBet event IDs across active slips
@@ -307,51 +420,56 @@ export async function refreshActiveSlipsOdds(dateKey: string): Promise<{
     slice.forEach((id, idx) => eventDetailMap.set(id, details[idx]));
   }
 
+  const liveChecksByPredId = new Map<
+    string,
+    { prediction: AnalyzedPrediction; mapped: ReturnType<typeof mapPredictionToSportyBetMarket> }
+  >();
+  for (const slip of slips) {
+    for (const sel of slip.selections) {
+      if (liveChecksByPredId.has(sel.predictionId)) continue;
+      const ev = eventDetailMap.get(sel.sportybetEventId);
+      const pred = predMap.get(sel.predictionId);
+      if (!ev || !pred) continue;
+      liveChecksByPredId.set(sel.predictionId, {
+        prediction: pred,
+        mapped: mapPredictionToSportyBetMarket(pred, ev),
+      });
+    }
+  }
+
   const nowIso = new Date().toISOString();
   let updatedCount = 0;
+  const allIssues: string[] = [];
 
   for (const slip of slips) {
     if (slip.selections.length === 0) continue;
-    let changed = false;
-    const updatedSelections = slip.selections.map((sel) => {
-      const ev = eventDetailMap.get(sel.sportybetEventId);
-      const pred = predMap.get(sel.predictionId);
-      if (!ev || !pred) return sel;
+    const reval = revalidateSlipAtLiveOdds(slip, liveChecksByPredId);
+    if (reval.issues.length > 0) {
+      allIssues.push(...reval.issues);
+    }
 
-      const mapped = mapPredictionToSportyBetMarket(pred, ev);
-      if (mapped.odds && mapped.odds > 1 && mapped.odds !== sel.sportybetOdds) {
-        changed = true;
-        const delta =
-          sel.sourceOdds && sel.sourceOdds > 1
-            ? Number((((mapped.odds - sel.sourceOdds) / sel.sourceOdds) * 100).toFixed(1))
-            : null;
-        return {
-          ...sel,
-          sportybetOdds: mapped.odds,
-          oddsDeltaPercent: delta,
-        };
-      }
-      return sel;
-    });
-
-    const newCombined = Number(
-      updatedSelections.reduce((acc, s) => acc * s.sportybetOdds, 1).toFixed(2)
-    );
-
-    updateSportyBetSlipFields({
+    await updateSportyBetSlipFields({
       id: slip.id,
-      selections: updatedSelections,
-      combinedOdds: newCombined,
+      status: reval.allValid ? slip.status : 'PARTIAL',
+      selections: reval.updatedSelections,
+      combinedOdds: reval.combinedOdds,
+      bookingCodeError: reval.allValid
+        ? slip.bookingCodeError
+        : `Live SportyBet re-check alert: ${reval.issues.join('; ')}`,
       lastVerifiedAt: nowIso,
     });
-    if (changed) updatedCount++;
+    if (reval.changed || !reval.allValid) updatedCount++;
   }
 
   return {
     ok: true,
-    slips: getActiveSportyBetSlipsByDate(dateKey),
+    slips: await getActiveSportyBetSlipsByDate(dateKey),
     updatedCount,
-    message: `Refreshed SportyBet Nigeria odds across ${slips.length} slip(s) (${updatedCount} updated).`,
+    issues: allIssues,
+    message:
+      allIssues.length > 0
+        ? `Refreshed SportyBet odds across ${slips.length} slip(s) (${updatedCount} updated); ${allIssues.length} market/value warning(s) flagged — regenerate affected slips if needed.`
+        : `Refreshed SportyBet Nigeria odds across ${slips.length} slip(s) (${updatedCount} updated); all legs passed live value & market checks.`,
   };
 }
 
@@ -360,7 +478,7 @@ export async function retrySlipBookingCodeGeneration(slipId: string): Promise<{
   slip: SportyBetSlip | null;
   message: string;
 }> {
-  const slip = getSportyBetSlipById(slipId);
+  const slip = await getSportyBetSlipById(slipId);
   if (!slip) {
     return { ok: false, slip: null, message: 'Slip not found.' };
   }
@@ -373,7 +491,9 @@ export async function retrySlipBookingCodeGeneration(slipId: string): Promise<{
     bizCode: number | null;
     message: string;
   }) => {
-    insertSportyBetRequestLog({ dateKey: slip.dateKey, ...entry });
+    void insertSportyBetRequestLog({ dateKey: slip.dateKey, ...entry }).catch((error) =>
+      console.warn('[sportybet] request log write failed:', error)
+    );
   };
 
   const res = await generateAndVerifySportyBetBookingCode(slip.selections, onLog);
@@ -395,7 +515,7 @@ export async function retrySlipBookingCodeGeneration(slipId: string): Promise<{
     combinedOdds = res.verifiedCombinedOdds;
   }
 
-  updateSportyBetSlipFields({
+  await updateSportyBetSlipFields({
     id: slip.id,
     selections: updatedSelections,
     combinedOdds,
@@ -409,7 +529,7 @@ export async function retrySlipBookingCodeGeneration(slipId: string): Promise<{
 
   return {
     ok: res.ok,
-    slip: getSportyBetSlipById(slip.id),
+    slip: await getSportyBetSlipById(slip.id),
     message: res.ok
       ? `Generated & verified booking code ${res.shareCode}.`
       : res.error || 'Failed to generate SportyBet booking code.',
@@ -430,7 +550,7 @@ export async function verifyExistingOrManualBookingCode(params: {
   message: string;
   slip: SportyBetSlip | null;
 }> {
-  const slip = params.slipId ? getSportyBetSlipById(params.slipId) : null;
+  const slip = params.slipId ? await getSportyBetSlipById(params.slipId) : null;
   const dateKey = slip?.dateKey ?? getLagosDateKey();
 
   const onLog = (entry: {
@@ -441,7 +561,9 @@ export async function verifyExistingOrManualBookingCode(params: {
     bizCode: number | null;
     message: string;
   }) => {
-    insertSportyBetRequestLog({ dateKey, ...entry });
+    void insertSportyBetRequestLog({ dateKey, ...entry }).catch((error) =>
+      console.warn('[sportybet] request log write failed:', error)
+    );
   };
 
   const check = await verifySportyBetBookingCode(
@@ -452,7 +574,7 @@ export async function verifyExistingOrManualBookingCode(params: {
 
   if (slip && check.valid) {
     const nowIso = new Date().toISOString();
-    updateSportyBetSlipFields({
+    await updateSportyBetSlipFields({
       id: slip.id,
       bookingCode: check.shareCode,
       shareUrl: check.shareUrl,
@@ -463,7 +585,7 @@ export async function verifyExistingOrManualBookingCode(params: {
       lastVerifiedAt: nowIso,
     });
   } else if (slip && !check.valid) {
-    updateSportyBetSlipFields({
+    await updateSportyBetSlipFields({
       id: slip.id,
       bookingCodeStatus: 'FAILED',
       bookingCodeError: check.message,
@@ -480,7 +602,7 @@ export async function verifyExistingOrManualBookingCode(params: {
     outcomeCount: check.outcomeCount,
     unavailableCount: check.unavailableCount,
     message: check.message,
-    slip: slip ? getSportyBetSlipById(slip.id) : null,
+    slip: slip ? await getSportyBetSlipById(slip.id) : null,
   };
 }
 

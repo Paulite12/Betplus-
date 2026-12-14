@@ -3,16 +3,23 @@ import * as cheerio from 'cheerio';
 import type { RawPrediction, SectionAudit, SourceCoverageReport } from '../../src/types/prediction';
 import { getSourceFingerprint, saveSourceFingerprint } from '../db';
 import {
+  canonicalSelectionKey,
   getLagosTimeMinutes,
   isFixtureAlreadyStarted,
   normalizeMarketAndSelection,
   normalizeSport,
 } from '../logic/marketMath';
+import { canonicalTeamKey } from '../logic/teamIdentity';
 import {
+  buildRobotsBlockedCoverage,
+  buildUnscannedSectionAudits,
+  crawlLinkedPredictionSections,
   computeLayoutFingerprint,
   detectRestrictedAccess,
   fetchRobotsTxt,
   fetchWithRetry,
+  humanizeSectionLabel,
+  isNonContentAssetPath,
   isPathAllowedByRobots,
   politeDelay,
 } from './httpClient';
@@ -66,23 +73,18 @@ const PREDICTION_PATH_HINTS = [
   '/table-tennis',
   '/baseball',
   '/rugby',
-  '/cricket',
-  '/badminton',
-  '/snooker',
-  '/darts',
   '/esports',
   '/matches/',
 ];
 
-function isPredictionLink(urlStr: string, isNav: boolean): boolean {
+function isPredictionLink(urlStr: string): boolean {
   try {
     const u = new URL(urlStr);
     if (!u.hostname.includes('victorspredict.com')) return false;
     const p = u.pathname.toLowerCase();
     if (p === '/' || p === '') return true;
+    if (isNonContentAssetPath(p)) return false;
     if (NON_PREDICTION_PATHS.some((np) => p.startsWith(np))) return false;
-    // Skip SEO keyword mirror subpages under /predictions/ unless linked directly in primary navigation
-    if (p.startsWith('/predictions/') && !isNav) return false;
     return PREDICTION_PATH_HINTS.some((hint) => p.startsWith(hint) || p.includes('predictions'));
   } catch {
     return false;
@@ -182,12 +184,19 @@ function parseCol0DateAndTime(
 
 export async function collectVictorsPredict(
   dateKey: string,
-  nowDateKey: string
+  nowDateKey: string,
+  onProgress?: (info: { stage: string; completedSections: number; totalSections: number }) => Promise<void> | void
 ): Promise<{
   coverage: SourceCoverageReport;
   rawPredictions: RawPrediction[];
 }> {
   const robots = await fetchRobotsTxt(BASE_URL);
+  if (!isPathAllowedByRobots(`${BASE_URL}/all-predictions`, robots)) {
+    return {
+      coverage: buildRobotsBlockedCoverage(SOURCE_ID, SOURCE_NAME, BASE_URL, `${BASE_URL}/all-predictions`),
+      rawPredictions: [],
+    };
+  }
   const homeRes = await fetchWithRetry(`${BASE_URL}/all-predictions`, { timeoutMs: 15000, retries: 2 });
 
   if ('error' in homeRes || (homeRes.status ?? 500) >= 400) {
@@ -206,6 +215,7 @@ export async function collectVictorsPredict(
         sectionsScanned: 0,
         sectionsFailed: 1,
         sectionsRestricted: 0,
+        sectionsUnscanned: 0,
         rawPredictionsCollected: 0,
         uniqueFixturesCollected: 0,
         marketsCollected: 0,
@@ -226,9 +236,9 @@ export async function collectVictorsPredict(
     '[data-row-link]',
     'header nav a',
   ]);
-  const prevFp = getSourceFingerprint(SOURCE_ID);
+  const prevFp = await getSourceFingerprint(SOURCE_ID);
   const layoutChanged = Boolean(prevFp && prevFp !== fingerprint);
-  saveSourceFingerprint(SOURCE_ID, fingerprint);
+  await saveSourceFingerprint(SOURCE_ID, fingerprint);
 
   const discoveredMap = new Map<string, { url: string; label: string; from: SectionAudit['discoveredFrom'] }>();
   discoveredMap.set(`${BASE_URL}/all-predictions`, {
@@ -269,24 +279,15 @@ export async function collectVictorsPredict(
     } catch {
       return;
     }
-    const isNav = $home(el).closest('nav, header').length > 0;
-    if (!isPredictionLink(abs, isNav)) return;
+    if (!isPredictionLink(abs)) return;
     if (!discoveredMap.has(abs)) {
-      const label = $home(el).text().replace(/\s+/g, ' ').trim() || abs.replace(BASE_URL, '');
-      discoveredMap.set(abs, { url: abs, label: label.slice(0, 80), from: isNav ? 'nav' : 'sublink' });
+      const label = humanizeSectionLabel($home(el).text(), new URL(abs).pathname);
+      const isNav = $home(el).closest('nav, header').length > 0;
+      discoveredMap.set(abs, { url: abs, label, from: isNav ? 'nav' : 'sublink' });
     }
   });
 
-  const discoveredList = Array.from(discoveredMap.values())
-    .sort((a, b) => {
-      const aSport = /\/(basketball|hockey|handball|tennis|volleyball|baseball|rugby|cricket|esports)/i.test(a.url)
-        ? 0
-        : 1;
-      const bSport = /\/(basketball|hockey|handball|tennis|volleyball|baseball|rugby|cricket|esports)/i.test(b.url)
-        ? 0
-        : 1;
-      return aSport - bSport;
-    });
+  const discoveredList = Array.from(discoveredMap.values());
   const sectionAudits: SectionAudit[] = [];
   const rawPredictions: RawPrediction[] = [];
   const nowMinutesLagos = getLagosTimeMinutes();
@@ -303,8 +304,8 @@ export async function collectVictorsPredict(
     blockedRobots: boolean;
   }> = [];
 
-  for (let i = 0; i < discoveredList.length; i += 5) {
-    const batch = discoveredList.slice(i, i + 5);
+  for (let i = 0; i < discoveredList.length; i += 2) {
+    const batch = discoveredList.slice(i, i + 2);
     const results = await Promise.all(
       batch.map(async (sec) => {
         if (!isPathAllowedByRobots(sec.url, robots)) {
@@ -320,6 +321,20 @@ export async function collectVictorsPredict(
     pageResults.push(...results);
     await politeDelay(60);
   }
+
+  const crawlResult = await crawlLinkedPredictionSections(pageResults, {
+    baseUrl: BASE_URL,
+    robots,
+    isPredictionLink,
+    maxDepth: 2,
+    maxSections: 100,
+    onProgress: onProgress
+      ? ({ completedSections, totalDiscovered }) =>
+          onProgress({ stage: 'FETCHING_SECTIONS', completedSections, totalSections: totalDiscovered })
+      : undefined,
+  });
+  pageResults.splice(0, pageResults.length, ...crawlResult.pageResults);
+  const crawlLimitReached = crawlResult.limitReached;
 
   // Controlled retry pass for transient network/5xx/429 section failures
   for (let i = 0; i < pageResults.length; i++) {
@@ -448,13 +463,7 @@ export async function collectVictorsPredict(
       secRaw++;
 
       const sport = normalizeSport(sportHint, sec.label, league);
-      const { market, normalizedSelection } = normalizeMarketAndSelection(
-        rawTip,
-        sec.label,
-        homeTeam,
-        awayTeam,
-        sport
-      );
+      const { market, normalizedSelection } = normalizeMarketAndSelection(rawTip, sec.label, homeTeam, awayTeam);
       const oddsVal = Number.parseFloat(rawOddsStr);
       const odds = oddsVal && Number.isFinite(oddsVal) && oddsVal > 1 ? oddsVal : null;
       const confMatch = rawConfStr.match(/(\d{1,3})%/);
@@ -482,7 +491,14 @@ export async function collectVictorsPredict(
         }
       }
 
-      const dedupeSignature = `${homeTeam.toLowerCase()}::${awayTeam.toLowerCase()}::${market.toLowerCase()}::${normalizedSelection.toLowerCase()}`;
+      const homeKey = canonicalTeamKey(homeTeam);
+      const awayKey = canonicalTeamKey(awayTeam);
+      const dedupeSignature = `${homeKey}::${awayKey}::${canonicalSelectionKey(
+        market,
+        normalizedSelection,
+        homeTeam,
+        awayTeam
+      )}`;
       const isDup = seenCardKeys.has(dedupeSignature);
       if (isDup) duplicateEntries++;
       else seenCardKeys.add(dedupeSignature);
@@ -493,14 +509,16 @@ export async function collectVictorsPredict(
         secValid++;
       }
 
-      uniqueFixtureSet.add(`${sport}::${homeTeam.toLowerCase()}::${awayTeam.toLowerCase()}`);
+      uniqueFixtureSet.add(`${sport}::${homeKey}::${awayKey}`);
       uniqueMarketSet.add(market);
 
-      const id = crypto
+      const baseId = crypto
         .createHash('sha1')
         .update(`${SOURCE_ID}|${dateKey}|${sec.url}|${homeTeam}|${awayTeam}|${rawTip}`)
         .digest('hex')
         .slice(0, 16);
+      const sameIdCount = rawPredictions.filter((p) => p.id === baseId || p.id.startsWith(`${baseId}_`)).length;
+      const id = sameIdCount === 0 ? baseId : `${baseId}_${sameIdCount}`;
 
       rawPredictions.push({
         id,
@@ -541,16 +559,25 @@ export async function collectVictorsPredict(
     });
   }
 
+  sectionAudits.push(
+    ...buildUnscannedSectionAudits(crawlResult.unscannedSections, inferMeta)
+  );
+
   const sectionsScanned = sectionAudits.filter((s) => s.status === 'SCANNED' || s.status === 'EMPTY').length;
   const sectionsFailed = sectionAudits.filter((s) => s.status === 'INACCESSIBLE_ERROR').length;
   const sectionsRestricted = sectionAudits.filter(
     (s) => s.status === 'INACCESSIBLE_RESTRICTED' || s.status === 'BLOCKED_ROBOTS'
   ).length;
+  const sectionsUnscanned = sectionAudits.filter((s) => s.status === 'UNSCANNED').length;
   const sectionsDiscovered = sectionAudits.length;
   const coveragePercent =
     sectionsDiscovered > 0 ? Number(((sectionsScanned / sectionsDiscovered) * 100).toFixed(1)) : 0;
   const scanStatus: SourceCoverageReport['scanStatus'] =
-    sectionsFailed === 0 && sectionsRestricted === 0 && sectionsScanned > 0
+    sectionsFailed === 0 &&
+    sectionsRestricted === 0 &&
+    sectionsUnscanned === 0 &&
+    sectionsScanned > 0 &&
+    !crawlLimitReached
       ? 'COMPLETE'
       : sectionsScanned > 0
         ? 'PARTIAL'
@@ -570,6 +597,7 @@ export async function collectVictorsPredict(
       sectionsScanned,
       sectionsFailed,
       sectionsRestricted,
+      sectionsUnscanned,
       rawPredictionsCollected: rawPredictions.length,
       uniqueFixturesCollected: uniqueFixtureSet.size,
       marketsCollected: uniqueMarketSet.size,
@@ -577,6 +605,11 @@ export async function collectVictorsPredict(
       staleOrInvalidEntries,
       layoutFingerprint: fingerprint,
       layoutChanged,
+      ...(crawlLimitReached || sectionsUnscanned > 0
+        ? {
+            errorMessage: `Bounded section crawl left ${sectionsUnscanned} discovered section(s) unscanned; coverage is partial.`,
+          }
+        : {}),
       sections: sectionAudits,
     },
     rawPredictions,

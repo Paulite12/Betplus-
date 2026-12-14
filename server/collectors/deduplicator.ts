@@ -1,5 +1,5 @@
 import type { RawPrediction, SourceAttribution, SourceId } from '../../src/types/prediction';
-import { canonicalFixtureKey } from '../logic/marketMath';
+import { canonicalFixtureKey, canonicalSelectionKey } from '../logic/marketMath';
 
 export interface DeduplicatedCandidate {
   candidateKey: string;
@@ -39,8 +39,13 @@ export function deduplicateRawPool(rawItems: RawPrediction[]): {
     const fKey = canonicalFixtureKey(raw.dateKey, raw.sport, raw.homeTeam, raw.awayTeam);
     fixtureKeys.add(fKey);
 
-    // Preserve distinct markets & selections on the same fixture!
-    const candidateKey = `${fKey}::${raw.market.toLowerCase()}::${raw.selection.toLowerCase()}`;
+    // Preserve distinct markets & selections on the same fixture while merging aliased team spellings!
+    const candidateKey = `${fKey}::${canonicalSelectionKey(
+      raw.market,
+      raw.selection,
+      raw.homeTeam,
+      raw.awayTeam
+    )}`;
     const attribution: SourceAttribution = {
       sourceId: raw.sourceId,
       sourceName: raw.sourceName,

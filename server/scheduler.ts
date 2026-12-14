@@ -1,55 +1,81 @@
 import crypto from 'node:crypto';
 import cron, { type ScheduledTask } from 'node-cron';
 import type {
+  BackgroundJobRecord,
   DailyReport,
   RawPrediction,
   ScanLogEntry,
+  SchedulerAuthorityMode,
+  SlipCategory,
   SourceCoverageReport,
   SourceId,
 } from '../src/types/prediction';
 import { collectBet360Prediction } from './collectors/bet360Prediction';
 import { deduplicateRawPool } from './collectors/deduplicator';
 import { collectEverydayWinningTips } from './collectors/everydayWinningTips';
-import {
-  collectValidatedFullScan,
-  mergeSourceScanResult,
-  type SourceCollectorFn,
-} from './collectors/fullScanOrchestrator';
 import { collectVictorsPredict } from './collectors/victorsPredict';
 import {
   ACTIVE_MODEL_VERSION,
-  getActiveSportyBetSlipsByDate,
   getAnalyzedPredictionsByDate,
   getDailyReport,
+  getRawPredictionsByDate,
   getSetting,
   insertScanLog,
   listArchiveDates,
   saveDailySnapshot,
+  saveScanDiagnostics,
   setSetting,
   syncSportyBetSlipsSettlement,
   updateScanLog,
 } from './db';
 import { analyzeCandidates } from './engine/analyzer';
 import { runResultsVerification } from './engine/resultsTracker';
+import { buildScanDiagnostics } from './engine/scanDiagnostics';
+import {
+  claimNextBackgroundJob,
+  completeBackgroundJob,
+  computeProgressPercent,
+  enqueueBackgroundJob,
+  failOrRetryBackgroundJob,
+  getActiveBackgroundJob,
+  heartbeatBackgroundJob,
+  recoverStaleRunningJobs,
+} from './jobs/jobQueue';
 import { formatLagosDisplayDate, getLagosDateKey } from './logic/marketMath';
-import { partitionCategoriesForBuild } from './sportybet/deskPolicy';
-import { buildDailySportyBetDesk } from './sportybet/deskService';
+import { isPostgresConfigured } from './postgresDb';
+import {
+  buildDailySportyBetDesk,
+  verifySportyBetCandidatesForDate,
+} from './sportybet/deskService';
 
-let pipelineRunning = false;
+const WORKER_ID = `worker_${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+
 let dailyCronTask: ScheduledTask | null = null;
-let resultsCronTask: ScheduledTask | null = null;
+let nightlyResultsCronTask: ScheduledTask | null = null;
+let resultsIntervalCronTask: ScheduledTask | null = null;
+let workerTimer: NodeJS.Timeout | null = null;
+let workerLoopBusy = false;
 
-export function isPipelineCurrentlyRunning(): boolean {
-  return pipelineRunning;
+export function getSchedulerAuthority(): SchedulerAuthorityMode {
+  const configured = (process.env.SCHEDULER_AUTHORITY ?? '').trim().toLowerCase();
+  if (configured === 'external') return 'external';
+  if (configured === 'in_process') return 'in_process';
+  return process.env.NODE_ENV === 'production' ? 'external' : 'in_process';
 }
 
-function detectSourceRegressions(
+export async function isPipelineCurrentlyRunning(): Promise<boolean> {
+  if (!isPostgresConfigured()) return false;
+  const active = await getActiveBackgroundJob(['DAILY_SCAN', 'SOURCE_RETRY']);
+  return Boolean(active);
+}
+
+async function detectSourceRegressions(
   dateKey: string,
   coverageReports: SourceCoverageReport[]
-): string[] {
-  const archive = listArchiveDates().filter((d) => d.dateKey < dateKey);
+): Promise<string[]> {
+  const archive = (await listArchiveDates()).filter((d) => d.dateKey < dateKey);
   if (archive.length === 0) return [];
-  const prevReport = getDailyReport(archive[0].dateKey);
+  const prevReport = await getDailyReport(archive[0].dateKey);
   if (!prevReport) return [];
 
   const allAlerts: string[] = [];
@@ -88,131 +114,230 @@ export async function runDailyAnalysisPipeline(options: {
   triggerType: ScanLogEntry['triggerType'];
   onlySourceId?: SourceId;
   retryAttempt?: number;
+  dateKeyOverride?: string;
+  jobContext?: { jobId: string; workerId: string };
 }): Promise<{
   ok: boolean;
   report: DailyReport | null;
   error?: string;
 }> {
-  if (pipelineRunning) {
-    return {
-      ok: false,
-      report: null,
-      error: 'An analysis pipeline run is already in progress.',
-    };
-  }
-
-  pipelineRunning = true;
-  const dateKey = getLagosDateKey();
+  const dateKey = options.dateKeyOverride ?? getLagosDateKey();
   const displayDate = formatLagosDisplayDate(dateKey);
   const runId = crypto.randomUUID().slice(0, 8);
   const startedAt = new Date().toISOString();
 
-  const logId = insertScanLog({
-    runId,
-    dateKey,
-    triggerType: options.triggerType,
-    status: 'STARTED',
-    startedAt,
-    finishedAt: null,
-    summary: `Started ${options.triggerType} full-scan pipeline for ${dateKey}${options.onlySourceId ? ` (${options.onlySourceId})` : ''}.`,
-    details: { retryAttempt: options.retryAttempt ?? 0 },
-    errorMessage: null,
-  });
+  let logId: number | null = null;
+
+  const updateJobProgress = async (params: {
+    currentStage: string;
+    processedItems: number;
+    totalItems: number;
+    checkpointPatch?: Parameters<typeof heartbeatBackgroundJob>[0]['checkpointPatch'];
+  }) => {
+    if (!options.jobContext) return;
+    await heartbeatBackgroundJob({
+      jobId: options.jobContext.jobId,
+      workerId: options.jobContext.workerId,
+      currentStage: params.currentStage,
+      processedItems: params.processedItems,
+      totalItems: params.totalItems,
+      progressPercent: computeProgressPercent(params.processedItems, params.totalItems),
+      checkpointPatch: params.checkpointPatch,
+    }).catch((err) => console.warn('[jobs] heartbeat warning:', err));
+  };
 
   try {
-    const collectorSpecs: Array<{ sourceId: SourceId; collect: SourceCollectorFn }> = [];
+    logId = await insertScanLog({
+      runId,
+      dateKey,
+      triggerType: options.triggerType,
+      status: 'STARTED',
+      startedAt,
+      finishedAt: null,
+      summary: `Started ${options.triggerType} scan for ${dateKey}${options.onlySourceId ? ` (${options.onlySourceId})` : ''}.`,
+      details: { retryAttempt: options.retryAttempt ?? 0, jobId: options.jobContext?.jobId ?? null },
+      errorMessage: null,
+    });
+
+    const collectorTasks: Array<{
+      sourceId: SourceId;
+      sourceName: string;
+      baseUrl: string;
+      run: (
+        onProgress?: (info: { stage: string; completedSections: number; totalSections: number }) => Promise<void> | void
+      ) => Promise<{ coverage: SourceCoverageReport; rawPredictions: RawPrediction[] }>;
+    }> = [];
+
     if (!options.onlySourceId || options.onlySourceId === 'everydaywinningtips') {
-      collectorSpecs.push({
+      collectorTasks.push({
         sourceId: 'everydaywinningtips',
-        collect: () => collectEverydayWinningTips(dateKey, dateKey),
+        sourceName: 'Everyday Winning Tips',
+        baseUrl: 'https://www.everydaywinningtips.com.ng/',
+        run: (onProg) => collectEverydayWinningTips(dateKey, dateKey, onProg),
       });
     }
     if (!options.onlySourceId || options.onlySourceId === 'victorspredict') {
-      collectorSpecs.push({
+      collectorTasks.push({
         sourceId: 'victorspredict',
-        collect: () => collectVictorsPredict(dateKey, dateKey),
+        sourceName: 'VictorsPredict',
+        baseUrl: 'https://www.victorspredict.com/',
+        run: (onProg) => collectVictorsPredict(dateKey, dateKey, onProg),
       });
     }
     if (!options.onlySourceId || options.onlySourceId === 'bet360prediction') {
-      collectorSpecs.push({
+      collectorTasks.push({
         sourceId: 'bet360prediction',
-        collect: () => collectBet360Prediction(dateKey, dateKey),
+        sourceName: 'Bet360 Prediction',
+        baseUrl: 'https://bet360prediction.com/',
+        run: (onProg) => collectBet360Prediction(dateKey, dateKey, onProg),
       });
     }
 
-    // Complete validated full scanning (including bounded pre-analysis retries on failed sources/sections)
-    // BEFORE deduplicating, analyzing predictions, or locking in SportyBet Desk slips.
-    const scanValidation = await collectValidatedFullScan({
-      collectors: collectorSpecs,
-      maxRetryRounds: 2,
-      retryDelayMs: 2500,
+    const totalSteps = collectorTasks.length * 10 + 10; // ~10 units per source + 10 for quant analysis/persist
+    await updateJobProgress({
+      currentStage: 'SCANNING_SOURCES',
+      processedItems: 1,
+      totalItems: totalSteps,
+      checkpointPatch: { message: `Starting ${collectorTasks.length} source collector(s)...` },
     });
 
-    if (scanValidation.allSourcesFailed) {
-      const errMsg =
-        scanValidation.validationNotes.join(' ') ||
-        'All configured prediction sources were unreachable after retries; skipping prediction determination.';
-      updateScanLog(logId, {
-        status: 'FAILED',
-        finishedAt: new Date().toISOString(),
-        summary: `Scan FAILED before analysis: ${errMsg}`,
-        details: {
-          retryRoundsExecuted: scanValidation.retryRoundsExecuted,
-          retriedSources: scanValidation.retriedSources,
-          validationNotes: scanValidation.validationNotes,
-        },
-        errorMessage: errMsg,
-      });
-      return { ok: false, report: null, error: errMsg };
-    }
+    // Run one source collector at a time to cap peak memory on constrained instances.
+    const collectorResults: Array<
+      | { status: 'fulfilled'; value: { coverage: SourceCoverageReport; rawPredictions: RawPrediction[] } }
+      | { status: 'rejected'; reason: unknown }
+    > = [];
+    const completedSources: SourceId[] = [];
 
-    // If retrying a single source, merge with existing today's coverage reports cleanly
-    let coverageReports: SourceCoverageReport[] = scanValidation.coverageReports;
-    if (options.onlySourceId) {
-      const prevReport = getDailyReport(dateKey);
-      if (prevReport) {
-        const prevForSource = prevReport.coverageReports.find(
-          (r) => r.sourceId === options.onlySourceId
-        );
-        const nextResult = scanValidation.results[0];
-        if (prevForSource && nextResult) {
-          const merged = mergeSourceScanResult(
-            { coverage: prevForSource, rawPredictions: [] },
-            nextResult
-          );
-          coverageReports = [
-            ...prevReport.coverageReports.filter((r) => r.sourceId !== options.onlySourceId),
-            merged.coverage,
-          ];
-        } else {
-          coverageReports = [
-            ...prevReport.coverageReports.filter((r) => r.sourceId !== options.onlySourceId),
-            ...coverageReports,
-          ];
-        }
+    for (let idx = 0; idx < collectorTasks.length; idx++) {
+      const task = collectorTasks[idx];
+      await updateJobProgress({
+        currentStage: `SCANNING_${task.sourceId.toUpperCase()}`,
+        processedItems: idx * 10 + 1,
+        totalItems: totalSteps,
+        checkpointPatch: {
+          currentSource: task.sourceId,
+          completedSources: [...completedSources],
+          message: `Scanning ${task.sourceName}...`,
+        },
+      });
+      try {
+        const value = await task.run(async (info) => {
+          const frac = info.totalSections > 0 ? Math.min(1, info.completedSections / info.totalSections) : 0;
+          await updateJobProgress({
+            currentStage: `SCANNING_${task.sourceId.toUpperCase()}`,
+            processedItems: idx * 10 + Math.round(frac * 9),
+            totalItems: totalSteps,
+            checkpointPatch: {
+              currentSource: task.sourceId,
+              completedSources: [...completedSources],
+              completedSections: info.completedSections,
+              totalSections: info.totalSections,
+              message: `${task.sourceName}: scanned ${info.completedSections}/${info.totalSections} section(s)`,
+            },
+          });
+        });
+        completedSources.push(task.sourceId);
+        collectorResults.push({ status: 'fulfilled', value });
+      } catch (reason) {
+        collectorResults.push({ status: 'rejected', reason });
       }
     }
 
-    const regressionAlerts = detectSourceRegressions(dateKey, coverageReports);
+    const collected: Array<{ coverage: SourceCoverageReport; rawPredictions: RawPrediction[] }> = [];
+    const collectorFailures: SourceCoverageReport[] = [];
+    collectorResults.forEach((result, index) => {
+      const task = collectorTasks[index];
+      if (result.status === 'fulfilled') {
+        collected.push(result.value);
+        return;
+      }
+      const errorMessage = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      collectorFailures.push({
+        sourceId: task.sourceId,
+        sourceName: task.sourceName,
+        baseUrl: task.baseUrl,
+        reachable: false,
+        robotsAllowed: false,
+        scanStatus: 'FAILED',
+        sectionsDiscovered: 0,
+        sectionsAccessed: 0,
+        sectionsScanned: 0,
+        sectionsFailed: 1,
+        sectionsRestricted: 0,
+        sectionsUnscanned: 0,
+        rawPredictionsCollected: 0,
+        uniqueFixturesCollected: 0,
+        marketsCollected: 0,
+        duplicateEntries: 0,
+        staleOrInvalidEntries: 0,
+        layoutFingerprint: '',
+        layoutChanged: false,
+        errorMessage,
+        sections: [],
+      });
+    });
 
-    const rawPredictions = scanValidation.rawPredictions;
+    // If retrying a single source, merge with existing today's coverage reports & preserved raw predictions
+    let coverageReports: SourceCoverageReport[] = [...collected.map((c) => c.coverage), ...collectorFailures];
+    let rawPredictions = collected.flatMap((c) => c.rawPredictions);
+
+    if (options.onlySourceId) {
+      const prevReport = await getDailyReport(dateKey);
+      if (prevReport) {
+        const mergedCov = prevReport.coverageReports.filter((r) => r.sourceId !== options.onlySourceId);
+        coverageReports = [...mergedCov, ...coverageReports];
+      }
+      const prevRaw = await getRawPredictionsByDate(dateKey);
+      const preservedOtherRaw = prevRaw.filter((r) => r.sourceId !== options.onlySourceId);
+      rawPredictions = [...preservedOtherRaw, ...rawPredictions];
+    }
+
+    const regressionAlerts = await detectSourceRegressions(dateKey, coverageReports);
+
+    await updateJobProgress({
+      currentStage: 'DEDUPLICATING_AND_ANALYZING',
+      processedItems: collectorTasks.length * 10 + 3,
+      totalItems: totalSteps,
+      checkpointPatch: {
+        currentSource: null,
+        completedSources: [...completedSources],
+        message: `Analyzing ${rawPredictions.length} collected raw entries...`,
+      },
+    });
+
     const { candidates, uniqueFixturesCount } = deduplicateRawPool(rawPredictions);
-    const { analyzed, geminiUsed, geminiError, externalStats } = await analyzeCandidates(
+    const { analyzed, geminiUsed, geminiError, externalStats, diagnosticMeta } = await analyzeCandidates(
       candidates,
       dateKey,
       dateKey
     );
 
+    await updateJobProgress({
+      currentStage: 'SAVING_SNAPSHOT',
+      processedItems: totalSteps - 2,
+      totalItems: totalSteps,
+      checkpointPatch: {
+        message: `Persisting ${analyzed.length} analyzed predictions to PostgreSQL...`,
+      },
+    });
+
     const totalSectionsDiscovered = coverageReports.reduce((a, c) => a + c.sectionsDiscovered, 0);
     const totalSectionsScanned = coverageReports.reduce((a, c) => a + c.sectionsScanned, 0);
     const anyIncomplete = coverageReports.some(
-      (c) => c.scanStatus === 'FAILED' || c.sectionsFailed > 0 || c.sectionsRestricted > 0
+      (c) =>
+        c.scanStatus === 'FAILED' ||
+        c.scanStatus === 'PARTIAL' ||
+        c.sectionsFailed > 0 ||
+        c.sectionsRestricted > 0 ||
+        (c.sectionsUnscanned ?? 0) > 0
     );
-    const allFailed = coverageReports.every((c) => c.scanStatus === 'FAILED');
+    const allFailed =
+      coverageReports.length > 0 && coverageReports.every((c) => c.scanStatus === 'FAILED');
 
     const totalPublished = analyzed.filter((a) => a.decision === 'PUBLISHED').length;
     const totalRisky = analyzed.filter((a) => a.decision === 'RISKY').length;
     const totalRejected = analyzed.filter((a) => a.decision === 'REJECTED').length;
+    const totalSourceOnly = analyzed.filter((a) => a.decision === 'SOURCE_ONLY').length;
 
     const sportsSet = new Set<string>(
       analyzed.filter((a) => a.decision !== 'REJECTED').map((a) => a.sport)
@@ -238,51 +363,37 @@ export async function runDailyAnalysisPipeline(options: {
       totalPublished,
       totalRisky,
       totalRejected,
+      totalSourceOnly,
       sportsCovered: Array.from(sportsSet),
       coverageReports,
       regressionAlerts,
     };
 
-    saveDailySnapshot({
+    await saveDailySnapshot({
       report,
       rawPredictions,
       analyzedPredictions: analyzed,
     });
 
-    // Recompute sportsCovered from persisted latest revisions so immutable earlier-revision non-rejected sports are also reflected
-    const persistedLatest = getAnalyzedPredictionsByDate(dateKey);
-    const mergedSportsCovered = Array.from(
-      new Set(persistedLatest.filter((a) => a.decision !== 'REJECTED').map((a) => a.sport))
-    );
-    if (mergedSportsCovered.length > report.sportsCovered.length) {
-      report.sportsCovered = mergedSportsCovered;
-      saveDailySnapshot({
-        report,
-        rawPredictions: [],
-        analyzedPredictions: [],
-      });
-    }
+    const diagnostics = buildScanDiagnostics({
+      report,
+      rawPredictions,
+      analyzedPredictions: analyzed,
+      diagnosticMeta,
+      externalStats,
+      geminiError,
+      reconstructedFromStoredData: false,
+      includeRecordTraces: true,
+    });
+    await saveScanDiagnostics(diagnostics);
 
-    // Build SportyBet Desk only after validated full scan & prediction determination;
-    // any already-verified booking codes for this date remain locked and untouched.
-    let sportybetSummary = 'skipped';
-    if (!options.onlySourceId && reportStatus !== 'FAILED') {
-      try {
-        const sbRes = await buildDailySportyBetDesk({ dateKey });
-        sportybetSummary = sbRes.preservedExisting
-          ? `${sbRes.slips.length} slips (${sbRes.message})`
-          : sbRes.sportybetReachable
-            ? `${sbRes.verifiedCount} SportyBet markets verified, ${sbRes.slips.length} slips built`
-            : 'SportyBet unreachable (verification pending)';
-      } catch (sbErr) {
-        sportybetSummary = `SportyBet desk error: ${sbErr instanceof Error ? sbErr.message : String(sbErr)}`;
-      }
-    }
+    // Booking-code generation is intentionally manual and requires explicit user approval.
+    const sportybetSummary = 'not generated — awaiting explicit user approval';
 
     const alertSuffix =
       regressionAlerts.length > 0 ? ` Alerts: ${regressionAlerts.length} section regression(s).` : '';
-    const summary = `Scan ${reportStatus}: ${rawPredictions.length} raw, ${uniqueFixturesCount} unique fixtures, ${totalPublished} published, ${totalRisky} speculative, ${totalRejected} rejected. Full-scan retries: ${scanValidation.retryRoundsExecuted}. Gemini AI: ${geminiUsed ? 'active' : 'off'}. SportyBet: ${sportybetSummary}.${alertSuffix}`;
-    updateScanLog(logId, {
+    const summary = `Scan ${reportStatus}: ${rawPredictions.length} raw, ${uniqueFixturesCount} unique fixtures, ${totalPublished} qualified, ${totalRisky} high risk, ${totalSourceOnly} source-only, ${totalRejected} rejected. Gemini AI: ${geminiUsed ? 'active' : 'off'}. SportyBet: ${sportybetSummary}.${alertSuffix}`;
+    await updateScanLog(logId, {
       status: reportStatus,
       finishedAt: new Date().toISOString(),
       summary,
@@ -293,34 +404,77 @@ export async function runDailyAnalysisPipeline(options: {
         totalUniqueFixtures: uniqueFixturesCount,
         totalPublished,
         totalRisky,
+        totalSourceOnly,
         totalRejected,
-        retryRoundsExecuted: scanValidation.retryRoundsExecuted,
-        retriedSources: scanValidation.retriedSources,
-        isValidFullScan: scanValidation.isValidFullScan,
-        validationNotes: scanValidation.validationNotes,
         geminiUsed,
         geminiError,
         externalStats,
         sportybetSummary,
         regressionAlerts,
+        diagnosticsReconciled: diagnostics.reconciliation.isReconciled,
+        diagnosticsCategoryTotals: diagnostics.categoryTotals,
       },
       errorMessage: geminiError || (regressionAlerts.length > 0 ? regressionAlerts[0] : null),
     });
 
+    // Durable retry job if scheduled run had a transient failure and hasn't retried yet
+    const failedSource = coverageReports.find(
+      (c) => c.scanStatus === 'FAILED' || c.sectionsFailed > 0
+    );
+    if (
+      options.triggerType === 'SCHEDULED_7AM' &&
+      failedSource &&
+      (options.retryAttempt ?? 0) < 1 &&
+      isPostgresConfigured()
+    ) {
+      const nextAttempt = (options.retryAttempt ?? 0) + 1;
+      await enqueueBackgroundJob({
+        jobType: 'SOURCE_RETRY',
+        dateKey,
+        idempotencyKey: `retry:${dateKey}:attempt${nextAttempt}`,
+        payload: {
+          triggerType: 'RETRY',
+          retryAttempt: nextAttempt,
+          onlySourceId: failedSource.sourceId,
+        },
+        runAfter: new Date(Date.now() + 30_000).toISOString(),
+        maxAttempts: 2,
+      }).catch((e) => console.warn('[jobs] failed to enqueue auto-retry:', e));
+    }
+
     return { ok: true, report };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Pipeline execution error';
-    updateScanLog(logId, {
-      status: 'FAILED',
-      finishedAt: new Date().toISOString(),
-      summary: `Pipeline failed: ${msg}`,
-      details: {},
-      errorMessage: msg,
-    });
+    if (logId !== null) {
+      await updateScanLog(logId, {
+        status: 'FAILED',
+        finishedAt: new Date().toISOString(),
+        summary: `Pipeline failed: ${msg}`,
+        details: {},
+        errorMessage: msg,
+      }).catch(() => undefined);
+    }
+
+    if (
+      options.triggerType === 'SCHEDULED_7AM' &&
+      (options.retryAttempt ?? 0) < 1 &&
+      isPostgresConfigured()
+    ) {
+      const nextAttempt = (options.retryAttempt ?? 0) + 1;
+      await enqueueBackgroundJob({
+        jobType: 'SOURCE_RETRY',
+        dateKey,
+        idempotencyKey: `retry:${dateKey}:attempt${nextAttempt}`,
+        payload: {
+          triggerType: 'RETRY',
+          retryAttempt: nextAttempt,
+        },
+        runAfter: new Date(Date.now() + 30_000).toISOString(),
+        maxAttempts: 2,
+      }).catch(() => undefined);
+    }
 
     return { ok: false, report: null, error: msg };
-  } finally {
-    pipelineRunning = false;
   }
 }
 
@@ -333,22 +487,23 @@ export async function runScheduledResultsCheck(targetDateKey?: string): Promise<
   const dateKey = targetDateKey ?? getLagosDateKey();
   const runId = crypto.randomUUID().slice(0, 8);
   const startedAt = new Date().toISOString();
-  const logId = insertScanLog({
-    runId,
-    dateKey,
-    triggerType: 'RESULTS_CHECK',
-    status: 'STARTED',
-    startedAt,
-    finishedAt: null,
-    summary: `Running automatic results verification check${targetDateKey ? ` for ${targetDateKey}` : ''}.`,
-    details: {},
-    errorMessage: null,
-  });
+  let logId: number | null = null;
 
   try {
+    logId = await insertScanLog({
+      runId,
+      dateKey,
+      triggerType: 'RESULTS_CHECK',
+      status: 'STARTED',
+      startedAt,
+      finishedAt: null,
+      summary: `Running automatic results verification check${targetDateKey ? ` for ${targetDateKey}` : ''}.`,
+      details: {},
+      errorMessage: null,
+    });
     const res = await runResultsVerification(targetDateKey);
-    const slipsSettled = syncSportyBetSlipsSettlement(targetDateKey);
-    updateScanLog(logId, {
+    const slipsSettled = await syncSportyBetSlipsSettlement(targetDateKey);
+    await updateScanLog(logId, {
       status: 'COMPLETE',
       finishedAt: new Date().toISOString(),
       summary: `Results check complete: ${res.checked} checked, ${res.settled} settled, ${res.unconfirmed} unconfirmed, ${res.stillPending} pending (${slipsSettled} SportyBet slip(s) updated).`,
@@ -358,106 +513,365 @@ export async function runScheduledResultsCheck(targetDateKey?: string): Promise<
     return res;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Results check error';
-    updateScanLog(logId, {
-      status: 'FAILED',
-      finishedAt: new Date().toISOString(),
-      summary: `Results check failed: ${msg}`,
-      details: {},
-      errorMessage: msg,
-    });
+    if (logId !== null) {
+      await updateScanLog(logId, {
+        status: 'FAILED',
+        finishedAt: new Date().toISOString(),
+        summary: `Results check failed: ${msg}`,
+        details: {},
+        errorMessage: msg,
+      }).catch(() => undefined);
+    }
     throw err;
   }
 }
 
-export function startSchedulers(): void {
-  const enabled = getSetting('scheduler_enabled', 'true') === 'true';
-  const cronExpr = getSetting('scheduler_cron', '0 7 * * *');
-  const resultsIntervalMin = Number(getSetting('results_check_interval_minutes', '30')) || 30;
+async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
+  const leaseMs = 150_000;
+  const heartbeatInterval = setInterval(() => {
+    void heartbeatBackgroundJob({
+      jobId: job.id,
+      workerId: WORKER_ID,
+      leaseMs,
+    }).catch(() => undefined);
+  }, 30_000);
+
+  try {
+    if (job.jobType === 'DAILY_SCAN' || job.jobType === 'SOURCE_RETRY') {
+      const payload = job.payload as {
+        triggerType?: ScanLogEntry['triggerType'];
+        onlySourceId?: SourceId;
+        retryAttempt?: number;
+      };
+      const triggerType =
+        payload.triggerType ?? (job.jobType === 'SOURCE_RETRY' ? 'RETRY' : 'MANUAL');
+      const result = await runDailyAnalysisPipeline({
+        triggerType,
+        onlySourceId: payload.onlySourceId,
+        retryAttempt: payload.retryAttempt,
+        dateKeyOverride: job.dateKey,
+        jobContext: { jobId: job.id, workerId: WORKER_ID },
+      });
+
+      if (!result.ok || !result.report) {
+        await failOrRetryBackgroundJob({
+          jobId: job.id,
+          workerId: WORKER_ID,
+          errorMessage: result.error || 'Daily analysis pipeline failed.',
+        });
+        return;
+      }
+
+      const r = result.report;
+      await completeBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        summary: `Scan ${r.status}: ${r.totalRawCollected} raw, ${r.totalUniqueFixtures} unique, ${r.totalPublished} qualified, ${r.totalRisky} high risk, ${r.totalSourceOnly ?? 0} source-only, ${r.totalRejected} rejected.`,
+        checkpointPatch: {
+          message: `Completed daily edition ${r.dateKey} (${r.status}).`,
+        },
+      });
+      return;
+    }
+
+    if (job.jobType === 'RESULTS_CHECK') {
+      const payload = job.payload as { targetDateKey?: string };
+      await heartbeatBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        leaseMs,
+        currentStage: 'VERIFYING_SCORES',
+        processedItems: 1,
+        totalItems: 3,
+        progressPercent: 30,
+        checkpointPatch: { message: 'Querying independent score providers...' },
+      });
+      const summary = await runScheduledResultsCheck(payload.targetDateKey);
+      await completeBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        summary: `Results verification complete: ${summary.checked} checked, ${summary.settled} settled, ${summary.unconfirmed} unconfirmed, ${summary.stillPending} pending.`,
+        checkpointPatch: { details: summary },
+      });
+      return;
+    }
+
+    if (job.jobType === 'SPORTYBET_VERIFY') {
+      await heartbeatBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        leaseMs,
+        currentStage: 'VERIFYING_SPORTYBET_MARKETS',
+        processedItems: 1,
+        totalItems: 2,
+        progressPercent: 45,
+        checkpointPatch: { message: 'Matching predictions against live SportyBet Nigeria markets...' },
+      });
+      const res = await verifySportyBetCandidatesForDate(job.dateKey);
+      if (!res.ok && !res.sportybetReachable) {
+        await failOrRetryBackgroundJob({
+          jobId: job.id,
+          workerId: WORKER_ID,
+          errorMessage: res.message,
+        });
+        return;
+      }
+      await completeBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        summary: res.message,
+        checkpointPatch: {
+          details: { verifiedCount: res.verifiedCount, unavailableCount: res.unavailableCount },
+        },
+      });
+      return;
+    }
+
+    if (job.jobType === 'SPORTYBET_BUILD') {
+      const payload = job.payload as {
+        onlyCategory?: SlipCategory;
+        bypassApprovalCheck?: boolean;
+      };
+      await heartbeatBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        leaseMs,
+        currentStage: 'BUILDING_APPROVED_SLIPS',
+        processedItems: 1,
+        totalItems: 3,
+        progressPercent: 40,
+        checkpointPatch: { message: 'Re-checking live SportyBet odds and generating approved slips...' },
+      });
+      const res = await buildDailySportyBetDesk({
+        dateKey: job.dateKey,
+        onlyCategory: payload.onlyCategory,
+        bypassApprovalCheck: payload.bypassApprovalCheck,
+      });
+      if (!res.ok) {
+        await failOrRetryBackgroundJob({
+          jobId: job.id,
+          workerId: WORKER_ID,
+          errorMessage: res.message,
+        });
+        return;
+      }
+      await completeBackgroundJob({
+        jobId: job.id,
+        workerId: WORKER_ID,
+        summary: res.message,
+        checkpointPatch: {
+          details: { verifiedCount: res.verifiedCount, slipCount: res.slips.length },
+        },
+      });
+      return;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await failOrRetryBackgroundJob({
+      jobId: job.id,
+      workerId: WORKER_ID,
+      errorMessage: msg,
+    }).catch(() => undefined);
+  } finally {
+    clearInterval(heartbeatInterval);
+  }
+}
+
+export async function processNextBackgroundJob(): Promise<boolean> {
+  if (!isPostgresConfigured() || workerLoopBusy) return false;
+  workerLoopBusy = true;
+  try {
+    await recoverStaleRunningJobs();
+    const job = await claimNextBackgroundJob(WORKER_ID, 150_000);
+    if (!job) return false;
+    await executeClaimedJob(job);
+    return true;
+  } catch (err) {
+    console.warn('[jobs] worker poll error:', err);
+    return false;
+  } finally {
+    workerLoopBusy = false;
+  }
+}
+
+export function kickBackgroundWorker(): void {
+  if (!isPostgresConfigured()) return;
+  setImmediate(() => {
+    void processNextBackgroundJob().then((processed) => {
+      if (processed) {
+        kickBackgroundWorker();
+      }
+    });
+  });
+}
+
+export function startBackgroundWorkerLoop(): void {
+  if (!isPostgresConfigured()) return;
+  if (workerTimer) return;
+  workerTimer = setInterval(() => {
+    void processNextBackgroundJob();
+  }, 4000);
+  // Immediately recover any stale running jobs on boot and check queue
+  kickBackgroundWorker();
+}
+
+export function stopBackgroundWorkerLoop(): void {
+  if (workerTimer) {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
+}
+
+export async function startSchedulers(): Promise<void> {
+  if (!isPostgresConfigured()) {
+    console.warn('[scheduler] Database not configured; background worker and cron schedulers disabled.');
+    return;
+  }
+
+  startBackgroundWorkerLoop();
 
   if (dailyCronTask) {
     dailyCronTask.stop();
     dailyCronTask = null;
   }
-  if (resultsCronTask) {
-    resultsCronTask.stop();
-    resultsCronTask = null;
+  if (nightlyResultsCronTask) {
+    nightlyResultsCronTask.stop();
+    nightlyResultsCronTask = null;
   }
+  if (resultsIntervalCronTask) {
+    resultsIntervalCronTask.stop();
+    resultsIntervalCronTask = null;
+  }
+
+  const authority = getSchedulerAuthority();
+  if (authority !== 'in_process') {
+    console.log(
+      '[scheduler] Scheduling authority is "external": in-process node-cron timers skipped to prevent duplicate triggers. Durable job worker loop remains active.'
+    );
+    return;
+  }
+
+  const enabled = (await getSetting('scheduler_enabled', 'true')) === 'true';
+  const cronExpr = await getSetting('scheduler_cron', '0 7 * * *');
+  const resultsIntervalMin = Number(await getSetting('results_check_interval_minutes', '30')) || 30;
 
   if (enabled && cron.validate(cronExpr)) {
     dailyCronTask = cron.schedule(
       cronExpr,
       () => {
-        console.log('[scheduler] Triggering scheduled 7:00 AM Africa/Lagos daily analysis...');
-        void runDailyAnalysisPipeline({ triggerType: 'SCHEDULED_7AM' });
+        const lagosDateKey = getLagosDateKey();
+        console.log(`[scheduler] Enqueueing 7:00 AM Africa/Lagos daily scan for ${lagosDateKey}...`);
+        void enqueueBackgroundJob({
+          jobType: 'DAILY_SCAN',
+          dateKey: lagosDateKey,
+          idempotencyKey: `daily-scan:${lagosDateKey}:scheduled`,
+          payload: { triggerType: 'SCHEDULED_7AM' },
+          maxAttempts: 2,
+        }).then(() => kickBackgroundWorker());
       },
       { timezone: 'Africa/Lagos' }
     );
   }
 
-  const resultsCron = `*/${Math.max(5, Math.min(59, resultsIntervalMin))} * * * *`;
-  resultsCronTask = cron.schedule(
+  // Dedicated 23:00 Africa/Lagos nightly results review job
+  nightlyResultsCronTask = cron.schedule(
+    '0 23 * * *',
+    () => {
+      const lagosDateKey = getLagosDateKey();
+      console.log(`[scheduler] Enqueueing 23:00 Africa/Lagos results review for ${lagosDateKey}...`);
+      void enqueueBackgroundJob({
+        jobType: 'RESULTS_CHECK',
+        dateKey: lagosDateKey,
+        idempotencyKey: `results-nightly:${lagosDateKey}`,
+        payload: {},
+        maxAttempts: 2,
+      }).then(() => kickBackgroundWorker());
+    },
+    { timezone: 'Africa/Lagos' }
+  );
+
+  // Periodic results check with idempotent slot key so overlapping checks never duplicate
+  const clampedMin = Math.max(5, Math.min(59, resultsIntervalMin));
+  const resultsCron = `*/${clampedMin} * * * *`;
+  resultsIntervalCronTask = cron.schedule(
     resultsCron,
     () => {
-      void runScheduledResultsCheck().catch((e) =>
-        console.warn('[scheduler] Periodic results check error:', e)
-      );
+      const lagosDateKey = getLagosDateKey();
+      const slot = Math.floor(Date.now() / (clampedMin * 60_000));
+      void enqueueBackgroundJob({
+        jobType: 'RESULTS_CHECK',
+        dateKey: lagosDateKey,
+        idempotencyKey: `results-interval:${lagosDateKey}:${slot}`,
+        payload: {},
+        maxAttempts: 1,
+      })
+        .then(() => kickBackgroundWorker())
+        .catch((e) => console.warn('[scheduler] Periodic results check enqueue warn:', e));
     },
     { timezone: 'Africa/Lagos' }
   );
 }
 
-export function updateSchedulerConfig(params: {
+export async function updateSchedulerConfig(params: {
   enabled: boolean;
   resultsCheckIntervalMinutes: number;
-}): void {
-  setSetting('scheduler_enabled', params.enabled ? 'true' : 'false');
-  setSetting(
+}): Promise<void> {
+  await setSetting('scheduler_enabled', params.enabled ? 'true' : 'false');
+  await setSetting(
     'results_check_interval_minutes',
     String(Math.max(5, Math.min(180, params.resultsCheckIntervalMinutes)))
   );
-  startSchedulers();
+  await startSchedulers();
 }
 
-export function ensureTodayDataOnStartup(): void {
-  const dateKey = getLagosDateKey();
-  const report = getDailyReport(dateKey);
-  const existingPreds = getAnalyzedPredictionsByDate(dateKey);
+export async function ensureTodayDataOnStartup(): Promise<void> {
+  if (!isPostgresConfigured()) return;
+  if (process.env.NODE_ENV === 'production' && process.env.STARTUP_SCAN_ENABLED !== 'true') {
+    console.log('[startup] Automatic scan disabled in production; use the scheduled or manual scan trigger.');
+    return;
+  }
 
-  // Always run an initial results settlement check shortly after startup so historical slips & dashboard are up to date
-  setTimeout(() => {
-    void runScheduledResultsCheck().catch((e) =>
-      console.warn('[startup] Initial results check warn:', e)
-    );
-  }, 1500);
+  const dateKey = getLagosDateKey();
+  const report = await getDailyReport(dateKey);
+  const existingPreds = await getAnalyzedPredictionsByDate(dateKey);
+  const hasAnySettled = existingPreds.some(
+    (p) => p.decision !== 'REJECTED' && p.status !== 'PENDING'
+  );
+  const needsModelUpgradeScan =
+    Boolean(report && report.modelVersion !== ACTIVE_MODEL_VERSION && !hasAnySettled);
 
   if (
     !report ||
     report.status === 'NOT_RUN' ||
     report.status === 'FAILED' ||
-    existingPreds.length === 0
+    existingPreds.length === 0 ||
+    needsModelUpgradeScan
   ) {
     console.log(
-      `[startup] No daily edition found for ${dateKey}; triggering automatic full-scan pipeline...`
+      needsModelUpgradeScan
+        ? `[startup] Queueing upgrade scan for today's edition (${dateKey}) to ${ACTIVE_MODEL_VERSION}...`
+        : `[startup] No daily edition found for ${dateKey}; queueing startup scan...`
     );
-    void runDailyAnalysisPipeline({ triggerType: 'STARTUP' })
-      .then(() => runScheduledResultsCheck().catch((e) => console.warn('[startup] Post-scan results check warn:', e)))
-      .catch((err) => {
-        console.error('[startup] Automatic startup scan failed:', err);
-      });
+    await enqueueBackgroundJob({
+      jobType: 'DAILY_SCAN',
+      dateKey,
+      idempotencyKey: `daily-scan:${dateKey}:startup`,
+      payload: { triggerType: 'STARTUP' },
+      maxAttempts: 2,
+    });
+    kickBackgroundWorker();
     return;
   }
 
-  const activeSlips = getActiveSportyBetSlipsByDate(dateKey);
-  const { categoriesToBuild } = partitionCategoriesForBuild({
-    existingActiveSlips: activeSlips,
-  });
-  if (categoriesToBuild.length > 0) {
-    console.log(
-      `[startup] Building ${categoriesToBuild.length} missing/unverified SportyBet slip(s) for ${dateKey} while preserving locked codes...`
-    );
-    void buildDailySportyBetDesk({ dateKey }).catch((err) => {
-      console.error('[startup] Automatic SportyBet desk build failed:', err);
-    });
-  }
+  setTimeout(() => {
+    void enqueueBackgroundJob({
+      jobType: 'RESULTS_CHECK',
+      dateKey,
+      idempotencyKey: `results-startup:${dateKey}`,
+      payload: {},
+      maxAttempts: 1,
+    })
+      .then(() => kickBackgroundWorker())
+      .catch((e) => console.warn('[startup] Delayed results check enqueue warn:', e));
+  }, 5000);
 }
-

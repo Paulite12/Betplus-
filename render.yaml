@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: betpulse-postgres-production
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: feature/supabase-postgres-migration
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PGSSL_REJECT_UNAUTHORIZED
+        value: "false"
+      - key: SUPABASE_DB_URL
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false

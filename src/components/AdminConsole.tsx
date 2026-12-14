@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Calendar, CheckCircle2, Play, RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import type {
   AnalyzedPrediction,
+  BackgroundJobRecord,
   DailyReport,
   ModelVersionInfo,
   RawPrediction,
@@ -22,7 +23,7 @@ import {
   getConfidenceStyle,
   getStatusStyle,
 } from '../utils/formatters';
-import { getStoredAdminPasscode, setStoredAdminPasscode } from '../utils/adminAuth';
+import { buildAdminHeaders, getStoredAdminPasscode, setStoredAdminPasscode } from '../utils/adminAuth';
 
 interface AdminConsoleProps {
   status: SystemStatusResponse;
@@ -33,7 +34,7 @@ interface AdminConsoleProps {
 }
 
 type AdminSubTab = 'operations' | 'raw-pool' | 'analysis' | 'settled' | 'sportybet';
-type AnalysisDecisionFilter = 'ALL' | 'PUBLISHED' | 'RISKY' | 'REJECTED' | 'OVERRIDES';
+type AnalysisDecisionFilter = 'ALL' | 'PUBLISHED' | 'RISKY' | 'SOURCE_ONLY' | 'REJECTED' | 'OVERRIDES';
 
 export function AdminConsole({
   status,
@@ -53,7 +54,9 @@ export function AdminConsole({
   const [scanLogs, setScanLogs] = useState<ScanLogEntry[]>([]);
   const [resultLogs, setResultLogs] = useState<ResultVerificationLog[]>([]);
   const [modelVersions, setModelVersions] = useState<ModelVersionInfo[]>([]);
-  const [adminPasscodeRequired, setAdminPasscodeRequired] = useState(false);
+  const [adminPasscodeRequired, setAdminPasscodeRequired] = useState(
+    Boolean(status.adminPasscodeRequired)
+  );
   const [adminPasscode, setAdminPasscode] = useState(() => getStoredAdminPasscode());
   const [retryingSource, setRetryingSource] = useState<SourceId | null>(null);
   const [verifyingResults, setVerifyingResults] = useState(false);
@@ -75,6 +78,13 @@ export function AdminConsole({
   const [verifyCodeInput, setVerifyCodeInput] = useState('');
 
   const effectiveDate = selectedDate || status.lagosDateKey || 'today';
+  const passcodeRequired = Boolean(status.adminPasscodeRequired || adminPasscodeRequired);
+
+  useEffect(() => {
+    if (status.adminPasscodeRequired) {
+      setAdminPasscodeRequired(true);
+    }
+  }, [status.adminPasscodeRequired]);
 
   const loadArchiveDates = useCallback(async () => {
     try {
@@ -93,23 +103,33 @@ export function AdminConsole({
       setLoadingDateData(true);
       const dateParam = targetDateKey || 'today';
       try {
+        const activePasscode = adminPasscode.trim() || getStoredAdminPasscode().trim();
+        const shouldFetchProtectedLogs = !passcodeRequired || Boolean(activePasscode);
+        const reqHeaders = buildAdminHeaders(activePasscode);
         const [adminRes, dailyRes, sbDeskRes, sbLogsRes] = await Promise.all([
-          fetch('/api/admin/logs'),
+          shouldFetchProtectedLogs ? fetch('/api/admin/logs', { headers: reqHeaders }) : Promise.resolve(null),
           fetch(`/api/daily/${dateParam}`),
           fetch(`/api/sportybet/desk/${dateParam}`),
-          fetch('/api/sportybet/logs'),
+          shouldFetchProtectedLogs ? fetch('/api/sportybet/logs', { headers: reqHeaders }) : Promise.resolve(null),
         ]);
-        if (adminRes.ok) {
-          const data = (await adminRes.json()) as {
-            scanLogs: ScanLogEntry[];
-            resultLogs: ResultVerificationLog[];
-            modelVersions: ModelVersionInfo[];
-            adminPasscodeRequired: boolean;
-          };
-          setScanLogs(data.scanLogs ?? []);
-          setResultLogs(data.resultLogs ?? []);
-          setModelVersions(data.modelVersions ?? []);
-          setAdminPasscodeRequired(Boolean(data.adminPasscodeRequired));
+        if (adminRes) {
+          if (adminRes.status === 401) {
+            setAdminPasscodeRequired(true);
+            if (activePasscode) {
+              setFeedback('Invalid admin passcode; enter the server ADMIN_PASSCODE to load protected logs.');
+            }
+          } else if (adminRes.ok) {
+            const data = (await adminRes.json()) as {
+              scanLogs: ScanLogEntry[];
+              resultLogs: ResultVerificationLog[];
+              modelVersions: ModelVersionInfo[];
+              adminPasscodeRequired: boolean;
+            };
+            setScanLogs(data.scanLogs ?? []);
+            setResultLogs(data.resultLogs ?? []);
+            setModelVersions(data.modelVersions ?? []);
+            setAdminPasscodeRequired(Boolean(data.adminPasscodeRequired));
+          }
         }
         if (dailyRes.ok) {
           const d = (await dailyRes.json()) as {
@@ -126,7 +146,7 @@ export function AdminConsole({
           setSbDesk(desk);
           setSbMaxCap(desk.summary.maxSelectionsCap);
         }
-        if (sbLogsRes.ok) {
+        if (sbLogsRes && sbLogsRes.ok) {
           const logsJson = (await sbLogsRes.json()) as { requestLogs: SportyBetRequestLog[] };
           setSbLogs(logsJson.requestLogs ?? []);
         }
@@ -136,7 +156,7 @@ export function AdminConsole({
         setLoadingDateData(false);
       }
     },
-    []
+    [adminPasscode, passcodeRequired]
   );
 
   useEffect(() => {
@@ -145,12 +165,38 @@ export function AdminConsole({
 
   useEffect(() => {
     void loadLogsAndDateData(effectiveDate);
-  }, [effectiveDate, loadLogsAndDateData]);
+    // Intentionally omit loadLogsAndDateData from deps so typing in passcode input doesn't fire 401 requests per keystroke
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveDate, passcodeRequired]);
 
-  const authHeaders = (): Record<string, string> => {
-    const h: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (adminPasscode.trim()) h['x-admin-passcode'] = adminPasscode.trim();
-    return h;
+  const authHeaders = (): Record<string, string> => buildAdminHeaders(adminPasscode);
+
+  const pollJobUntilDone = async (
+    jobId: string,
+    label: string
+  ): Promise<{ ok: boolean; job?: BackgroundJobRecord; error?: string }> => {
+    for (let i = 0; i < 120; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        if (!res.ok) continue;
+        const data = (await res.json()) as { job?: BackgroundJobRecord };
+        const job = data.job;
+        if (!job) continue;
+        setFeedback(
+          `${label}: ${job.currentStage} (${job.progressPercent}% · ${job.processedItems}/${job.totalItems || 1})`
+        );
+        if (job.status === 'SUCCEEDED') {
+          return { ok: true, job };
+        }
+        if (job.status === 'FAILED' || job.status === 'CANCELLED') {
+          return { ok: false, job, error: job.errorMessage || `Job ${job.status.toLowerCase()}.` };
+        }
+      } catch {
+        // transient polling error
+      }
+    }
+    return { ok: false, error: 'Background job is still running in PostgreSQL queue; check Recent Jobs below.' };
   };
 
   const handleRetrySource = async (sourceId: SourceId) => {
@@ -165,6 +211,16 @@ export function AdminConsole({
       const data = await res.json();
       if (!res.ok) {
         setFeedback(`Retry failed: ${data.error || res.statusText}`);
+      } else if ((res.status === 202 || data.queued) && data.job?.id) {
+        setFeedback(`Queued durable retry for ${sourceId}...`);
+        const settled = await pollJobUntilDone(data.job.id, `Retry ${sourceId}`);
+        setFeedback(
+          settled.ok
+            ? settled.job?.resultSummary || `Source ${sourceId} rescanned successfully.`
+            : `Retry failed: ${settled.error}`
+        );
+        await onRefreshData();
+        await loadLogsAndDateData(effectiveDate);
       } else {
         setFeedback(`Source ${sourceId} rescanned successfully.`);
         await onRefreshData();
@@ -189,6 +245,16 @@ export function AdminConsole({
       const data = await res.json();
       if (!res.ok) {
         setFeedback(`Results check failed: ${data.error || res.statusText}`);
+      } else if ((res.status === 202 || data.queued) && data.job?.id) {
+        setFeedback('Queued independent results verification job...');
+        const settled = await pollJobUntilDone(data.job.id, 'Results verification');
+        setFeedback(
+          settled.ok
+            ? settled.job?.resultSummary || 'Results verification completed.'
+            : `Results check failed: ${settled.error}`
+        );
+        await onRefreshData();
+        await loadLogsAndDateData(effectiveDate);
       } else {
         setFeedback(
           `Results verification complete: ${data.checked} checked, ${data.settled} settled, ${data.unconfirmed} unconfirmed, ${data.stillPending} still pending.`
@@ -240,6 +306,16 @@ export function AdminConsole({
       const data = await res.json();
       if (!res.ok) {
         setFeedback(`SportyBet action failed: ${data.error || data.message || res.statusText}`);
+      } else if ((res.status === 202 || data.queued) && data.job?.id) {
+        setFeedback(`Queued SportyBet job (${data.job.jobType})...`);
+        const settled = await pollJobUntilDone(data.job.id, 'SportyBet Desk');
+        setFeedback(
+          settled.ok
+            ? settled.job?.resultSummary || 'SportyBet desk job completed.'
+            : `SportyBet action failed: ${settled.error}`
+        );
+        await loadLogsAndDateData(effectiveDate);
+        await onRefreshData();
       } else {
         setFeedback(data.message || 'SportyBet desk operation completed.');
         await loadLogsAndDateData(effectiveDate);
@@ -267,6 +343,7 @@ export function AdminConsole({
     return datePredictions.filter((p) => {
       if (analysisFilter === 'PUBLISHED' && p.decision !== 'PUBLISHED') return false;
       if (analysisFilter === 'RISKY' && p.decision !== 'RISKY') return false;
+      if (analysisFilter === 'SOURCE_ONLY' && p.decision !== 'SOURCE_ONLY') return false;
       if (analysisFilter === 'REJECTED' && p.decision !== 'REJECTED') return false;
       if (
         analysisFilter === 'OVERRIDES' &&
@@ -379,10 +456,10 @@ export function AdminConsole({
           ))}
         </div>
 
-        {adminPasscodeRequired && (
+        {passcodeRequired && (
           <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-3">
             <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Admin Passcode (required for mutations):
+              Admin Passcode (required for protected logs &amp; mutations):
               <input
                 type="password"
                 value={adminPasscode}
@@ -394,6 +471,13 @@ export function AdminConsole({
                 className="ml-2 w-56 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-800"
               />
             </label>
+            <button
+              type="button"
+              onClick={() => void loadLogsAndDateData(effectiveDate)}
+              className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
+            >
+              Apply &amp; Reload Logs
+            </button>
           </div>
         )}
 
@@ -465,9 +549,9 @@ export function AdminConsole({
                           <dd className="text-right font-mono tabular-nums">
                             {cov.sectionsScanned}/{cov.sectionsDiscovered}
                           </dd>
-                          <dt className="text-slate-500">Failed / Restricted:</dt>
+                          <dt className="text-slate-500">Failed / Restricted / Unscanned:</dt>
                           <dd className="text-right font-mono tabular-nums">
-                            {cov.sectionsFailed} / {cov.sectionsRestricted}
+                            {cov.sectionsFailed} / {cov.sectionsRestricted} / {cov.sectionsUnscanned ?? 0}
                           </dd>
                           <dt className="text-slate-500">Raw / Unique:</dt>
                           <dd className="text-right font-mono tabular-nums">
@@ -508,9 +592,17 @@ export function AdminConsole({
               </h2>
               <div className="space-y-4 text-sm">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-600 dark:text-slate-300">Daily Cron (Africa/Lagos)</span>
+                  <span className="text-slate-600 dark:text-slate-300">Scheduler Authority</span>
                   <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
-                    {status.schedulerCron} (07:00 WAT)
+                    {status.schedulerAuthority === 'external'
+                      ? 'External Trigger (Production Safe)'
+                      : 'In-Process Node Cron'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600 dark:text-slate-300">Daily Scan / Nightly Results</span>
+                  <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                    {status.schedulerCron} (07:00 WAT) · 23:00 WAT
                   </span>
                 </div>
                 <label className="flex items-center justify-between cursor-pointer">
@@ -577,6 +669,60 @@ export function AdminConsole({
               </div>
             </section>
           </div>
+
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Durable Background Job Queue (PostgreSQL)
+              </h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-100 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">Job ID</th>
+                    <th className="px-3 py-2.5 font-medium">Type</th>
+                    <th className="px-3 py-2.5 font-medium">Date</th>
+                    <th className="px-3 py-2.5 font-medium">Status</th>
+                    <th className="px-3 py-2.5 font-medium">Stage / Progress</th>
+                    <th className="px-3 py-2.5 font-medium text-right">Attempt</th>
+                    <th className="px-4 py-2.5 font-medium">Result / Error</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(status.recentJobs ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                        No background jobs queued yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    (status.recentJobs ?? []).map((job) => (
+                      <tr key={job.id}>
+                        <td className="px-4 py-2.5 font-mono">{job.id}</td>
+                        <td className="px-3 py-2.5 font-mono">{job.jobType}</td>
+                        <td className="px-3 py-2.5 font-mono">{job.dateKey}</td>
+                        <td className="px-3 py-2.5 font-semibold">{job.status}</td>
+                        <td className="px-3 py-2.5 font-mono">
+                          {job.currentStage} ({job.progressPercent}%)
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                          {job.attempt}/{job.maxAttempts}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
+                          {job.errorMessage ? (
+                            <span className="text-rose-700 dark:text-rose-400">{job.errorMessage}</span>
+                          ) : (
+                            job.resultSummary || '—'
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
             <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
@@ -833,6 +979,7 @@ export function AdminConsole({
                   { id: 'ALL', label: `All (${datePredictions.length})` },
                   { id: 'PUBLISHED', label: `Published (${datePredictions.filter((p) => p.decision === 'PUBLISHED').length})` },
                   { id: 'RISKY', label: `High Risk (${datePredictions.filter((p) => p.decision === 'RISKY').length})` },
+                  { id: 'SOURCE_ONLY', label: `Source Only (${datePredictions.filter((p) => p.decision === 'SOURCE_ONLY').length})` },
                   { id: 'REJECTED', label: `Rejected (${datePredictions.filter((p) => p.decision === 'REJECTED').length})` },
                   {
                     id: 'OVERRIDES',
@@ -1014,17 +1161,27 @@ export function AdminConsole({
                   SportyBet Betting Desk Controls &amp; Verification ({sbDesk?.dateKey ?? effectiveDate})
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Generate or regenerate slips with full version retention, refresh live SportyBet odds, configure Max Odds cap, and verify booking codes.
+                  Verify candidates against SportyBet Nigeria, approve picks on the SportyBet Desk tab, build approved slips with version retention, refresh live odds, and verify booking codes.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
                   disabled={sbBusy !== null}
+                  onClick={() =>
+                    handleSportyBetAction('verify-cands', '/api/sportybet/verify-candidates', {})
+                  }
+                  className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {sbBusy === 'verify-cands' ? 'Verifying...' : '1. Verify Candidates'}
+                </button>
+                <button
+                  type="button"
+                  disabled={sbBusy !== null}
                   onClick={() => handleSportyBetAction('gen-all', '/api/sportybet/generate', {})}
                   className="rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {sbBusy === 'gen-all' ? 'Generating All 5...' : 'Generate All 5 Slips'}
+                  {sbBusy === 'gen-all' ? 'Building Approved Slips...' : '2. Build Approved Slips'}
                 </button>
                 <button
                   type="button"
@@ -1046,10 +1203,10 @@ export function AdminConsole({
                   {(
                     [
                       { id: 'BEST_SELECTIONS', label: 'Best Selections' },
-                      { id: 'TWO_ODDS', label: '2 Odds' },
-                      { id: 'THREE_TO_SEVEN_ODDS', label: '3–7 Odds' },
-                      { id: 'TEN_ODDS', label: '10 Odds' },
-                      { id: 'MAXIMUM_ODDS', label: 'Maximum Odds' },
+                      { id: 'TWO_ODDS', label: 'Top 2 Strong Picks' },
+                      { id: 'THREE_TO_SEVEN_ODDS', label: 'Up to 7 Strong Picks' },
+                      { id: 'TEN_ODDS', label: 'Extended Strong Picks' },
+                      { id: 'MAXIMUM_ODDS', label: 'Extended Strong Accumulator' },
                     ] as Array<{ id: SlipCategory; label: string }>
                   ).map((c) => (
                     <button

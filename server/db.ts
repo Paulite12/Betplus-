@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type {
   AnalyzedPrediction,
   BookingCodeStatus,
@@ -11,13 +8,16 @@ import type {
   PredictionStatus,
   RawPrediction,
   ResultVerificationLog,
+  ScanDiagnosticsReport,
   ScanLogEntry,
   SlipCategory,
   SourceCoverageReport,
+  SportyBetApprovalStatus,
   SportyBetAvailabilityStatus,
   SportyBetCategoryPerformanceRow,
   SportyBetHistoryResponse,
   SportyBetRequestLog,
+  SportyBetSelectionApproval,
   SportyBetSlip,
   SportyBetSlipSelection,
   SportyBetVerificationRecord,
@@ -30,389 +30,79 @@ import {
   normalizeConfidenceTier,
 } from './logic/marketMath';
 import { SPORTYBET_CATEGORY_META, settleSlipFromPredictions } from './sportybet/slipBuilder';
+import { isFinalPredictionStatus } from './engine/resultStatus';
+import { buildScanDiagnostics } from './engine/scanDiagnostics';
+import { ensureDurableJobsSchema } from './jobs/jobQueue';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+import { isPostgresConfigured, postgresDb as db } from './postgresDb';
+
+export const ACTIVE_MODEL_VERSION = 'v2.4.0-durable-multi-sport';
+
+let dbInitPromise: Promise<void> | null = null;
+
+export async function initDatabase(): Promise<void> {
+  if (!isPostgresConfigured()) return;
+  if (dbInitPromise) return dbInitPromise;
+  dbInitPromise = (async () => {
+    await ensureDurableJobsSchema();
+    const seedModelStmt = db.prepare(`
+      INSERT OR IGNORE INTO model_versions (version, created_at, description, calibration_notes, parameters_json)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    await seedModelStmt.run(
+      ACTIVE_MODEL_VERSION,
+      new Date().toISOString(),
+      'Durable multi-sport quantitative evidence engine: strict team-identity canonicalization, source-only labelling for unsupported markets, PostgreSQL background jobs, single scheduling authority, and user-approved SportyBet slip generation.',
+      'Classifies original markets using independently sourced statistical completeness, form/rating depth, market realism, expected value, and conflict checks; unsupported markets stay source-only.',
+      JSON.stringify({
+        minSampleForCalibration: 30,
+        classificationTiers: ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'SOURCE ONLY', 'REJECTED'],
+        sportybetEligibleTiers: ['VERY STRONG', 'STRONG', 'MODERATE'],
+        scheduleCron: '0 7 * * *',
+        resultsReviewCron: '0 23 * * *',
+        timezone: 'Africa/Lagos',
+      })
+    );
+  })().catch((err) => {
+    dbInitPromise = null;
+    throw err;
+  });
+  return dbInitPromise;
 }
 
-const DB_PATH = path.join(DATA_DIR, 'predictions.db');
-const db = new DatabaseSync(DB_PATH);
-
-function safeJsonParse<T>(raw: unknown, fallback: T): T {
-  try {
-    if (typeof raw !== 'string' || !raw.trim()) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-db.exec(`
-  PRAGMA journal_mode = DELETE;
-  PRAGMA synchronous = FULL;
-  PRAGMA busy_timeout = 5000;
-  PRAGMA foreign_keys = ON;
-
-  CREATE TABLE IF NOT EXISTS daily_reports (
-    date_key TEXT PRIMARY KEY,
-    display_date TEXT NOT NULL,
-    published_at TEXT NOT NULL,
-    status TEXT NOT NULL,
-    model_version TEXT NOT NULL,
-    total_websites_scanned INTEGER NOT NULL,
-    total_sections_discovered INTEGER NOT NULL,
-    total_sections_scanned INTEGER NOT NULL,
-    total_raw_collected INTEGER NOT NULL,
-    total_unique_fixtures INTEGER NOT NULL,
-    total_published INTEGER NOT NULL,
-    total_risky INTEGER NOT NULL DEFAULT 0,
-    total_rejected INTEGER NOT NULL,
-    sports_covered_json TEXT NOT NULL,
-    coverage_reports_json TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS raw_predictions (
-    id TEXT PRIMARY KEY,
-    date_key TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    source_name TEXT NOT NULL,
-    section_url TEXT NOT NULL,
-    section_name TEXT NOT NULL,
-    sport TEXT NOT NULL,
-    competition TEXT NOT NULL,
-    fixture TEXT NOT NULL,
-    home_team TEXT NOT NULL,
-    away_team TEXT NOT NULL,
-    start_time TEXT NOT NULL,
-    market TEXT NOT NULL,
-    selection TEXT NOT NULL,
-    odds REAL,
-    source_confidence TEXT,
-    source_win_prob REAL,
-    extra_context_json TEXT NOT NULL,
-    collected_at TEXT NOT NULL,
-    is_duplicate INTEGER NOT NULL DEFAULT 0,
-    duplicate_of_id TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_raw_date ON raw_predictions(date_key);
-
-  CREATE TABLE IF NOT EXISTS analyzed_predictions (
-    id TEXT PRIMARY KEY,
-    date_key TEXT NOT NULL,
-    fixture_key TEXT NOT NULL,
-    sport TEXT NOT NULL,
-    competition TEXT NOT NULL,
-    fixture TEXT NOT NULL,
-    home_team TEXT NOT NULL,
-    away_team TEXT NOT NULL,
-    start_time TEXT NOT NULL,
-    market TEXT NOT NULL,
-    our_selection TEXT NOT NULL,
-    source_ids_json TEXT NOT NULL,
-    source_names_json TEXT NOT NULL,
-    source_attributions_json TEXT NOT NULL,
-    odds REAL,
-    implied_probability REAL,
-    estimated_probability REAL NOT NULL,
-    expected_value REAL,
-    value_classification TEXT NOT NULL,
-    confidence TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    decision_reason TEXT NOT NULL,
-    supporting_evidence_json TEXT NOT NULL,
-    risk_factors_json TEXT NOT NULL,
-    analytical_explanation TEXT NOT NULL,
-    main_risk_warning TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'PENDING',
-    actual_score TEXT,
-    settled_at TEXT,
-    settlement_notes TEXT,
-    model_version TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 1,
-    is_latest_revision INTEGER NOT NULL DEFAULT 1,
-    UNIQUE(date_key, fixture_key, market, our_selection, revision)
-  );
-  CREATE INDEX IF NOT EXISTS idx_analyzed_date ON analyzed_predictions(date_key);
-  CREATE INDEX IF NOT EXISTS idx_analyzed_status ON analyzed_predictions(status);
-
-  CREATE TABLE IF NOT EXISTS scan_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT NOT NULL,
-    date_key TEXT NOT NULL,
-    trigger_type TEXT NOT NULL,
-    status TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    summary TEXT NOT NULL,
-    details_json TEXT NOT NULL,
-    error_message TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_scan_logs_started ON scan_logs(started_at DESC);
-
-  CREATE TABLE IF NOT EXISTS result_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    prediction_id TEXT NOT NULL,
-    date_key TEXT NOT NULL,
-    fixture TEXT NOT NULL,
-    checked_at TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    outcome_status TEXT NOT NULL,
-    actual_score TEXT,
-    notes TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_result_logs_checked ON result_logs(checked_at DESC);
-
-  CREATE TABLE IF NOT EXISTS model_versions (
-    version TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL,
-    description TEXT NOT NULL,
-    calibration_notes TEXT NOT NULL,
-    parameters_json TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS source_fingerprints (
-    source_id TEXT PRIMARY KEY,
-    fingerprint TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS system_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sportybet_verifications (
-    id TEXT PRIMARY KEY,
-    date_key TEXT NOT NULL,
-    prediction_id TEXT NOT NULL,
-    fixture TEXT NOT NULL,
-    sport TEXT NOT NULL,
-    competition TEXT NOT NULL,
-    start_time TEXT NOT NULL,
-    market TEXT NOT NULL,
-    selection TEXT NOT NULL,
-    source_odds REAL,
-    sportybet_event_id TEXT,
-    sportybet_home_team TEXT,
-    sportybet_away_team TEXT,
-    sportybet_start_time TEXT,
-    sportybet_market_id TEXT,
-    sportybet_market_desc TEXT,
-    sportybet_specifier TEXT,
-    sportybet_outcome_id TEXT,
-    sportybet_outcome_desc TEXT,
-    sportybet_odds REAL,
-    odds_delta_percent REAL,
-    availability_status TEXT NOT NULL,
-    notes TEXT NOT NULL,
-    verified_at TEXT NOT NULL,
-    UNIQUE(date_key, prediction_id)
-  );
-  CREATE INDEX IF NOT EXISTS idx_sb_verif_date ON sportybet_verifications(date_key);
-
-  CREATE TABLE IF NOT EXISTS sportybet_slips (
-    id TEXT PRIMARY KEY,
-    date_key TEXT NOT NULL,
-    display_date TEXT NOT NULL,
-    category TEXT NOT NULL,
-    category_label TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    is_active INTEGER NOT NULL DEFAULT 1,
-    status TEXT NOT NULL,
-    target_range_label TEXT NOT NULL,
-    combined_odds REAL NOT NULL,
-    estimated_probability REAL NOT NULL,
-    is_correlated INTEGER NOT NULL DEFAULT 0,
-    correlation_notes TEXT NOT NULL,
-    risk_level TEXT NOT NULL,
-    risk_summary TEXT NOT NULL,
-    explanation TEXT NOT NULL,
-    closest_alternative INTEGER NOT NULL DEFAULT 0,
-    selections_json TEXT NOT NULL,
-    booking_code TEXT,
-    share_url TEXT,
-    booking_code_status TEXT NOT NULL,
-    booking_code_verified_at TEXT,
-    booking_code_error TEXT,
-    settlement_status TEXT NOT NULL DEFAULT 'PENDING',
-    settled_at TEXT,
-    last_verified_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    UNIQUE(date_key, category, version)
-  );
-  CREATE INDEX IF NOT EXISTS idx_sb_slips_date ON sportybet_slips(date_key, category);
-
-  CREATE TABLE IF NOT EXISTS sportybet_request_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date_key TEXT NOT NULL,
-    operation TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    status TEXT NOT NULL,
-    http_status INTEGER,
-    biz_code INTEGER,
-    message TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_sb_req_logs ON sportybet_request_logs(id DESC);
-`);
-
-function ensureColumn(table: string, column: string, colDef: string): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${colDef};`);
-  }
-}
-
-ensureColumn('daily_reports', 'regression_alerts_json', "TEXT NOT NULL DEFAULT '[]'");
-ensureColumn('analyzed_predictions', 'source_agreement', "TEXT NOT NULL DEFAULT 'AGREE_ALL'");
-ensureColumn('analyzed_predictions', 'methodology', "TEXT NOT NULL DEFAULT ''");
-ensureColumn('analyzed_predictions', 'alternative_markets_json', "TEXT NOT NULL DEFAULT '[]'");
-ensureColumn('analyzed_predictions', 'external_signals_json', "TEXT NOT NULL DEFAULT '[]'");
-ensureColumn('analyzed_predictions', 'revision', 'INTEGER NOT NULL DEFAULT 1');
-ensureColumn('analyzed_predictions', 'is_latest_revision', 'INTEGER NOT NULL DEFAULT 1');
-ensureColumn('sportybet_verifications', 'match_confidence', 'REAL');
-ensureColumn('sportybet_verifications', 'match_details', 'TEXT');
-ensureColumn('sportybet_slips', 'effective_settled_odds', 'REAL');
-ensureColumn('sportybet_slips', 'settled_leg_count', 'INTEGER NOT NULL DEFAULT 0');
-ensureColumn('sportybet_slips', 'pending_leg_count', 'INTEGER NOT NULL DEFAULT 0');
-
-// One-time safe migration so existing analyzed_predictions tables support immutable versioned revisions
-(() => {
-  const schemaRow = db
-    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'analyzed_predictions'")
-    .get() as { sql?: string } | undefined;
-  if (schemaRow?.sql && !schemaRow.sql.includes('our_selection, revision')) {
-    db.exec('BEGIN');
-    try {
-      db.exec('ALTER TABLE analyzed_predictions RENAME TO analyzed_predictions_legacy;');
-      db.exec(`
-        CREATE TABLE analyzed_predictions (
-          id TEXT PRIMARY KEY,
-          date_key TEXT NOT NULL,
-          fixture_key TEXT NOT NULL,
-          sport TEXT NOT NULL,
-          competition TEXT NOT NULL,
-          fixture TEXT NOT NULL,
-          home_team TEXT NOT NULL,
-          away_team TEXT NOT NULL,
-          start_time TEXT NOT NULL,
-          market TEXT NOT NULL,
-          our_selection TEXT NOT NULL,
-          source_ids_json TEXT NOT NULL,
-          source_names_json TEXT NOT NULL,
-          source_attributions_json TEXT NOT NULL,
-          odds REAL,
-          implied_probability REAL,
-          estimated_probability REAL NOT NULL,
-          expected_value REAL,
-          value_classification TEXT NOT NULL,
-          confidence TEXT NOT NULL,
-          decision TEXT NOT NULL,
-          decision_reason TEXT NOT NULL,
-          supporting_evidence_json TEXT NOT NULL,
-          risk_factors_json TEXT NOT NULL,
-          analytical_explanation TEXT NOT NULL,
-          main_risk_warning TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'PENDING',
-          actual_score TEXT,
-          settled_at TEXT,
-          settlement_notes TEXT,
-          model_version TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          source_agreement TEXT NOT NULL DEFAULT 'AGREE_ALL',
-          methodology TEXT NOT NULL DEFAULT '',
-          alternative_markets_json TEXT NOT NULL DEFAULT '[]',
-          external_signals_json TEXT NOT NULL DEFAULT '[]',
-          revision INTEGER NOT NULL DEFAULT 1,
-          is_latest_revision INTEGER NOT NULL DEFAULT 1,
-          UNIQUE(date_key, fixture_key, market, our_selection, revision)
-        );
-        INSERT INTO analyzed_predictions (
-          id, date_key, fixture_key, sport, competition, fixture, home_team, away_team, start_time,
-          market, our_selection, source_ids_json, source_names_json, source_attributions_json,
-          odds, implied_probability, estimated_probability, expected_value, value_classification,
-          confidence, decision, decision_reason, supporting_evidence_json, risk_factors_json,
-          analytical_explanation, main_risk_warning, status, actual_score, settled_at, settlement_notes,
-          model_version, created_at, source_agreement, methodology, alternative_markets_json,
-          external_signals_json, revision, is_latest_revision
-        )
-        SELECT
-          id, date_key, fixture_key, sport, competition, fixture, home_team, away_team, start_time,
-          market, our_selection, source_ids_json, source_names_json, source_attributions_json,
-          odds, implied_probability, estimated_probability, expected_value, value_classification,
-          confidence, decision, decision_reason, supporting_evidence_json, risk_factors_json,
-          analytical_explanation, main_risk_warning, status, actual_score, settled_at, settlement_notes,
-          model_version, created_at, source_agreement, methodology, alternative_markets_json,
-          external_signals_json, COALESCE(revision, 1), COALESCE(is_latest_revision, 1)
-        FROM analyzed_predictions_legacy;
-        DROP TABLE analyzed_predictions_legacy;
-        CREATE INDEX IF NOT EXISTS idx_analyzed_date ON analyzed_predictions(date_key);
-        CREATE INDEX IF NOT EXISTS idx_analyzed_status ON analyzed_predictions(status);
-      `);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-})();
-
-export const ACTIVE_MODEL_VERSION = 'v2.3.0-quant-multisport';
-
-const seedModelStmt = db.prepare(`
-  INSERT OR IGNORE INTO model_versions (version, created_at, description, calibration_notes, parameters_json)
-  VALUES (?, ?, ?, ?, ?)
-`);
-seedModelStmt.run(
-  ACTIVE_MODEL_VERSION,
-  new Date().toISOString(),
-  'Full multi-sport 5-tier quant + Gemini research engine covering Football, Basketball, Ice Hockey, Tennis, Handball, Volleyball & additional SportyBet-supported markets.',
-  'Classifies every sport using dedicated quantitative models (Dixon-Coles, Basketball Normal spread/totals, Tennis Best-of-3 Elo + Set Betting, Hockey Poisson + OT, Handball & Volleyball models) without rigid cutoffs or website-confidence copying.',
-  JSON.stringify({
-    minSampleForCalibration: 30,
-    classificationTiers: ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'REJECTED'],
-    sportybetEligibleTiers: ['VERY STRONG'],
-    scheduleCron: '0 7 * * *',
-    timezone: 'Africa/Lagos',
-  })
-);
-
-export function getSetting(key: string, defaultValue: string): string {
-  const row = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as
+export async function getSetting(key: string, defaultValue: string): Promise<string> {
+  const row = await db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as
     | { value: string }
     | undefined;
   return row ? row.value : defaultValue;
 }
 
-export function setSetting(key: string, value: string): void {
-  db.prepare(
+export async function setSetting(key: string, value: string): Promise<void> {
+  await db.prepare(
     `INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   ).run(key, value, new Date().toISOString());
 }
 
-export function getSourceFingerprint(sourceId: string): string | null {
-  const row = db
+export async function getSourceFingerprint(sourceId: string): Promise<string | null> {
+  const row = await db
     .prepare('SELECT fingerprint FROM source_fingerprints WHERE source_id = ?')
     .get(sourceId) as { fingerprint: string } | undefined;
   return row?.fingerprint ?? null;
 }
 
-export function saveSourceFingerprint(sourceId: string, fingerprint: string): void {
-  db.prepare(
+export async function saveSourceFingerprint(sourceId: string, fingerprint: string): Promise<void> {
+  await db.prepare(
     `INSERT INTO source_fingerprints (source_id, fingerprint, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(source_id) DO UPDATE SET fingerprint = excluded.fingerprint, updated_at = excluded.updated_at`
   ).run(sourceId, fingerprint, new Date().toISOString());
 }
 
-export function insertScanLog(entry: Omit<ScanLogEntry, 'id'>): number {
-  const res = db
+export async function insertScanLog(entry: Omit<ScanLogEntry, 'id'>): Promise<number> {
+  const res = await db
     .prepare(
       `INSERT INTO scan_logs (run_id, date_key, trigger_type, status, started_at, finished_at, summary, details_json, error_message)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
     )
     .run(
       entry.runId,
@@ -428,7 +118,7 @@ export function insertScanLog(entry: Omit<ScanLogEntry, 'id'>): number {
   return Number(res.lastInsertRowid);
 }
 
-export function updateScanLog(
+export async function updateScanLog(
   id: number,
   updates: {
     status: ScanLogEntry['status'];
@@ -437,8 +127,8 @@ export function updateScanLog(
     details: Record<string, unknown>;
     errorMessage: string | null;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     `UPDATE scan_logs SET status = ?, finished_at = ?, summary = ?, details_json = ?, error_message = ? WHERE id = ?`
   ).run(
     updates.status,
@@ -450,8 +140,8 @@ export function updateScanLog(
   );
 }
 
-export function getRecentScanLogs(limit: number = 40): ScanLogEntry[] {
-  const rows = db
+export async function getRecentScanLogs(limit: number = 40): Promise<ScanLogEntry[]> {
+  const rows = await db
     .prepare('SELECT * FROM scan_logs ORDER BY id DESC LIMIT ?')
     .all(limit) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
@@ -468,8 +158,8 @@ export function getRecentScanLogs(limit: number = 40): ScanLogEntry[] {
   }));
 }
 
-export function getLastSuccessfulScanTime(): string | null {
-  const row = db
+export async function getLastSuccessfulScanTime(): Promise<string | null> {
+  const row = await db
     .prepare(
       `SELECT finished_at FROM scan_logs WHERE status IN ('COMPLETE', 'PARTIAL') AND trigger_type != 'RESULTS_CHECK' ORDER BY id DESC LIMIT 1`
     )
@@ -477,17 +167,16 @@ export function getLastSuccessfulScanTime(): string | null {
   return row?.finished_at ?? null;
 }
 
-export function saveDailySnapshot(params: {
+export async function saveDailySnapshot(params: {
   report: DailyReport;
   rawPredictions: RawPrediction[];
   analyzedPredictions: AnalyzedPrediction[];
-}): void {
+}): Promise<void> {
   const { report, rawPredictions, analyzedPredictions } = params;
 
-  db.exec('BEGIN');
-  try {
+  await db.transaction(async () => {
     // Save/update daily report for this specific dateKey without ever touching other dates
-    db.prepare(
+    await db.prepare(
       `INSERT INTO daily_reports (
         date_key, display_date, published_at, status, model_version,
         total_websites_scanned, total_sections_discovered, total_sections_scanned,
@@ -539,7 +228,7 @@ export function saveDailySnapshot(params: {
     );
 
     for (const raw of rawPredictions) {
-      insertRaw.run(
+      await insertRaw.run(
         raw.id,
         raw.dateKey,
         raw.sourceId,
@@ -593,7 +282,7 @@ export function saveDailySnapshot(params: {
     const nowMinutesLagos = getLagosTimeMinutes();
 
     for (const pred of analyzedPredictions) {
-      const existingRows = findExistingStmt.all(
+      const existingRows = await findExistingStmt.all(
         pred.dateKey,
         pred.fixtureKey,
         pred.market,
@@ -624,10 +313,10 @@ export function saveDailySnapshot(params: {
         }
         targetRevision = Number(latest.revision) + 1;
         targetId = `${pred.id}_r${targetRevision}`;
-        markNonLatestStmt.run(pred.dateKey, pred.fixtureKey, pred.market, pred.ourSelection);
+        await markNonLatestStmt.run(pred.dateKey, pred.fixtureKey, pred.market, pred.ourSelection);
       }
 
-      insertAnalyzed.run(
+      await insertAnalyzed.run(
         targetId,
         pred.dateKey,
         pred.fixtureKey,
@@ -669,7 +358,7 @@ export function saveDailySnapshot(params: {
       );
     }
 
-    const counts = db
+    const counts = await db
       .prepare(
         `SELECT
           SUM(CASE WHEN decision = 'PUBLISHED' THEN 1 ELSE 0 END) AS pub,
@@ -679,31 +368,29 @@ export function saveDailySnapshot(params: {
       )
       .get(report.dateKey) as { pub: number | null; risky: number | null; rej: number | null };
 
-    db.prepare(
+    await db.prepare(
       `UPDATE daily_reports SET total_published = ?, total_risky = ?, total_rejected = ? WHERE date_key = ?`
     ).run(counts.pub ?? 0, counts.risky ?? 0, counts.rej ?? 0, report.dateKey);
 
-    db.exec('COMMIT');
-    checkpointWal();
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
+  await checkpointWal();
 }
 
-export function checkpointWal(): void {
-  try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-  } catch {
-    // ignore if another connection holds a lock
-  }
+export async function checkpointWal(): Promise<void> {
+  // PostgreSQL manages WAL checkpoints automatically; there is no per-request checkpoint.
 }
 
-export function getDailyReport(dateKey: string): DailyReport | null {
-  const row = db
+export async function getDailyReport(dateKey: string): Promise<DailyReport | null> {
+  const row = await db
     .prepare('SELECT * FROM daily_reports WHERE date_key = ?')
     .get(dateKey) as Record<string, unknown> | undefined;
   if (!row) return null;
+  const sourceOnlyRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM analyzed_predictions
+       WHERE date_key = ? AND is_latest_revision = 1 AND decision = 'SOURCE_ONLY'`
+    )
+    .get(dateKey) as { cnt?: number | string } | undefined;
   return {
     dateKey: String(row.date_key),
     displayDate: String(row.display_date),
@@ -718,13 +405,14 @@ export function getDailyReport(dateKey: string): DailyReport | null {
     totalPublished: Number(row.total_published),
     totalRisky: Number(row.total_risky ?? 0),
     totalRejected: Number(row.total_rejected),
+    totalSourceOnly: Number(sourceOnlyRow?.cnt ?? 0),
     sportsCovered: JSON.parse(String(row.sports_covered_json || '[]')),
     coverageReports: JSON.parse(String(row.coverage_reports_json || '[]')) as SourceCoverageReport[],
     regressionAlerts: JSON.parse(String(row.regression_alerts_json || '[]')) as string[],
   };
 }
 
-export function listArchiveDates(): Array<{
+export async function listArchiveDates(): Promise<Array<{
   dateKey: string;
   displayDate: string;
   publishedAt: string;
@@ -732,11 +420,22 @@ export function listArchiveDates(): Array<{
   totalPublished: number;
   totalRisky: number;
   totalRejected: number;
+  totalSourceOnly: number;
   sportsCovered: string[];
-}> {
-  const rows = db
+}>> {
+  const rows = await db
     .prepare(
-      'SELECT date_key, display_date, published_at, status, total_published, total_risky, total_rejected, sports_covered_json FROM daily_reports ORDER BY date_key DESC'
+      `SELECT dr.date_key, dr.display_date, dr.published_at, dr.status,
+              dr.total_published, dr.total_risky, dr.total_rejected, dr.sports_covered_json,
+              COALESCE(so.source_only_count, 0) AS total_source_only
+       FROM daily_reports dr
+       LEFT JOIN (
+         SELECT date_key, COUNT(*) AS source_only_count
+         FROM analyzed_predictions
+         WHERE is_latest_revision = 1 AND decision = 'SOURCE_ONLY'
+         GROUP BY date_key
+       ) so ON so.date_key = dr.date_key
+       ORDER BY dr.date_key DESC`
     )
     .all() as Array<Record<string, unknown>>;
 
@@ -748,6 +447,7 @@ export function listArchiveDates(): Array<{
     totalPublished: Number(r.total_published),
     totalRisky: Number(r.total_risky ?? 0),
     totalRejected: Number(r.total_rejected),
+    totalSourceOnly: Number(r.total_source_only ?? 0),
     sportsCovered: JSON.parse(String(r.sports_covered_json || '[]')),
   }));
 }
@@ -799,19 +499,19 @@ function mapAnalyzedRow(r: Record<string, unknown>): AnalyzedPrediction {
   };
 }
 
-export function getAnalyzedPredictionsByDate(dateKey: string): AnalyzedPrediction[] {
-  const rows = db
+export async function getAnalyzedPredictionsByDate(dateKey: string): Promise<AnalyzedPrediction[]> {
+  const rows = await db
     .prepare(
       `SELECT * FROM analyzed_predictions WHERE date_key = ? AND is_latest_revision = 1 ORDER BY
-       CASE decision WHEN 'PUBLISHED' THEN 1 WHEN 'RISKY' THEN 2 ELSE 3 END,
+       CASE decision WHEN 'PUBLISHED' THEN 1 WHEN 'RISKY' THEN 2 WHEN 'SOURCE_ONLY' THEN 3 ELSE 4 END,
        estimated_probability DESC, start_time ASC`
     )
     .all(dateKey) as Array<Record<string, unknown>>;
   return rows.map(mapAnalyzedRow);
 }
 
-export function getRawPredictionsByDate(dateKey: string): RawPrediction[] {
-  const rows = db
+export async function getRawPredictionsByDate(dateKey: string): Promise<RawPrediction[]> {
+  const rows = await db
     .prepare('SELECT * FROM raw_predictions WHERE date_key = ? ORDER BY source_id, sport, start_time')
     .all(dateKey) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
@@ -840,27 +540,27 @@ export function getRawPredictionsByDate(dateKey: string): RawPrediction[] {
   }));
 }
 
-export function getPendingPredictionsForSettlement(dateKey?: string): AnalyzedPrediction[] {
+export async function getPendingPredictionsForSettlement(dateKey?: string): Promise<AnalyzedPrediction[]> {
   const sql = dateKey
     ? `SELECT * FROM analyzed_predictions WHERE decision IN ('PUBLISHED', 'RISKY') AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND date_key = ?`
     : `SELECT * FROM analyzed_predictions WHERE decision IN ('PUBLISHED', 'RISKY') AND status IN ('PENDING', 'RESULT UNCONFIRMED')`;
-  const rows = (dateKey ? db.prepare(sql).all(dateKey) : db.prepare(sql).all()) as Array<
+  const rows = (dateKey ? await db.prepare(sql).all(dateKey) : await db.prepare(sql).all()) as Array<
     Record<string, unknown>
   >;
   return rows.map(mapAnalyzedRow);
 }
 
-export function getPendingRejectedBenchmarkPredictions(dateKey?: string): AnalyzedPrediction[] {
+export async function getPendingRejectedBenchmarkPredictions(dateKey?: string): Promise<AnalyzedPrediction[]> {
   const sql = dateKey
     ? `SELECT * FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING' AND date_key = ?`
     : `SELECT * FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING'`;
-  const rows = (dateKey ? db.prepare(sql).all(dateKey) : db.prepare(sql).all()) as Array<
+  const rows = (dateKey ? await db.prepare(sql).all(dateKey) : await db.prepare(sql).all()) as Array<
     Record<string, unknown>
   >;
   return rows.map(mapAnalyzedRow);
 }
 
-export function settlePredictionRecord(params: {
+export async function settlePredictionRecord(params: {
   id: string;
   status: PredictionStatus;
   actualScore: string | null;
@@ -868,15 +568,24 @@ export function settlePredictionRecord(params: {
   provider: string;
   dateKey: string;
   fixture: string;
-}): void {
+}): Promise<void> {
   const now = new Date().toISOString();
-  db.prepare(
+  await db.prepare(
     `UPDATE analyzed_predictions
-     SET status = ?, actual_score = COALESCE(?, actual_score), settled_at = ?, settlement_notes = ?
+     SET status = ?, actual_score = COALESCE(?, actual_score),
+         settled_at = CASE WHEN ? = 1 THEN COALESCE(settled_at, ?) ELSE NULL END,
+         settlement_notes = ?
      WHERE id = ?`
-  ).run(params.status, params.actualScore, now, params.settlementNotes, params.id);
+  ).run(
+    params.status,
+    params.actualScore,
+    isFinalPredictionStatus(params.status) ? 1 : 0,
+    now,
+    params.settlementNotes,
+    params.id
+  );
 
-  db.prepare(
+  await db.prepare(
     `INSERT INTO result_logs (prediction_id, date_key, fixture, checked_at, provider, outcome_status, actual_score, notes)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
@@ -891,8 +600,8 @@ export function settlePredictionRecord(params: {
   );
 }
 
-export function getRecentResultLogs(limit: number = 50): ResultVerificationLog[] {
-  const rows = db
+export async function getRecentResultLogs(limit: number = 50): Promise<ResultVerificationLog[]> {
+  const rows = await db
     .prepare('SELECT * FROM result_logs ORDER BY id DESC LIMIT ?')
     .all(limit) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
@@ -908,8 +617,8 @@ export function getRecentResultLogs(limit: number = 50): ResultVerificationLog[]
   }));
 }
 
-export function getModelVersions(): ModelVersionInfo[] {
-  const rows = db
+export async function getModelVersions(): Promise<ModelVersionInfo[]> {
+  const rows = await db
     .prepare('SELECT * FROM model_versions ORDER BY created_at DESC')
     .all() as Array<Record<string, unknown>>;
   return rows.map((r) => ({
@@ -984,12 +693,15 @@ function buildBreakdown(
   return rows.sort((a, b) => b.total - a.total);
 }
 
-export function getPerformanceSummary(): PerformanceSummary {
-  const allRows = db
+export async function getPerformanceSummary(): Promise<PerformanceSummary> {
+  const allRows = await db
     .prepare(`SELECT * FROM analyzed_predictions WHERE is_latest_revision = 1 ORDER BY date_key DESC`)
     .all() as Array<Record<string, unknown>>;
   const allItems = allRows.map(mapAnalyzedRow);
-  const items = allItems.filter((x) => x.decision === 'PUBLISHED' || x.decision === 'RISKY');
+  // Headline performance reflects only selections eligible for the user's approved shortlist.
+  // HIGH RISK (RISKY) and REJECTED candidates remain visible in tier/admin views but do not
+  // inflate or dilute the recommended-pick win rate and ROI.
+  const items = allItems.filter((x) => x.decision === 'PUBLISHED');
 
   const won = items.filter((x) => x.status === 'WON').length;
   const lost = items.filter((x) => x.status === 'LOST').length;
@@ -1037,8 +749,8 @@ export function getPerformanceSummary(): PerformanceSummary {
   }
 
   // Evaluate model versions across all revisions (preserving historical originals!)
-  const allRevisionRows = db
-    .prepare(`SELECT * FROM analyzed_predictions WHERE decision IN ('PUBLISHED', 'RISKY') ORDER BY date_key DESC`)
+  const allRevisionRows = await db
+    .prepare(`SELECT * FROM analyzed_predictions WHERE decision = 'PUBLISHED' ORDER BY date_key DESC`)
     .all() as Array<Record<string, unknown>>;
   const allRevisionItems = allRevisionRows.map(mapAnalyzedRow);
 
@@ -1046,7 +758,7 @@ export function getPerformanceSummary(): PerformanceSummary {
   const byCompetition = buildBreakdown(items, (x) => [x.competition || 'General']);
   const bySource = buildBreakdown(items, (x) => x.sourceNames);
   const byMarket = buildBreakdown(items, (x) => [x.market]);
-  const tierOrder = ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'REJECTED'];
+  const tierOrder = ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'SOURCE ONLY', 'REJECTED'];
   const byConfidence = buildBreakdown(allItems, (x) => [normalizeConfidenceTier(x.confidence)]).sort(
     (a, b) => tierOrder.indexOf(a.key) - tierOrder.indexOf(b.key)
   );
@@ -1138,7 +850,7 @@ export function getPerformanceSummary(): PerformanceSummary {
           )
         : null;
 
-    const selected = fromWebsite.filter((x) => x.decision === 'PUBLISHED' || x.decision === 'RISKY');
+    const selected = fromWebsite.filter((x) => x.decision === 'PUBLISHED');
     const selSettled = selected.filter((x) => x.status === 'WON' || x.status === 'LOST');
     const selWon = selSettled.filter((x) => x.status === 'WON').length;
     const selWithOdds = selSettled.filter((x) => x.odds && x.odds > 1);
@@ -1260,8 +972,8 @@ export function getPerformanceSummary(): PerformanceSummary {
   };
 }
 
-export function getHistoricalCalibrationAdjustments(): Map<string, number> {
-  const rows = db
+export async function getHistoricalCalibrationAdjustments(): Promise<Map<string, number>> {
+  const rows = await db
     .prepare(
       `SELECT sport, market, status, estimated_probability FROM analyzed_predictions WHERE status IN ('WON', 'LOST')`
     )
@@ -1290,13 +1002,13 @@ export function getHistoricalCalibrationAdjustments(): Map<string, number> {
   return adjustments;
 }
 
-export function maybeRecordCalibrationSnapshot(): void {
-  const perf = getPerformanceSummary();
+export async function maybeRecordCalibrationSnapshot(): Promise<void> {
+  const perf = await getPerformanceSummary();
   if (!perf.learningInsights.sampleSizeSufficient) return;
   const settled = perf.overall.settledNonVoid;
   const versionId = `${ACTIVE_MODEL_VERSION}+cal-${settled}`;
   const notes = perf.learningInsights.recommendations.join(' ');
-  db.prepare(
+  await db.prepare(
     `INSERT OR IGNORE INTO model_versions (version, created_at, description, calibration_notes, parameters_json)
      VALUES (?, ?, ?, ?, ?)`
   ).run(
@@ -1319,7 +1031,7 @@ export function maybeRecordCalibrationSnapshot(): void {
 // SPORTYBET BETTING DESK STORAGE & SETTLEMENT
 // ============================================================
 
-export function insertSportyBetRequestLog(entry: {
+export async function insertSportyBetRequestLog(entry: {
   dateKey: string;
   operation: string;
   endpoint: string;
@@ -1327,8 +1039,8 @@ export function insertSportyBetRequestLog(entry: {
   httpStatus: number | null;
   bizCode: number | null;
   message: string;
-}): void {
-  db.prepare(
+}): Promise<void> {
+  await db.prepare(
     `INSERT INTO sportybet_request_logs (date_key, operation, endpoint, status, http_status, biz_code, message, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
@@ -1343,8 +1055,8 @@ export function insertSportyBetRequestLog(entry: {
   );
 }
 
-export function getRecentSportyBetRequestLogs(limit: number = 60): SportyBetRequestLog[] {
-  const rows = db
+export async function getRecentSportyBetRequestLogs(limit: number = 60): Promise<SportyBetRequestLog[]> {
+  const rows = await db
     .prepare('SELECT * FROM sportybet_request_logs ORDER BY id DESC LIMIT ?')
     .all(limit) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
@@ -1360,12 +1072,11 @@ export function getRecentSportyBetRequestLogs(limit: number = 60): SportyBetRequ
   }));
 }
 
-export function saveSportyBetVerifications(
+export async function saveSportyBetVerifications(
   dateKey: string,
   records: SportyBetVerificationRecord[]
-): void {
-  db.exec('BEGIN');
-  try {
+): Promise<void> {
+  await db.transaction(async () => {
     const stmt = db.prepare(
       `INSERT INTO sportybet_verifications (
         id, date_key, prediction_id, fixture, sport, competition, start_time, market, selection,
@@ -1394,7 +1105,7 @@ export function saveSportyBetVerifications(
     );
 
     for (const r of records) {
-      stmt.run(
+      await stmt.run(
         r.id,
         dateKey,
         r.predictionId,
@@ -1423,16 +1134,12 @@ export function saveSportyBetVerifications(
         r.verifiedAt
       );
     }
-    db.exec('COMMIT');
-    checkpointWal();
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
+  await checkpointWal();
 }
 
-export function getSportyBetVerificationsByDate(dateKey: string): SportyBetVerificationRecord[] {
-  const rows = db
+export async function getSportyBetVerificationsByDate(dateKey: string): Promise<SportyBetVerificationRecord[]> {
+  const rows = await db
     .prepare('SELECT * FROM sportybet_verifications WHERE date_key = ? ORDER BY availability_status, sport, start_time')
     .all(dateKey) as Array<Record<string, unknown>>;
 
@@ -1466,128 +1173,87 @@ export function getSportyBetVerificationsByDate(dateKey: string): SportyBetVerif
   }));
 }
 
-export interface SportyBetVerifiedTarget {
-  eventId: string;
-  marketId: string | null;
-  specifier: string | null;
-  outcomeId: string | null;
-  fixtureKey: string;
+export async function getSportyBetApprovalsByDate(
+  dateKey: string
+): Promise<Map<string, SportyBetSelectionApproval>> {
+  await ensureDurableJobsSchema();
+  const rows = (await db
+    .prepare('SELECT * FROM sportybet_approvals WHERE date_key = ?')
+    .all(dateKey)) as Array<Record<string, unknown>>;
+  const map = new Map<string, SportyBetSelectionApproval>();
+  for (const r of rows) {
+    const predictionId = String(r.prediction_id);
+    map.set(predictionId, {
+      dateKey: String(r.date_key),
+      predictionId,
+      approvalStatus: r.approval_status as SportyBetApprovalStatus,
+      note: r.note ? String(r.note) : null,
+      updatedAt: String(r.updated_at),
+    });
+  }
+  return map;
 }
 
-export function getSportyBetVerifiedEventLookup(dateKeys?: string[]): {
-  byPredictionId: Map<string, SportyBetVerifiedTarget>;
-  byFixture: Map<string, SportyBetVerifiedTarget>;
-} {
-  const byPredictionId = new Map<string, SportyBetVerifiedTarget>();
-  const byFixture = new Map<string, SportyBetVerifiedTarget>();
-
-  const verRows = (
-    dateKeys && dateKeys.length > 0
-      ? db
-          .prepare(
-            `SELECT date_key, prediction_id, fixture, sportybet_event_id, sportybet_market_id, sportybet_specifier, sportybet_outcome_id
-             FROM sportybet_verifications
-             WHERE sportybet_event_id IS NOT NULL AND date_key IN (${dateKeys.map(() => '?').join(',')})`
-          )
-          .all(...dateKeys)
-      : db
-          .prepare(
-            `SELECT date_key, prediction_id, fixture, sportybet_event_id, sportybet_market_id, sportybet_specifier, sportybet_outcome_id
-             FROM sportybet_verifications
-             WHERE sportybet_event_id IS NOT NULL`
-          )
-          .all()
-  ) as Array<Record<string, unknown>>;
-
-  for (const r of verRows) {
-    const eid = r.sportybet_event_id ? String(r.sportybet_event_id) : '';
-    if (!eid) continue;
-    const pid = String(r.prediction_id);
-    const fixKey = `${String(r.date_key)}::${String(r.fixture)}`;
-    const target: SportyBetVerifiedTarget = {
-      eventId: eid,
-      marketId: r.sportybet_market_id ? String(r.sportybet_market_id) : null,
-      specifier: r.sportybet_specifier ? String(r.sportybet_specifier) : null,
-      outcomeId: r.sportybet_outcome_id ? String(r.sportybet_outcome_id) : null,
-      fixtureKey: fixKey,
-    };
-    byPredictionId.set(pid, target);
-    if (!byFixture.has(fixKey)) {
-      byFixture.set(fixKey, target);
-    }
-  }
-
-  // Also include legs stored inside sportybet_slips (handles earlier revisions cleanly)
-  const slipRows = (
-    dateKeys && dateKeys.length > 0
-      ? db
-          .prepare(
-            `SELECT date_key, selections_json FROM sportybet_slips WHERE date_key IN (${dateKeys
-              .map(() => '?')
-              .join(',')})`
-          )
-          .all(...dateKeys)
-      : db.prepare('SELECT date_key, selections_json FROM sportybet_slips').all()
-  ) as Array<Record<string, unknown>>;
-
-  for (const r of slipRows) {
-    const dKey = String(r.date_key);
-    const sels = safeJsonParse<SportyBetSlipSelection[]>(r.selections_json, []);
-    for (const s of sels) {
-      if (!s.sportybetEventId) continue;
-      const fixKey = `${dKey}::${s.fixture}`;
-      const target: SportyBetVerifiedTarget = {
-        eventId: s.sportybetEventId,
-        marketId: s.sportybetMarketId ?? null,
-        specifier: s.sportybetSpecifier ?? null,
-        outcomeId: s.sportybetOutcomeId ?? null,
-        fixtureKey: fixKey,
-      };
-      if (!byPredictionId.has(s.predictionId)) {
-        byPredictionId.set(s.predictionId, target);
-      }
-      if (!byFixture.has(fixKey)) {
-        byFixture.set(fixKey, target);
-      }
-    }
-  }
-
-  return { byPredictionId, byFixture };
-}
-
-export function getSportyBetBookingCodesForDates(dateKeys?: string[]): Array<{
+export async function setSportyBetSelectionApproval(params: {
   dateKey: string;
-  bookingCode: string;
-  selections: SportyBetSlipSelection[];
-}> {
-  const rows = (
-    dateKeys && dateKeys.length > 0
-      ? db
-          .prepare(
-            `SELECT date_key, booking_code, selections_json FROM sportybet_slips
-             WHERE is_active = 1 AND booking_code IS NOT NULL AND booking_code != ''
-               AND booking_code_status IN ('VERIFIED', 'GENERATED')
-               AND date_key IN (${dateKeys.map(() => '?').join(',')})`
-          )
-          .all(...dateKeys)
-      : db
-          .prepare(
-            `SELECT date_key, booking_code, selections_json FROM sportybet_slips
-             WHERE is_active = 1 AND booking_code IS NOT NULL AND booking_code != ''
-               AND booking_code_status IN ('VERIFIED', 'GENERATED')`
-          )
-          .all()
-  ) as Array<Record<string, unknown>>;
+  predictionId: string;
+  approvalStatus: SportyBetApprovalStatus;
+  note?: string | null;
+}): Promise<SportyBetSelectionApproval> {
+  await ensureDurableJobsSchema();
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO sportybet_approvals (date_key, prediction_id, approval_status, note, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(date_key, prediction_id) DO UPDATE SET
+         approval_status = excluded.approval_status,
+         note = excluded.note,
+         updated_at = excluded.updated_at`
+    )
+    .run(params.dateKey, params.predictionId, params.approvalStatus, params.note ?? null, now);
 
-  return rows.map((r) => ({
-    dateKey: String(r.date_key),
-    bookingCode: String(r.booking_code),
-    selections: safeJsonParse<SportyBetSlipSelection[]>(r.selections_json, []),
-  }));
+  return {
+    dateKey: params.dateKey,
+    predictionId: params.predictionId,
+    approvalStatus: params.approvalStatus,
+    note: params.note ?? null,
+    updatedAt: now,
+  };
 }
 
-export function getNextSlipVersionMap(dateKey: string): Partial<Record<SlipCategory, number>> {
-  const rows = db
+export async function batchSetSportyBetApprovals(params: {
+  dateKey: string;
+  items: Array<{ predictionId: string; approvalStatus: SportyBetApprovalStatus; note?: string | null }>;
+}): Promise<SportyBetSelectionApproval[]> {
+  await ensureDurableJobsSchema();
+  const now = new Date().toISOString();
+  const saved: SportyBetSelectionApproval[] = [];
+  await db.transaction(async () => {
+    const stmt = db.prepare(
+      `INSERT INTO sportybet_approvals (date_key, prediction_id, approval_status, note, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(date_key, prediction_id) DO UPDATE SET
+         approval_status = excluded.approval_status,
+         note = excluded.note,
+         updated_at = excluded.updated_at`
+    );
+    for (const item of params.items) {
+      await stmt.run(params.dateKey, item.predictionId, item.approvalStatus, item.note ?? null, now);
+      saved.push({
+        dateKey: params.dateKey,
+        predictionId: item.predictionId,
+        approvalStatus: item.approvalStatus,
+        note: item.note ?? null,
+        updatedAt: now,
+      });
+    }
+  });
+  return saved;
+}
+
+export async function getNextSlipVersionMap(dateKey: string): Promise<Partial<Record<SlipCategory, number>>> {
+  const rows = await db
     .prepare('SELECT category, MAX(version) as max_v FROM sportybet_slips WHERE date_key = ? GROUP BY category')
     .all(dateKey) as Array<{ category: SlipCategory; max_v: number }>;
   const map: Partial<Record<SlipCategory, number>> = {};
@@ -1597,10 +1263,9 @@ export function getNextSlipVersionMap(dateKey: string): Partial<Record<SlipCateg
   return map;
 }
 
-export function saveSportyBetSlipsVersioned(slips: SportyBetSlip[]): void {
+export async function saveSportyBetSlipsVersioned(slips: SportyBetSlip[]): Promise<void> {
   if (slips.length === 0) return;
-  db.exec('BEGIN');
-  try {
+  await db.transaction(async () => {
     const deactivateStmt = db.prepare(
       'UPDATE sportybet_slips SET is_active = 0 WHERE date_key = ? AND category = ?'
     );
@@ -1615,8 +1280,8 @@ export function saveSportyBetSlipsVersioned(slips: SportyBetSlip[]): void {
     );
 
     for (const s of slips) {
-      deactivateStmt.run(s.dateKey, s.category);
-      insertStmt.run(
+      await deactivateStmt.run(s.dateKey, s.category);
+      await insertStmt.run(
         s.id,
         s.dateKey,
         s.displayDate,
@@ -1646,12 +1311,8 @@ export function saveSportyBetSlipsVersioned(slips: SportyBetSlip[]): void {
         s.createdAt
       );
     }
-    db.exec('COMMIT');
-    checkpointWal();
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
+  await checkpointWal();
 }
 
 function mapSlipRow(r: Record<string, unknown>): SportyBetSlip {
@@ -1673,7 +1334,7 @@ function mapSlipRow(r: Record<string, unknown>): SportyBetSlip {
     riskSummary: String(r.risk_summary),
     explanation: String(r.explanation),
     closestAlternative: Number(r.closest_alternative) === 1,
-    selections: safeJsonParse<SportyBetSlipSelection[]>(r.selections_json, []),
+    selections: JSON.parse(String(r.selections_json || '[]')) as SportyBetSlipSelection[],
     bookingCode: r.booking_code ? String(r.booking_code) : null,
     shareUrl: r.share_url ? String(r.share_url) : null,
     bookingCodeStatus: r.booking_code_status as BookingCodeStatus,
@@ -1700,8 +1361,8 @@ const CATEGORY_ORDER: Record<SlipCategory, number> = {
   MAXIMUM_ODDS: 5,
 };
 
-export function getActiveSportyBetSlipsByDate(dateKey: string): SportyBetSlip[] {
-  const rows = db
+export async function getActiveSportyBetSlipsByDate(dateKey: string): Promise<SportyBetSlip[]> {
+  const rows = await db
     .prepare('SELECT * FROM sportybet_slips WHERE date_key = ? AND is_active = 1')
     .all(dateKey) as Array<Record<string, unknown>>;
   return rows
@@ -1709,22 +1370,23 @@ export function getActiveSportyBetSlipsByDate(dateKey: string): SportyBetSlip[] 
     .sort((a, b) => (CATEGORY_ORDER[a.category] ?? 9) - (CATEGORY_ORDER[b.category] ?? 9));
 }
 
-export function getSportyBetSlipHistoryByDate(dateKey: string): SportyBetSlip[] {
-  const rows = db
+export async function getSportyBetSlipHistoryByDate(dateKey: string): Promise<SportyBetSlip[]> {
+  const rows = await db
     .prepare('SELECT * FROM sportybet_slips WHERE date_key = ? ORDER BY version DESC, created_at DESC')
     .all(dateKey) as Array<Record<string, unknown>>;
   return rows.map(mapSlipRow);
 }
 
-export function getSportyBetSlipById(id: string): SportyBetSlip | null {
-  const row = db
+export async function getSportyBetSlipById(id: string): Promise<SportyBetSlip | null> {
+  const row = await db
     .prepare('SELECT * FROM sportybet_slips WHERE id = ?')
     .get(id) as Record<string, unknown> | undefined;
   return row ? mapSlipRow(row) : null;
 }
 
-export function updateSportyBetSlipFields(params: {
+export async function updateSportyBetSlipFields(params: {
   id: string;
+  status?: SportyBetSlip['status'];
   combinedOdds?: number;
   selections?: SportyBetSlipSelection[];
   bookingCode?: string | null;
@@ -1733,11 +1395,12 @@ export function updateSportyBetSlipFields(params: {
   bookingCodeVerifiedAt?: string | null;
   bookingCodeError?: string | null;
   lastVerifiedAt?: string;
-}): void {
-  const existing = getSportyBetSlipById(params.id);
+}): Promise<void> {
+  const existing = await getSportyBetSlipById(params.id);
   if (!existing) return;
-  db.prepare(
+  await db.prepare(
     `UPDATE sportybet_slips SET
+      status = ?,
       combined_odds = ?,
       selections_json = ?,
       booking_code = ?,
@@ -1748,6 +1411,7 @@ export function updateSportyBetSlipFields(params: {
       last_verified_at = ?
      WHERE id = ?`
   ).run(
+    params.status ?? existing.status,
     params.combinedOdds ?? existing.combinedOdds,
     params.selections ? JSON.stringify(params.selections) : JSON.stringify(existing.selections),
     params.bookingCode !== undefined ? params.bookingCode : existing.bookingCode,
@@ -1762,13 +1426,13 @@ export function updateSportyBetSlipFields(params: {
   );
 }
 
-export function syncSportyBetSlipsSettlement(targetDateKey?: string): number {
+export async function syncSportyBetSlipsSettlement(targetDateKey?: string): Promise<number> {
   const slipRows = (
     targetDateKey
-      ? db.prepare('SELECT * FROM sportybet_slips WHERE date_key = ?').all(targetDateKey)
-      : db
+      ? await db.prepare('SELECT * FROM sportybet_slips WHERE date_key = ?').all(targetDateKey)
+      : await db
           .prepare(
-            "SELECT * FROM sportybet_slips WHERE settlement_status IN ('PENDING', 'PARTIALLY SETTLED', 'RESULT UNCONFIRMED') OR pending_leg_count > 0 OR settled_leg_count = 0"
+            "SELECT * FROM sportybet_slips WHERE settlement_status IN ('PENDING', 'PARTIALLY SETTLED', 'RESULT UNCONFIRMED') OR (settlement_status = 'LOST' AND pending_leg_count > 0)"
           )
           .all()
   ) as Array<Record<string, unknown>>;
@@ -1778,18 +1442,14 @@ export function syncSportyBetSlipsSettlement(targetDateKey?: string): number {
   const slips = slipRows.map(mapSlipRow);
   const dates = Array.from(new Set(slips.map((s) => s.dateKey)));
   const predMap = new Map<string, AnalyzedPrediction>();
-  const selectPredsStmt = db.prepare('SELECT * FROM analyzed_predictions WHERE date_key = ?');
   for (const d of dates) {
-    const rows = selectPredsStmt.all(d) as Array<Record<string, unknown>>;
-    for (const row of rows) {
+    // Load ALL revisions so slips created against earlier or latest model revisions settle consistently.
+    const allRevisionRows = (await db
+      .prepare('SELECT * FROM analyzed_predictions WHERE date_key = ? ORDER BY revision ASC')
+      .all(d)) as Array<Record<string, unknown>>;
+    for (const row of allRevisionRows) {
       const p = mapAnalyzedRow(row);
       predMap.set(p.id, p);
-      // Composite fallback key by date + fixture + market + selection (latest revision overwrites earlier)
-      const compKey = `${p.dateKey}::${p.fixtureKey}::${p.market}::${p.ourSelection}`;
-      const prev = predMap.get(compKey);
-      if (!prev || (p.revision ?? 1) >= (prev.revision ?? 1)) {
-        predMap.set(compKey, p);
-      }
     }
   }
 
@@ -1809,32 +1469,28 @@ export function syncSportyBetSlipsSettlement(targetDateKey?: string): number {
             res.settlementStatus !== 'RESULT UNCONFIRMED'
           ? slip.settledAt ?? now
           : slip.settledAt;
-    const prevJson = JSON.stringify(slip.selections);
-    const nextJson = JSON.stringify(res.updatedSelections);
-    const changed =
-      prevJson !== nextJson ||
+    await updateStmt.run(
+      JSON.stringify(res.updatedSelections),
+      res.settlementStatus,
+      settledAt,
+      res.effectiveSettledOdds,
+      res.settledLegCount,
+      res.pendingLegCount,
+      slip.id
+    );
+    if (
       res.settlementStatus !== slip.settlementStatus ||
       res.settledLegCount !== (slip.settledLegCount ?? 0) ||
-      res.pendingLegCount !== (slip.pendingLegCount ?? 0);
-
-    if (changed) {
-      updateStmt.run(
-        nextJson,
-        res.settlementStatus,
-        settledAt,
-        res.effectiveSettledOdds,
-        res.settledLegCount,
-        res.pendingLegCount,
-        slip.id
-      );
+      res.pendingLegCount !== (slip.pendingLegCount ?? 0)
+    ) {
       updated++;
     }
   }
   return updated;
 }
 
-export function getSportyBetAllTimeHistory(): SportyBetHistoryResponse {
-  const rows = db
+export async function getSportyBetAllTimeHistory(): Promise<SportyBetHistoryResponse> {
+  const rows = await db
     .prepare('SELECT * FROM sportybet_slips WHERE is_active = 1 ORDER BY date_key DESC, created_at DESC')
     .all() as Array<Record<string, unknown>>;
 
@@ -1865,8 +1521,8 @@ export function getSportyBetAllTimeHistory(): SportyBetHistoryResponse {
   };
 }
 
-export function getSportyBetPerformance(): SportyBetCategoryPerformanceRow[] {
-  const rows = db
+export async function getSportyBetPerformance(): Promise<SportyBetCategoryPerformanceRow[]> {
+  const rows = await db
     .prepare('SELECT * FROM sportybet_slips WHERE is_active = 1 ORDER BY date_key DESC')
     .all() as Array<Record<string, unknown>>;
   const slips = rows.map(mapSlipRow);
@@ -1933,3 +1589,69 @@ export function getSportyBetPerformance(): SportyBetCategoryPerformanceRow[] {
   });
 }
 
+export async function saveScanDiagnostics(diagnostics: ScanDiagnosticsReport): Promise<void> {
+  await ensureDurableJobsSchema();
+  await db
+    .prepare(
+      `INSERT INTO scan_diagnostics (date_key, diagnostics_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(date_key) DO UPDATE SET
+         diagnostics_json = excluded.diagnostics_json,
+         updated_at = excluded.updated_at`
+    )
+    .run(diagnostics.dateKey, JSON.stringify(diagnostics), new Date().toISOString());
+}
+
+export async function getScanDiagnosticsByDate(
+  dateKey: string
+): Promise<ScanDiagnosticsReport | null> {
+  await ensureDurableJobsSchema();
+  const row = (await db
+    .prepare('SELECT diagnostics_json FROM scan_diagnostics WHERE date_key = ?')
+    .get(dateKey)) as { diagnostics_json?: string } | undefined;
+
+  if (row?.diagnostics_json) {
+    try {
+      return JSON.parse(row.diagnostics_json) as ScanDiagnosticsReport;
+    } catch {
+      // Fall through to deterministic reconstruction from stored tables
+    }
+  }
+
+  const [report, rawPredictions, analyzedPredictions] = await Promise.all([
+    getDailyReport(dateKey),
+    getRawPredictionsByDate(dateKey),
+    getAnalyzedPredictionsByDate(dateKey),
+  ]);
+
+  if (!report && rawPredictions.length === 0) {
+    return null;
+  }
+
+  const effectiveReport: DailyReport = report ?? {
+    dateKey,
+    displayDate: formatLagosDisplayDate(dateKey),
+    publishedAt: new Date().toISOString(),
+    status: 'PARTIAL',
+    modelVersion: ACTIVE_MODEL_VERSION,
+    totalWebsitesScanned: new Set(rawPredictions.map((r) => r.sourceId)).size,
+    totalSectionsDiscovered: 0,
+    totalSectionsScanned: 0,
+    totalRawCollected: rawPredictions.length,
+    totalUniqueFixtures: 0,
+    totalPublished: analyzedPredictions.filter((p) => p.decision === 'PUBLISHED').length,
+    totalRisky: analyzedPredictions.filter((p) => p.decision === 'RISKY').length,
+    totalRejected: analyzedPredictions.filter((p) => p.decision === 'REJECTED').length,
+    totalSourceOnly: analyzedPredictions.filter((p) => p.decision === 'SOURCE_ONLY').length,
+    sportsCovered: Array.from(new Set(analyzedPredictions.map((p) => p.sport))),
+    coverageReports: [],
+  };
+
+  return buildScanDiagnostics({
+    report: effectiveReport,
+    rawPredictions,
+    analyzedPredictions,
+    reconstructedFromStoredData: true,
+    includeRecordTraces: true,
+  });
+}

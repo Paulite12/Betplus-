@@ -36,7 +36,7 @@ export function formatValueLabel(val: ValueClassification): string {
 
 export function getCanonicalConfidence(
   conf: ConfidenceLevel
-): 'VERY STRONG' | 'STRONG' | 'MODERATE' | 'HIGH RISK' | 'REJECTED' {
+): 'VERY STRONG' | 'STRONG' | 'MODERATE' | 'HIGH RISK' | 'SOURCE ONLY' | 'REJECTED' {
   switch (conf) {
     case 'VERY STRONG':
     case 'VERY HIGH CONFIDENCE':
@@ -51,6 +51,8 @@ export function getCanonicalConfidence(
     case 'SPECULATIVE':
     case 'RISKY':
       return 'HIGH RISK';
+    case 'SOURCE ONLY':
+      return 'SOURCE ONLY';
     case 'REJECTED':
     default:
       return 'REJECTED';
@@ -71,6 +73,8 @@ export function getConfidenceStyle(conf: ConfidenceLevel): {
       return { textClass: 'text-sky-700 dark:text-sky-400', shortLabel: 'Moderate' };
     case 'HIGH RISK':
       return { textClass: 'text-amber-700 dark:text-amber-400', shortLabel: 'High Risk' };
+    case 'SOURCE ONLY':
+      return { textClass: 'text-slate-600 dark:text-slate-400', shortLabel: 'Source Only' };
     case 'REJECTED':
     default:
       return { textClass: 'text-rose-700 dark:text-rose-400', shortLabel: 'Rejected' };

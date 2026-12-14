@@ -51,6 +51,19 @@ test('computeFootballPoissonMatrix produces normalized 1X2 probabilities and coh
   assert.ok(Math.abs(m.dc1X - (m.homeWin + m.draw)) < 0.02);
 });
 
+
+test('football without match-specific stats or market data receives a neutral estimate and weak evidence score', () => {
+  const result = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ bestOdds: undefined }),
+  });
+  assert.equal(result.estimatedProbability, 0.5);
+  assert.equal(result.evidenceStrength, 0.16);
+  assert.equal(result.hasCompleteStatisticalData, false);
+  assert.equal(result.poissonMatrix, undefined);
+  assert.equal(result.alternativeOptions.length, 0);
+  assert.ok(result.risks.some((risk) => /no match-specific team statistics/i.test(risk)));
+});
+
 test('evaluateCandidateQuantitative uses sport-specific methodology and preserves source-confidence independence', () => {
   const richResearch = {
     fixtureKey: '2026-12-03::football::homefc::awayfc',
@@ -99,8 +112,21 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
   assert.match(fb.methodology, /Dixon-Coles|Poisson/i);
   assert.ok(fb.poissonMatrix !== undefined);
   assert.ok(fb.alternativeOptions.length >= 6);
-  assert.ok(fb.evidenceStrength >= 0.72);
+  assert.ok(fb.evidenceStrength >= 0.50);
   assert.equal(fb.hasCompleteStatisticalData, true);
+  assert.equal(fb.hasMarketModelCoverage, true);
+
+  const unmodelledFootballMarket = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      market: 'Win Either Half',
+      selection: 'HomeFC to Win Either Half',
+      bestOdds: 1.45,
+    }),
+    research: richResearch,
+  });
+  assert.equal(unmodelledFootballMarket.hasMarketModelCoverage, false);
+  assert.equal(unmodelledFootballMarket.estimatedProbability, 0.5);
+  assert.equal(unmodelledFootballMarket.hasCompleteStatisticalData, false);
 
   // Source-confidence & multi-website agreement MUST NOT inflate or alter BetPulse probability or evidence
   const highHypeMultiSource = evaluateCandidateQuantitative({
@@ -194,10 +220,10 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
     }),
     research: {
       fixtureKey: '2099-12-03::basketball::boston::detroit',
-      providersQueried: ['ESPN Official Stats'],
-      eventVerification: { provider: 'ESPN', status: 'STATUS_SCHEDULED', competitionName: 'NBA' },
+      providersQueried: ['ESPN public endpoints (unofficial)'],
+      eventVerification: { provider: 'ESPN public endpoints (unofficial)', status: 'STATUS_SCHEDULED', competitionName: 'NBA' },
       standingsContext: {
-        provider: 'ESPN',
+        provider: 'ESPN public endpoints (unofficial)',
         competitionName: 'NBA',
         homeGoalsForPerGame: 121.4,
         homeGoalsAgainstPerGame: 108.2,
@@ -207,7 +233,7 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
       notes: ['ESPN (NBA): Boston vs Detroit'],
     },
   });
-  assert.equal(nbaRated.hasCompleteStatisticalData, true);
+  assert.equal(nbaRated.hasCompleteStatisticalData, false, 'basic scoring rates without verified recent form are not a complete profile');
   assert.ok(nbaRated.estimatedProbability > 0.7);
 
   const tennis = evaluateCandidateQuantitative({
@@ -218,7 +244,9 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
       bestOdds: 1.45,
     }),
   });
-  assert.match(tennis.methodology, /Elo-Logistic/i);
+  assert.match(tennis.methodology, /Not Yet Validated/i);
+  assert.equal(tennis.hasMarketModelCoverage, false);
+  assert.equal(tennis.estimatedProbability, 0.5);
   assert.equal(tennis.poissonMatrix, undefined);
 
   const hockey = evaluateCandidateQuantitative({
@@ -230,6 +258,8 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
     }),
   });
   assert.match(hockey.methodology, /Hockey/i);
+  assert.equal(hockey.hasMarketModelCoverage, false);
+  assert.equal(hockey.estimatedProbability, 0.5);
   assert.equal(hockey.poissonMatrix, undefined);
 
   // Missing statistical inputs & odds flags incomplete statistical data
@@ -254,127 +284,90 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
   assert.ok(dnb.estimatedProbability > 0.4 && dnb.estimatedProbability < 0.9);
 });
 
-test('multi-sport models evaluate Basketball Handicap, Tennis Set Betting, Hockey Handicap/DC, Handball, and Volleyball cleanly', () => {
-  const verifiedBasketSpread = evaluateCandidateQuantitative({
+test('prediction-site form alone is not counted as independent statistical evidence', () => {
+  const result = evaluateCandidateQuantitative({
     candidate: makeCandidate({
-      sport: 'Basketball',
-      competition: 'Lithuania: NKL',
-      fixture: 'Vytis VDU vs Mazeikiai',
-      homeTeam: 'Vytis VDU',
-      awayTeam: 'Mazeikiai',
-      market: 'Handicap',
-      selection: 'Mazeikiai +13.5',
-      bestOdds: 1.48,
       mergedContext: {
         criteriaNotes: [],
-        homeForm: ['W', 'L', 'W', 'W', 'L'],
-        awayForm: ['L', 'W', 'W', 'L', 'W'],
+        homeForm: ['W', 'W', 'W', 'W', 'W'],
+        awayForm: ['L', 'L', 'L', 'L', 'L'],
       },
     }),
-    research: {
-      fixtureKey: '2026-12-03::basketball::vytis::mazeikiai',
-      providersQueried: ['API-Sports', 'ESPN Official Stats'],
-      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'Lithuania: NKL' },
-      notes: ['API-Sports Basketball verified'],
-    },
   });
-  assert.match(verifiedBasketSpread.methodology, /Basketball/i);
-  assert.equal(verifiedBasketSpread.hasCompleteStatisticalData, true);
-  assert.ok(verifiedBasketSpread.estimatedProbability > 0.62);
 
-  const tennisWinSet = evaluateCandidateQuantitative({
-    candidate: makeCandidate({
-      sport: 'Tennis',
-      competition: 'ATP Challenger Valencia',
-      fixture: 'Ruusuvuori E. vs Martinez P.',
-      homeTeam: 'Ruusuvuori E.',
-      awayTeam: 'Martinez P.',
-      market: 'Set Betting',
-      selection: 'Ruusuvuori E. to Win a Set',
-      bestOdds: 1.32,
-      mergedContext: {
-        criteriaNotes: [],
-        homeForm: ['W', 'W', 'L', 'W', 'W'],
-        awayForm: ['L', 'W', 'L', 'D', 'W'],
+  assert.equal(result.estimatedProbability, 0.5);
+  assert.equal(result.evidenceStrength, 0.16);
+  assert.equal(result.hasCompleteStatisticalData, false);
+  assert.equal(result.poissonMatrix, undefined);
+});
+
+test('sports without a validated independent model stay neutral and below the publication evidence floor', () => {
+  const result = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ sport: 'Volleyball', bestOdds: 1.25 }),
+    research: {
+      fixtureKey: '2026-12-03::volleyball::homefc::awayfc',
+      providersQueried: ['Fixture verification only'],
+      eventVerification: { provider: 'Fixture verification only', status: 'SCHEDULED' },
+      standingsContext: {
+        provider: 'Fixture verification only',
+        competitionName: 'National League',
+        homeGoalsForPerGame: 3.1,
+        homeGoalsAgainstPerGame: 1.2,
+        awayGoalsForPerGame: 2.7,
+        awayGoalsAgainstPerGame: 1.5,
       },
-    }),
-    research: {
-      fixtureKey: '2026-12-03::tennis::ruusuvuori::martinez',
-      providersQueried: ['ESPN Official Stats'],
-      eventVerification: { provider: 'ESPN', status: 'STATUS_SCHEDULED', competitionName: 'ATP' },
-      notes: ['ESPN Tennis verified'],
+      notes: [],
     },
   });
-  assert.match(tennisWinSet.methodology, /Elo-Logistic/i);
-  assert.ok(tennisWinSet.estimatedProbability > 0.72);
-  assert.equal(tennisWinSet.hasCompleteStatisticalData, true);
 
-  const hockeyHcp = evaluateCandidateQuantitative({
-    candidate: makeCandidate({
-      sport: 'Ice Hockey',
-      competition: 'Finland: Liiga',
-      fixture: 'Tappara vs SaiPa',
-      homeTeam: 'Tappara',
-      awayTeam: 'SaiPa',
-      market: 'Handicap',
-      selection: 'SaiPa +2.5',
-      bestOdds: 1.38,
-    }),
-    research: {
-      fixtureKey: '2026-12-03::ice hockey::tappara::saipa',
-      providersQueried: ['API-Sports'],
-      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'Liiga' },
-      notes: ['API-Sports Hockey verified'],
-    },
-  });
-  assert.match(hockeyHcp.methodology, /Hockey/i);
-  assert.ok(hockeyHcp.estimatedProbability > 0.68);
-  assert.ok(hockeyHcp.evidenceStrength >= 0.56);
-  assert.equal(hockeyHcp.hasCompleteStatisticalData, false);
+  assert.equal(result.estimatedProbability, 0.5);
+  assert.equal(result.evidenceStrength, 0.16);
+  assert.equal(result.hasCompleteStatisticalData, false);
+  assert.match(result.methodology, /Not Yet Validated/i);
+});
 
-  const handballDc = evaluateCandidateQuantitative({
-    candidate: makeCandidate({
-      sport: 'Handball',
-      competition: 'Germany: Bundesliga',
-      fixture: 'Kiel vs Berlin',
-      homeTeam: 'Kiel',
-      awayTeam: 'Berlin',
-      market: 'Double Chance',
-      selection: '1X (Kiel or Draw)',
-      bestOdds: 1.44,
-    }),
-    research: {
-      fixtureKey: '2026-12-03::handball::kiel::berlin',
-      providersQueried: ['API-Sports'],
-      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'Bundesliga' },
-      notes: ['API-Sports Handball verified'],
-    },
-  });
-  assert.match(handballDc.methodology, /Handball/i);
-  assert.ok(handballDc.estimatedProbability > 0.64);
-  assert.ok(handballDc.evidenceStrength >= 0.56);
-  assert.equal(handballDc.hasCompleteStatisticalData, false);
 
-  const volleyballWin = evaluateCandidateQuantitative({
-    candidate: makeCandidate({
-      sport: 'Volleyball',
-      competition: 'Italy: SuperLega',
-      fixture: 'Perugia vs Modena',
-      homeTeam: 'Perugia',
-      awayTeam: 'Modena',
-      market: 'Match Winner',
-      selection: 'Perugia Win (1)',
-      bestOdds: 1.35,
-    }),
-    research: {
-      fixtureKey: '2026-12-03::volleyball::perugia::modena',
-      providersQueried: ['API-Sports'],
-      eventVerification: { provider: 'API-Sports', status: 'NS', competitionName: 'SuperLega' },
-      notes: ['API-Sports Volleyball verified'],
+test('prediction-site 1X2 percentages cannot change BetPulse model probability', () => {
+  const research = {
+    fixtureKey: '2026-12-03::football::homefc::awayfc',
+    providersQueried: ['Football-Data.org'],
+    eventVerification: { provider: 'Football-Data.org', status: 'SCHEDULED' },
+    standingsContext: {
+      provider: 'Football-Data.org',
+      competitionName: 'England: Premier League',
+      homeGoalsForPerGame: 1.9,
+      homeGoalsAgainstPerGame: 0.9,
+      awayGoalsForPerGame: 1.1,
+      awayGoalsAgainstPerGame: 1.6,
+      homePlayed: 10,
+      awayPlayed: 10,
+      homePoints: 22,
+      awayPoints: 12,
     },
+    notes: [],
+  } as any;
+  const sourceA = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ mergedContext: { criteriaNotes: [], probabilities1X2: { home: 0.9, draw: 0.05, away: 0.05 } } }),
+    research,
   });
-  assert.match(volleyballWin.methodology, /Volleyball/i);
-  assert.ok(volleyballWin.estimatedProbability > 0.65);
-  assert.ok(volleyballWin.evidenceStrength >= 0.56);
-  assert.equal(volleyballWin.hasCompleteStatisticalData, false);
+  const sourceB = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ mergedContext: { criteriaNotes: [], probabilities1X2: { home: 0.05, draw: 0.05, away: 0.9 } } }),
+    research,
+  });
+  assert.equal(sourceA.estimatedProbability, sourceB.estimatedProbability);
+
+  const baseline = evaluateCandidateQuantitative({ candidate: makeCandidate(), research });
+  assert.equal(baseline.estimatedProbability, sourceA.estimatedProbability);
+});
+
+test('unsupported football markets and unvalidated sports are never marked model-covered', () => {
+  const unsupportedFootball = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ market: 'Result & Total Goals', selection: 'HomeFC Win & Over 4.5', bestOdds: 1.25 }),
+  });
+  assert.equal(unsupportedFootball.hasMarketModelCoverage, false);
+  assert.equal(unsupportedFootball.estimatedProbability, 0.5);
+
+  const unknownSport = evaluateCandidateQuantitative({ candidate: makeCandidate({ sport: 'Unknown' }) });
+  assert.equal(unknownSport.hasMarketModelCoverage, false);
+  assert.equal(unknownSport.estimatedProbability, 0.5);
 });

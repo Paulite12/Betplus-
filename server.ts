@@ -3,15 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
+import { getAdminAuthFailure } from './server/adminAuth';
 import type {
   ProviderStatus,
   SlipCategory,
   SourceId,
+  SportyBetApprovalStatus,
   SportyBetDeskResponse,
   SystemStatusResponse,
 } from './src/types/prediction';
 import {
   ACTIVE_MODEL_VERSION,
+  batchSetSportyBetApprovals,
   getActiveSportyBetSlipsByDate,
   getAnalyzedPredictionsByDate,
   getDailyReport,
@@ -22,38 +25,50 @@ import {
   getRecentResultLogs,
   getRecentScanLogs,
   getRecentSportyBetRequestLogs,
+  getScanDiagnosticsByDate,
   getSetting,
   getSportyBetAllTimeHistory,
+  getSportyBetApprovalsByDate,
   getSportyBetPerformance,
   getSportyBetSlipHistoryByDate,
   getSportyBetVerificationsByDate,
+  initDatabase,
   listArchiveDates,
-  syncSportyBetSlipsSettlement,
+  setSportyBetSelectionApproval,
 } from './server/db';
+import { serializeDiagnosticsToCsv } from './server/engine/scanDiagnostics';
+import {
+  enqueueBackgroundJob,
+  getActiveBackgroundJob,
+  getBackgroundJobById,
+  listRecentBackgroundJobs,
+} from './server/jobs/jobQueue';
 import {
   formatLagosDisplayDate,
   formatLagosTime,
   getLagosDateKey,
   getNext7AmLagosIso,
+  isValidDateKey,
 } from './server/logic/marketMath';
+import { isPostgresConfigured } from './server/postgresDb';
 import {
   ensureTodayDataOnStartup,
+  getSchedulerAuthority,
   isPipelineCurrentlyRunning,
-  runDailyAnalysisPipeline,
-  runScheduledResultsCheck,
+  kickBackgroundWorker,
   startSchedulers,
   updateSchedulerConfig,
 } from './server/scheduler';
 import {
-  buildDailySportyBetDesk,
   getSportyBetMaxSelectionsCap,
   refreshActiveSlipsOdds,
   retrySlipBookingCodeGeneration,
   setSportyBetMaxSelectionsCap,
   verifyExistingOrManualBookingCode,
 } from './server/sportybet/deskService';
+import { evaluateLiveSportyBetSelection } from './server/sportybet/slipBuilder';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const VALID_SOURCES: SourceId[] = ['everydaywinningtips', 'victorspredict', 'bet360prediction'];
 const VALID_SLIP_CATEGORIES: SlipCategory[] = [
   'BEST_SELECTIONS',
@@ -62,10 +77,7 @@ const VALID_SLIP_CATEGORIES: SlipCategory[] = [
   'TEN_ODDS',
   'MAXIMUM_ODDS',
 ];
-
-function isValidDateKey(val: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(val);
-}
+const VALID_APPROVAL_STATUSES: SportyBetApprovalStatus[] = ['PENDING', 'APPROVED', 'REJECTED'];
 
 function getProviderStatuses(): ProviderStatus[] {
   const hasGemini = Boolean(
@@ -120,65 +132,184 @@ function getProviderStatuses(): ProviderStatus[] {
 }
 
 function requireAdminIfConfigured(req: Request, res: Response, next: NextFunction): void {
-  const configuredPasscode = process.env.ADMIN_PASSCODE?.trim();
-  if (!configuredPasscode) {
-    next();
+  const failure = getAdminAuthFailure(
+    process.env.ADMIN_PASSCODE,
+    req.header('x-admin-passcode'),
+    process.env.NODE_ENV === 'production'
+  );
+  if (failure === 'NOT_CONFIGURED') {
+    res.status(503).json({ error: 'Admin access is disabled until ADMIN_PASSCODE is configured.' });
     return;
   }
-  const provided = req.header('x-admin-passcode') || '';
-  if (provided !== configuredPasscode) {
+  if (failure === 'INVALID') {
     res.status(401).json({ error: 'Valid admin passcode required.' });
     return;
   }
   next();
 }
 
+function requireDatabaseConfigured(_req: Request, res: Response, next: NextFunction): void {
+  if (!isPostgresConfigured()) {
+    res.status(503).json({
+      error: 'Supabase PostgreSQL connection string is not configured on this runtime (SUPABASE_DB_URL).',
+      databaseConfigured: false,
+    });
+    return;
+  }
+  next();
+}
+
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    void fn(req, res, next).catch((err) => {
+      console.error(`[api] ${req.method} ${req.path} error:`, err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Internal server error.',
+        });
+      }
+    });
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json());
 
-  app.get('/api/status', (_req: Request, res: Response) => {
-    const now = new Date();
-    const dateKey = getLagosDateKey(now);
-    const response: SystemStatusResponse = {
-      lagosDateKey: dateKey,
-      lagosDisplayDate: formatLagosDisplayDate(dateKey),
-      lagosTimeFormatted: formatLagosTime(now),
-      nextScheduledScan: getNext7AmLagosIso(now),
-      schedulerActive: getSetting('scheduler_enabled', 'true') === 'true',
-      schedulerCron: getSetting('scheduler_cron', '0 7 * * *'),
-      resultsCheckIntervalMinutes: Number(getSetting('results_check_interval_minutes', '30')) || 30,
-      isPipelineRunning: isPipelineCurrentlyRunning(),
-      lastSuccessfulScan: getLastSuccessfulScanTime(),
-      activeModelVersion: ACTIVE_MODEL_VERSION,
-      providers: getProviderStatuses(),
-      sportybetMaxSelections: getSportyBetMaxSelectionsCap(),
-      adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
-    };
-    res.json(response);
-  });
-
-  app.get('/api/daily/:dateKey', (req: Request, res: Response) => {
-    const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
-    const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
-    if (!isValidDateKey(dateKey)) {
-      res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+  app.get('/health', async (_req: Request, res: Response) => {
+    if (!isPostgresConfigured()) {
+      res.status(503).json({ ok: false, database: 'unconfigured' });
       return;
     }
+    try {
+      await getSetting('scheduler_enabled', 'true');
+      res.status(200).json({ ok: true, database: 'connected' });
+    } catch {
+      res.status(503).json({ ok: false, database: 'unavailable' });
+    }
+  });
 
-    const report = getDailyReport(dateKey);
-    const predictions = getAnalyzedPredictionsByDate(dateKey);
-    const rawPredictions = getRawPredictionsByDate(dateKey);
-    const sportybetVerifications = getSportyBetVerificationsByDate(dateKey);
+  app.get(
+    '/api/status',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const now = new Date();
+      const dateKey = getLagosDateKey(now);
+      const dbReady = isPostgresConfigured();
+      const authority = getSchedulerAuthority();
 
-    res.json({
-      dateKey,
-      displayDate: formatLagosDisplayDate(dateKey),
-      report: report ?? {
+      if (!dbReady) {
+        const response: SystemStatusResponse = {
+          lagosDateKey: dateKey,
+          lagosDisplayDate: formatLagosDisplayDate(dateKey),
+          lagosTimeFormatted: formatLagosTime(now),
+          nextScheduledScan: getNext7AmLagosIso(now),
+          schedulerActive: false,
+          schedulerCron: '0 7 * * *',
+          schedulerAuthority: authority,
+          resultsCheckIntervalMinutes: 30,
+          isPipelineRunning: false,
+          databaseConfigured: false,
+          activeJob: null,
+          recentJobs: [],
+          lastSuccessfulScan: null,
+          activeModelVersion: ACTIVE_MODEL_VERSION,
+          providers: getProviderStatuses(),
+          sportybetMaxSelections: 12,
+          adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+        };
+        res.json(response);
+        return;
+      }
+
+      await initDatabase();
+      const [
+        schedulerEnabled,
+        schedulerCron,
+        resultsIntervalRaw,
+        pipelineRunning,
+        activeJob,
+        recentJobs,
+        lastSuccessfulScan,
+        sportybetMaxSelections,
+      ] = await Promise.all([
+        getSetting('scheduler_enabled', 'true'),
+        getSetting('scheduler_cron', '0 7 * * *'),
+        getSetting('results_check_interval_minutes', '30'),
+        isPipelineCurrentlyRunning(),
+        getActiveBackgroundJob(),
+        listRecentBackgroundJobs(15),
+        getLastSuccessfulScanTime(),
+        getSportyBetMaxSelectionsCap(),
+      ]);
+
+      const response: SystemStatusResponse = {
+        lagosDateKey: dateKey,
+        lagosDisplayDate: formatLagosDisplayDate(dateKey),
+        lagosTimeFormatted: formatLagosTime(now),
+        nextScheduledScan: getNext7AmLagosIso(now),
+        schedulerActive: schedulerEnabled === 'true',
+        schedulerCron,
+        schedulerAuthority: authority,
+        resultsCheckIntervalMinutes: Number(resultsIntervalRaw) || 30,
+        isPipelineRunning: pipelineRunning,
+        databaseConfigured: true,
+        activeJob,
+        recentJobs,
+        lastSuccessfulScan,
+        activeModelVersion: ACTIVE_MODEL_VERSION,
+        providers: getProviderStatuses(),
+        sportybetMaxSelections,
+        adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      };
+      res.json(response);
+    })
+  );
+
+  app.get(
+    '/api/jobs',
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      await initDatabase();
+      const [activeJob, jobs] = await Promise.all([
+        getActiveBackgroundJob(),
+        listRecentBackgroundJobs(30),
+      ]);
+      res.json({ activeJob, jobs });
+    })
+  );
+
+  app.get(
+    '/api/jobs/:jobId',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      await initDatabase();
+      const jobId = Array.isArray(req.params.jobId) ? req.params.jobId[0] : req.params.jobId;
+      const job = await getBackgroundJobById(jobId);
+      if (!job) {
+        res.status(404).json({ error: 'Background job not found.' });
+        return;
+      }
+      res.json({ job });
+    })
+  );
+
+  app.get(
+    '/api/daily/:dateKey',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+
+      const emptyReport = {
         dateKey,
         displayDate: formatLagosDisplayDate(dateKey),
         publishedAt: '',
-        status: 'NOT_RUN',
+        status: 'NOT_RUN' as const,
         modelVersion: ACTIVE_MODEL_VERSION,
         totalWebsitesScanned: 0,
         totalSectionsDiscovered: 0,
@@ -188,211 +319,760 @@ async function startServer() {
         totalPublished: 0,
         totalRisky: 0,
         totalRejected: 0,
+        totalSourceOnly: 0,
         sportsCovered: [],
         coverageReports: [],
-      },
-      predictions,
-      rawPredictions,
-      sportybetVerifications,
-    });
-  });
+      };
 
-  app.get('/api/archive', (_req: Request, res: Response) => {
-    res.json({ dates: listArchiveDates() });
-  });
+      if (!isPostgresConfigured()) {
+        res.json({
+          dateKey,
+          displayDate: formatLagosDisplayDate(dateKey),
+          report: emptyReport,
+          predictions: [],
+          rawPredictions: [],
+          sportybetVerifications: [],
+        });
+        return;
+      }
 
-  app.get('/api/performance', (_req: Request, res: Response) => {
-    res.json(getPerformanceSummary());
-  });
+      const [report, predictions, rawPredictions, sportybetVerifications] = await Promise.all([
+        getDailyReport(dateKey),
+        getAnalyzedPredictionsByDate(dateKey),
+        getRawPredictionsByDate(dateKey),
+        getSportyBetVerificationsByDate(dateKey),
+      ]);
 
-  app.get('/api/admin/logs', (_req: Request, res: Response) => {
-    res.json({
-      scanLogs: getRecentScanLogs(50),
-      resultLogs: getRecentResultLogs(60),
-      modelVersions: getModelVersions(),
-      adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
-    });
-  });
+      res.json({
+        dateKey,
+        displayDate: formatLagosDisplayDate(dateKey),
+        report: report ?? emptyReport,
+        predictions,
+        rawPredictions,
+        sportybetVerifications,
+      });
+    })
+  );
 
-  app.post('/api/pipeline/run', requireAdminIfConfigured, async (_req: Request, res: Response) => {
-    const result = await runDailyAnalysisPipeline({ triggerType: 'MANUAL' });
-    if (!result.ok) {
-      res.status(409).json({ error: result.error || 'Failed to run pipeline.' });
-      return;
-    }
-    res.json({ ok: true, report: result.report });
-  });
+  app.get(
+    '/api/daily/:dateKey/diagnostics',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+      if (!isPostgresConfigured()) {
+        res.json({ dateKey, diagnostics: null, databaseConfigured: false });
+        return;
+      }
+      const diagnostics = await getScanDiagnosticsByDate(dateKey);
+      res.json({ dateKey, diagnostics });
+    })
+  );
 
-  app.post('/api/pipeline/retry-source', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const sourceId = String(req.body?.sourceId || '') as SourceId;
-    if (!VALID_SOURCES.includes(sourceId)) {
-      res.status(400).json({ error: 'Invalid sourceId.' });
-      return;
-    }
-    const result = await runDailyAnalysisPipeline({ triggerType: 'RETRY', onlySourceId: sourceId });
-    if (!result.ok) {
-      res.status(409).json({ error: result.error || 'Retry failed.' });
-      return;
-    }
-    res.json({ ok: true, report: result.report });
-  });
+  app.get(
+    '/api/daily/:dateKey/diagnostics/export.json',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+      const diagnostics = await getScanDiagnosticsByDate(dateKey);
+      if (!diagnostics) {
+        res.status(404).json({ error: `No scan diagnostics found for ${dateKey}.` });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="betpulse-diagnostics-${dateKey}.json"`
+      );
+      res.send(JSON.stringify(diagnostics, null, 2));
+    })
+  );
 
-  app.post('/api/results/verify', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const dateKey = req.body?.dateKey ? String(req.body.dateKey) : undefined;
-    if (dateKey && !isValidDateKey(dateKey)) {
-      res.status(400).json({ error: 'Invalid dateKey.' });
-      return;
-    }
-    const summary = await runScheduledResultsCheck(dateKey);
-    res.json({ ok: true, ...summary });
-  });
+  app.get(
+    '/api/daily/:dateKey/diagnostics/export.csv',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+      const diagnostics = await getScanDiagnosticsByDate(dateKey);
+      if (!diagnostics) {
+        res.status(404).json({ error: `No scan diagnostics found for ${dateKey}.` });
+        return;
+      }
+      const csv = serializeDiagnosticsToCsv(diagnostics);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="betpulse-diagnostics-${dateKey}.csv"`
+      );
+      res.send(csv);
+    })
+  );
 
-  app.post('/api/admin/scheduler', requireAdminIfConfigured, (req: Request, res: Response) => {
-    const enabled = Boolean(req.body?.enabled);
-    const interval = Number(req.body?.resultsCheckIntervalMinutes ?? 30);
-    if (!Number.isFinite(interval) || interval < 5 || interval > 180) {
-      res.status(400).json({ error: 'resultsCheckIntervalMinutes must be between 5 and 180.' });
-      return;
-    }
-    updateSchedulerConfig({ enabled, resultsCheckIntervalMinutes: interval });
-    res.json({
-      ok: true,
-      schedulerActive: enabled,
-      resultsCheckIntervalMinutes: interval,
-    });
-  });
+  app.get(
+    '/api/archive',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (!isPostgresConfigured()) {
+        res.json({ dates: [] });
+        return;
+      }
+      res.json({ dates: await listArchiveDates() });
+    })
+  );
+
+  app.get(
+    '/api/performance',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (!isPostgresConfigured()) {
+        res.json({
+          overall: {
+            totalPredictions: 0,
+            won: 0,
+            lost: 0,
+            voided: 0,
+            pending: 0,
+            postponedOrAbandoned: 0,
+            unconfirmed: 0,
+            settledNonVoid: 0,
+            winRate: null,
+            roiPercent: null,
+            avgEstimatedProbability: null,
+            brierScore: null,
+            logLoss: null,
+          },
+          bySport: [],
+          byCompetition: [],
+          bySource: [],
+          byMarket: [],
+          byConfidence: [],
+          byDate: [],
+          byModelVersion: [],
+          calibrationBuckets: [],
+          sourceComparison: [],
+          betpulseVsSources: [],
+          learningInsights: {
+            sampleSizeSufficient: false,
+            minimumSampleThreshold: 30,
+            settledCount: 0,
+            strongestSport: null,
+            weakestMarket: null,
+            calibrationDelta: null,
+            recommendations: [
+              'Connect Supabase PostgreSQL (SUPABASE_DB_URL) to view historical performance records.',
+            ],
+          },
+        });
+        return;
+      }
+      res.json(await getPerformanceSummary());
+    })
+  );
+
+  app.get(
+    '/api/admin/logs',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      res.json({
+        scanLogs: await getRecentScanLogs(50),
+        resultLogs: await getRecentResultLogs(60),
+        modelVersions: await getModelVersions(),
+        adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      });
+    })
+  );
+
+  app.post(
+    '/api/pipeline/run',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const dateKey = getLagosDateKey();
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'DAILY_SCAN',
+        dateKey,
+        idempotencyKey: `daily-scan:${dateKey}:manual`,
+        payload: { triggerType: 'MANUAL' },
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `A daily scan job for ${dateKey} is already queued/running (${job.currentStage}, ${job.progressPercent}%).`
+          : `Queued durable daily prediction scan job for ${dateKey}.`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/pipeline/scheduled',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const dateKey = getLagosDateKey();
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'DAILY_SCAN',
+        dateKey,
+        idempotencyKey: `daily-scan:${dateKey}:scheduled`,
+        payload: { triggerType: 'SCHEDULED_7AM' },
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `Scheduled scan job for ${dateKey} already active.`
+          : `Queued scheduled 07:00 WAT daily scan job for ${dateKey}.`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/pipeline/retry-source',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const sourceId = String(req.body?.sourceId || '') as SourceId;
+      if (!VALID_SOURCES.includes(sourceId)) {
+        res.status(400).json({ error: 'Invalid sourceId.' });
+        return;
+      }
+      const dateKey = getLagosDateKey();
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'SOURCE_RETRY',
+        dateKey,
+        idempotencyKey: `source-retry:${dateKey}:${sourceId}`,
+        payload: { triggerType: 'RETRY', onlySourceId: sourceId },
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `Retry job for ${sourceId} is already queued/running.`
+          : `Queued durable retry scan for ${sourceId}.`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/results/verify',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : undefined;
+      if (dateKey && !isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const targetDate = dateKey ?? getLagosDateKey();
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'RESULTS_CHECK',
+        dateKey: targetDate,
+        idempotencyKey: `results-check:${targetDate}`,
+        payload: { targetDateKey: dateKey },
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `Results verification job for ${targetDate} is already running.`
+          : `Queued results verification job for ${targetDate}.`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/scheduler',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const enabled = Boolean(req.body?.enabled);
+      const interval = Number(req.body?.resultsCheckIntervalMinutes ?? 30);
+      if (!Number.isFinite(interval) || interval < 5 || interval > 180) {
+        res.status(400).json({ error: 'resultsCheckIntervalMinutes must be between 5 and 180.' });
+        return;
+      }
+      await updateSchedulerConfig({ enabled, resultsCheckIntervalMinutes: interval });
+      res.json({
+        ok: true,
+        schedulerActive: enabled,
+        resultsCheckIntervalMinutes: interval,
+        schedulerAuthority: getSchedulerAuthority(),
+      });
+    })
+  );
 
   // ============================================================
   // SPORTYBET BETTING DESK ENDPOINTS
   // ============================================================
 
-  app.get('/api/sportybet/desk/:dateKey', (req: Request, res: Response) => {
-    const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
-    const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
-    if (!isValidDateKey(dateKey)) {
-      res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
-      return;
-    }
+  app.get(
+    '/api/sportybet/desk/:dateKey',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+        return;
+      }
 
-    syncSportyBetSlipsSettlement(dateKey);
-    const slips = getActiveSportyBetSlipsByDate(dateKey);
-    const versionHistory = getSportyBetSlipHistoryByDate(dateKey);
-    const verifications = getSportyBetVerificationsByDate(dateKey);
-    const verifiedCount = verifications.filter(
-      (v) => v.availabilityStatus === 'VERIFIED' || v.availabilityStatus === 'ODDS_CHANGED'
-    ).length;
-    const unavailableVerifications = verifications.filter(
-      (v) => v.availabilityStatus !== 'VERIFIED' && v.availabilityStatus !== 'ODDS_CHANGED'
-    );
-    const lastVerifiedAt =
-      verifications.length > 0
-        ? verifications.reduce((latest, v) => (v.verifiedAt > latest ? v.verifiedAt : latest), verifications[0].verifiedAt)
-        : slips[0]?.lastVerifiedAt ?? null;
+      if (!isPostgresConfigured()) {
+        const emptyDesk: SportyBetDeskResponse = {
+          dateKey,
+          displayDate: formatLagosDisplayDate(dateKey),
+          slips: [],
+          versionHistory: [],
+          verifications: [],
+          unavailableVerifications: [],
+          approvals: {},
+          summary: {
+            totalChecked: 0,
+            verifiedCount: 0,
+            unavailableCount: 0,
+            approvedCount: 0,
+            rejectedCount: 0,
+            pendingApprovalCount: 0,
+            lastVerifiedAt: null,
+            maxSelectionsCap: 12,
+          },
+        };
+        res.json(emptyDesk);
+        return;
+      }
 
-    const payload: SportyBetDeskResponse = {
-      dateKey,
-      displayDate: formatLagosDisplayDate(dateKey),
-      slips,
-      versionHistory,
-      verifications,
-      unavailableVerifications,
-      summary: {
-        totalChecked: verifications.length,
-        verifiedCount,
-        unavailableCount: unavailableVerifications.length,
-        lastVerifiedAt,
-        maxSelectionsCap: getSportyBetMaxSelectionsCap(),
-      },
-    };
-    res.json(payload);
-  });
+      const [slips, versionHistory, verifications, approvalsMap, maxSelectionsCap] = await Promise.all([
+        getActiveSportyBetSlipsByDate(dateKey),
+        getSportyBetSlipHistoryByDate(dateKey),
+        getSportyBetVerificationsByDate(dateKey),
+        getSportyBetApprovalsByDate(dateKey),
+        getSportyBetMaxSelectionsCap(),
+      ]);
 
-  app.get('/api/sportybet/performance', (_req: Request, res: Response) => {
-    syncSportyBetSlipsSettlement();
-    res.json({ categories: getSportyBetPerformance() });
-  });
+      const verifiedList = verifications.filter(
+        (v) => v.availabilityStatus === 'VERIFIED' || v.availabilityStatus === 'ODDS_CHANGED'
+      );
+      const verifiedCount = verifiedList.length;
+      const unavailableVerifications = verifications.filter(
+        (v) => v.availabilityStatus !== 'VERIFIED' && v.availabilityStatus !== 'ODDS_CHANGED'
+      );
+      const lastVerifiedAt =
+        verifications.length > 0
+          ? verifications.reduce((latest, v) => (v.verifiedAt > latest ? v.verifiedAt : latest), verifications[0].verifiedAt)
+          : slips[0]?.lastVerifiedAt ?? null;
 
-  app.get('/api/sportybet/history', (_req: Request, res: Response) => {
-    syncSportyBetSlipsSettlement();
-    res.json(getSportyBetAllTimeHistory());
-  });
+      let approvedCount = 0;
+      let rejectedCount = 0;
+      for (const v of verifiedList) {
+        const appEntry = approvalsMap.get(v.predictionId);
+        if (appEntry?.approvalStatus === 'APPROVED') approvedCount++;
+        else if (appEntry?.approvalStatus === 'REJECTED') rejectedCount++;
+      }
+      const pendingApprovalCount = Math.max(0, verifiedList.length - approvedCount - rejectedCount);
 
-  app.get('/api/sportybet/logs', (_req: Request, res: Response) => {
-    res.json({ requestLogs: getRecentSportyBetRequestLogs(60) });
-  });
+      const payload: SportyBetDeskResponse = {
+        dateKey,
+        displayDate: formatLagosDisplayDate(dateKey),
+        slips,
+        versionHistory,
+        verifications,
+        unavailableVerifications,
+        approvals: Object.fromEntries(approvalsMap.entries()),
+        summary: {
+          totalChecked: verifications.length,
+          verifiedCount,
+          unavailableCount: unavailableVerifications.length,
+          approvedCount,
+          rejectedCount,
+          pendingApprovalCount,
+          lastVerifiedAt,
+          maxSelectionsCap,
+        },
+      };
+      res.json(payload);
+    })
+  );
 
-  app.post('/api/sportybet/generate', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const rawDate = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
-    if (!isValidDateKey(rawDate)) {
-      res.status(400).json({ error: 'Invalid dateKey.' });
-      return;
-    }
-    const result = await buildDailySportyBetDesk({
-      dateKey: rawDate,
-      forceRegenerate: Boolean(req.body?.force),
-    });
-    res.status(result.ok ? 200 : 400).json(result);
-  });
+  app.get(
+    '/api/sportybet/performance',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (!isPostgresConfigured()) {
+        res.json({ categories: [] });
+        return;
+      }
+      res.json({ categories: await getSportyBetPerformance() });
+    })
+  );
 
-  app.post('/api/sportybet/regenerate-slip', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const rawDate = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
-    const category = String(req.body?.category || '') as SlipCategory;
-    if (!isValidDateKey(rawDate)) {
-      res.status(400).json({ error: 'Invalid dateKey.' });
-      return;
-    }
-    if (!VALID_SLIP_CATEGORIES.includes(category)) {
-      res.status(400).json({ error: 'Invalid slip category.' });
-      return;
-    }
-    const result = await buildDailySportyBetDesk({
-      dateKey: rawDate,
-      onlyCategory: category,
-      forceRegenerate: Boolean(req.body?.force),
-    });
-    res.status(result.ok ? 200 : 400).json(result);
-  });
+  app.get(
+    '/api/sportybet/history',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (!isPostgresConfigured()) {
+        res.json({
+          slips: [],
+          totals: {
+            totalTickets: 0,
+            won: 0,
+            lost: 0,
+            voided: 0,
+            partiallySettled: 0,
+            pending: 0,
+            unconfirmed: 0,
+          },
+        });
+        return;
+      }
+      res.json(await getSportyBetAllTimeHistory());
+    })
+  );
 
-  app.post('/api/sportybet/refresh-odds', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const rawDate = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
-    if (!isValidDateKey(rawDate)) {
-      res.status(400).json({ error: 'Invalid dateKey.' });
-      return;
-    }
-    const result = await refreshActiveSlipsOdds(rawDate);
-    res.status(result.ok ? 200 : 400).json(result);
-  });
+  app.get(
+    '/api/sportybet/logs',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      res.json({ requestLogs: await getRecentSportyBetRequestLogs(60) });
+    })
+  );
 
-  app.post('/api/sportybet/retry-code', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const slipId = String(req.body?.slipId || '').trim();
-    if (!slipId) {
-      res.status(400).json({ error: 'slipId is required.' });
-      return;
-    }
-    const result = await retrySlipBookingCodeGeneration(slipId);
-    res.status(result.slip ? 200 : 404).json(result);
-  });
+  app.post(
+    '/api/sportybet/verify-candidates',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const predictions = await getAnalyzedPredictionsByDate(dateKey);
+      if (predictions.length === 0) {
+        res.status(400).json({
+          ok: false,
+          error: `No BetPulse predictions found for ${dateKey}. Run the daily prediction scan first.`,
+        });
+        return;
+      }
 
-  app.post('/api/sportybet/verify-code', requireAdminIfConfigured, async (req: Request, res: Response) => {
-    const code = String(req.body?.code || '').trim();
-    const slipId = req.body?.slipId ? String(req.body.slipId).trim() : undefined;
-    if (!code) {
-      res.status(400).json({ error: 'Booking code is required.' });
-      return;
-    }
-    const result = await verifyExistingOrManualBookingCode({ code, slipId });
-    res.json(result);
-  });
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'SPORTYBET_VERIFY',
+        dateKey,
+        idempotencyKey: `sportybet-verify:${dateKey}`,
+        payload: {},
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `SportyBet candidate verification for ${dateKey} is already in progress.`
+          : `Queued live SportyBet candidate verification for ${dateKey}. Review and approve selections before building slips.`,
+      });
+    })
+  );
 
-  app.post('/api/sportybet/config', requireAdminIfConfigured, (req: Request, res: Response) => {
-    const cap = Number(req.body?.maxSelectionsCap ?? 12);
-    if (!Number.isFinite(cap) || cap < 3 || cap > 25) {
-      res.status(400).json({ error: 'maxSelectionsCap must be between 3 and 25.' });
-      return;
-    }
-    const saved = setSportyBetMaxSelectionsCap(cap);
-    res.json({ ok: true, maxSelectionsCap: saved });
-  });
+  app.post(
+    '/api/sportybet/approvals',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+
+      const rawItems = Array.isArray(req.body?.items)
+        ? (req.body.items as Array<{
+            predictionId?: unknown;
+            approvalStatus?: unknown;
+            note?: unknown;
+          }>)
+        : req.body?.predictionId
+          ? [
+              {
+                predictionId: req.body.predictionId,
+                approvalStatus: req.body.approvalStatus,
+                note: req.body.note,
+              },
+            ]
+          : [];
+
+      if (rawItems.length === 0) {
+        res.status(400).json({ error: 'Provide predictionId + approvalStatus or items array.' });
+        return;
+      }
+
+      const predictions = await getAnalyzedPredictionsByDate(dateKey);
+      const predMap = new Map(predictions.map((p) => [p.id, p]));
+      const verifMap = new Map(
+        (await getSportyBetVerificationsByDate(dateKey)).map((v) => [v.predictionId, v])
+      );
+
+      const cleanItems: Array<{
+        predictionId: string;
+        approvalStatus: SportyBetApprovalStatus;
+        note?: string | null;
+      }> = [];
+
+      for (const item of rawItems) {
+        const predictionId = String(item.predictionId || '').trim();
+        const approvalStatus = String(item.approvalStatus || '').trim() as SportyBetApprovalStatus;
+        if (!predictionId || !VALID_APPROVAL_STATUSES.includes(approvalStatus)) {
+          res.status(400).json({ error: 'Invalid predictionId or approvalStatus.' });
+          return;
+        }
+        const pred = predMap.get(predictionId);
+        if (!pred) {
+          res.status(404).json({ error: `Prediction ${predictionId} not found for ${dateKey}.` });
+          return;
+        }
+        if (approvalStatus === 'APPROVED') {
+          const verif = verifMap.get(predictionId);
+          if (
+            verif &&
+            verif.sportybetOdds !== null &&
+            !evaluateLiveSportyBetSelection(pred, verif.sportybetOdds).ok
+          ) {
+            res.status(400).json({
+              error: `Cannot approve ${pred.fixture}: fails live-price EV / tier eligibility check (${evaluateLiveSportyBetSelection(pred, verif.sportybetOdds).reason}).`,
+            });
+            return;
+          }
+          if (pred.decision !== 'PUBLISHED') {
+            res.status(400).json({
+              error: `Cannot approve ${pred.fixture}: decision "${pred.decision}" (${pred.confidence}) is excluded from SportyBet slips.`,
+            });
+            return;
+          }
+        }
+        cleanItems.push({
+          predictionId,
+          approvalStatus,
+          note: item.note ? String(item.note) : null,
+        });
+      }
+
+      if (cleanItems.length === 1) {
+        await setSportyBetSelectionApproval({ dateKey, ...cleanItems[0] });
+      } else {
+        await batchSetSportyBetApprovals({ dateKey, items: cleanItems });
+      }
+
+      const approvalsMap = await getSportyBetApprovalsByDate(dateKey);
+      const approvals = Object.fromEntries(approvalsMap.entries());
+      const approvedCount = Array.from(approvalsMap.values()).filter(
+        (a) => a.approvalStatus === 'APPROVED'
+      ).length;
+      res.json({
+        ok: true,
+        dateKey,
+        approvals,
+        approvedCount,
+        message: `Updated approval status for ${cleanItems.length} selection(s) (${approvedCount} approved for slip generation).`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/sportybet/generate',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawDate = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(rawDate)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+
+      const predictions = await getAnalyzedPredictionsByDate(rawDate);
+      if (predictions.length === 0) {
+        res.status(400).json({
+          ok: false,
+          error: `No BetPulse predictions found for ${rawDate}. Run the daily prediction scan first.`,
+        });
+        return;
+      }
+
+      const bypassApprovalCheck = Boolean(req.body?.bypassApprovalCheck);
+      if (!bypassApprovalCheck) {
+        const approvals = await getSportyBetApprovalsByDate(rawDate);
+        const approvedCount = Array.from(approvals.values()).filter(
+          (a) => a.approvalStatus === 'APPROVED'
+        ).length;
+        if (approvedCount === 0) {
+          res.status(400).json({
+            ok: false,
+            awaitingApproval: true,
+            message:
+              'User approval required: verify candidates on SportyBet Nigeria and approve at least one qualifying selection before generating slips.',
+          });
+          return;
+        }
+      }
+
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'SPORTYBET_BUILD',
+        dateKey: rawDate,
+        idempotencyKey: `sportybet-build:${rawDate}:ALL`,
+        payload: { bypassApprovalCheck },
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `Slip generation job for ${rawDate} is already queued/running.`
+          : `Queued live-price re-check & slip generation job for ${rawDate}.`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/sportybet/regenerate-slip',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawDate = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      const category = String(req.body?.category || '') as SlipCategory;
+      if (!isValidDateKey(rawDate)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      if (!VALID_SLIP_CATEGORIES.includes(category)) {
+        res.status(400).json({ error: 'Invalid slip category.' });
+        return;
+      }
+
+      const bypassApprovalCheck = Boolean(req.body?.bypassApprovalCheck);
+      if (!bypassApprovalCheck) {
+        const approvals = await getSportyBetApprovalsByDate(rawDate);
+        const approvedCount = Array.from(approvals.values()).filter(
+          (a) => a.approvalStatus === 'APPROVED'
+        ).length;
+        if (approvedCount === 0) {
+          res.status(400).json({
+            ok: false,
+            awaitingApproval: true,
+            message:
+              'User approval required: approve at least one SportyBet-verified selection before regenerating slips.',
+          });
+          return;
+        }
+      }
+
+      const { job, deduplicated } = await enqueueBackgroundJob({
+        jobType: 'SPORTYBET_BUILD',
+        dateKey: rawDate,
+        idempotencyKey: `sportybet-build:${rawDate}:${category}`,
+        payload: { onlyCategory: category, bypassApprovalCheck },
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+      res.status(202).json({
+        ok: true,
+        queued: true,
+        deduplicated,
+        job,
+        message: deduplicated
+          ? `Slip regeneration for ${category} is already running.`
+          : `Queued live-price re-check & regeneration for ${category}.`,
+      });
+    })
+  );
+
+  app.post(
+    '/api/sportybet/refresh-odds',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawDate = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(rawDate)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const result = await refreshActiveSlipsOdds(rawDate);
+      res.status(result.ok ? 200 : 400).json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/retry-code',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const slipId = String(req.body?.slipId || '').trim();
+      if (!slipId) {
+        res.status(400).json({ error: 'slipId is required.' });
+        return;
+      }
+      const result = await retrySlipBookingCodeGeneration(slipId);
+      res.status(result.slip ? 200 : 404).json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/verify-code',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const code = String(req.body?.code || '').trim();
+      const slipId = req.body?.slipId ? String(req.body.slipId).trim() : undefined;
+      if (!code) {
+        res.status(400).json({ error: 'Booking code is required.' });
+        return;
+      }
+      const result = await verifyExistingOrManualBookingCode({ code, slipId });
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/config',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const cap = Number(req.body?.maxSelectionsCap ?? 12);
+      if (!Number.isFinite(cap) || cap < 3 || cap > 25) {
+        res.status(400).json({ error: 'maxSelectionsCap must be between 3 and 25.' });
+        return;
+      }
+      const saved = await setSportyBetMaxSelectionsCap(cap);
+      res.json({ ok: true, maxSelectionsCap: saved });
+    })
+  );
 
   // Vite dev middleware vs production dist serving
   const isProd = process.env.NODE_ENV === 'production';
@@ -415,11 +1095,20 @@ async function startServer() {
     });
   }
 
-  startSchedulers();
-  ensureTodayDataOnStartup();
+  if (isPostgresConfigured()) {
+    try {
+      await initDatabase();
+      await startSchedulers();
+      await ensureTodayDataOnStartup();
+    } catch (err) {
+      console.error('[server] Database startup warning (serving HTTP without background jobs):', err);
+    }
+  } else {
+    console.warn('[server] SUPABASE_DB_URL / DATABASE_URL not set; serving web UI with read-only unconfigured DB notice.');
+  }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[server] Aegis Quant Sports running on http://0.0.0.0:${PORT}`);
+    console.log(`[server] BetPulse AI running on http://0.0.0.0:${PORT}`);
   });
 }
 

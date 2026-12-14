@@ -4,6 +4,7 @@ import type {
   AnalyzedPrediction,
   DailyReport,
   RawPrediction,
+  ScanDiagnosticsReport,
   SportyBetVerificationRecord,
   SystemStatusResponse,
 } from './types/prediction';
@@ -27,10 +28,14 @@ const DEFAULT_STATUS: SystemStatusResponse = {
   nextScheduledScan: '',
   schedulerActive: true,
   schedulerCron: '0 7 * * *',
+  schedulerAuthority: 'external',
   resultsCheckIntervalMinutes: 30,
   isPipelineRunning: false,
+  databaseConfigured: true,
+  activeJob: null,
+  recentJobs: [],
   lastSuccessfulScan: null,
-  activeModelVersion: 'v2.3.0-quant-multisport',
+  activeModelVersion: 'v2.4.0-durable-multi-sport',
   providers: [],
 };
 
@@ -39,7 +44,7 @@ const DEFAULT_REPORT: DailyReport = {
   displayDate: '',
   publishedAt: '',
   status: 'NOT_RUN',
-  modelVersion: 'v2.3.0-quant-multisport',
+  modelVersion: 'v2.4.0-durable-multi-sport',
   totalWebsitesScanned: 0,
   totalSectionsDiscovered: 0,
   totalSectionsScanned: 0,
@@ -48,6 +53,7 @@ const DEFAULT_REPORT: DailyReport = {
   totalPublished: 0,
   totalRisky: 0,
   totalRejected: 0,
+  totalSourceOnly: 0,
   sportsCovered: [],
   coverageReports: [],
 };
@@ -60,6 +66,7 @@ export default function App() {
   const [report, setReport] = useState<DailyReport>(DEFAULT_REPORT);
   const [predictions, setPredictions] = useState<AnalyzedPrediction[]>([]);
   const [rawPredictions, setRawPredictions] = useState<RawPrediction[]>([]);
+  const [diagnostics, setDiagnostics] = useState<ScanDiagnosticsReport | null>(null);
   const [sportybetVerifications, setSportybetVerifications] = useState<SportyBetVerificationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [runningPipeline, setRunningPipeline] = useState(false);
@@ -73,14 +80,15 @@ export default function App() {
 
   const fetchDashboardData = useCallback(async () => {
     try {
-      const [statusRes, dailyRes] = await Promise.all([
+      const [statusRes, dailyRes, diagRes] = await Promise.all([
         fetch('/api/status'),
         fetch('/api/daily/today'),
+        fetch('/api/daily/today/diagnostics'),
       ]);
       if (statusRes.ok) {
         const s = (await statusRes.json()) as SystemStatusResponse;
         setStatus(s);
-        setRunningPipeline(s.isPipelineRunning);
+        setRunningPipeline(s.isPipelineRunning || Boolean(s.activeJob));
       }
       if (dailyRes.ok) {
         const d = (await dailyRes.json()) as {
@@ -94,6 +102,10 @@ export default function App() {
         setRawPredictions(d.rawPredictions ?? []);
         setSportybetVerifications(d.sportybetVerifications ?? []);
       }
+      if (diagRes.ok) {
+        const dg = (await diagRes.json()) as { diagnostics?: ScanDiagnosticsReport | null };
+        setDiagnostics(dg.diagnostics ?? null);
+      }
       setBannerError(null);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Unable to reach backend API.');
@@ -106,17 +118,17 @@ export default function App() {
     void fetchDashboardData();
   }, [fetchDashboardData]);
 
-  // Automatically poll while a startup or manual scan is running so UI populates as soon as it finishes
+  // Automatically poll while a durable background job is running so UI shows progress and populates on completion
   useEffect(() => {
-    if (!runningPipeline && !status.isPipelineRunning) return;
+    if (!runningPipeline && !status.isPipelineRunning && !status.activeJob) return;
     const timer = window.setInterval(() => {
       void fetchDashboardData();
-    }, 2500);
+    }, 2000);
     return () => window.clearInterval(timer);
-  }, [runningPipeline, status.isPipelineRunning, fetchDashboardData]);
+  }, [runningPipeline, status.isPipelineRunning, status.activeJob, fetchDashboardData]);
 
   const handleRunAnalysis = async (overridePasscode?: string) => {
-    if (runningPipeline) return;
+    if (runningPipeline || status.isPipelineRunning) return;
     setRunningPipeline(true);
     setBannerError(null);
     try {
@@ -128,15 +140,16 @@ export default function App() {
       if (res.status === 401) {
         setShowPasscodePrompt(true);
         setBannerError(data.error || 'Admin passcode required to trigger a manual scan.');
+        setRunningPipeline(false);
       } else if (!res.ok) {
         setBannerError(data.error || 'Analysis run could not be started.');
+        setRunningPipeline(false);
       } else {
         setShowPasscodePrompt(false);
         await fetchDashboardData();
       }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Network error during analysis run.');
-    } finally {
       setRunningPipeline(false);
     }
   };
@@ -175,7 +188,7 @@ export default function App() {
             BetPulse AI
           </a>
 
-          {/* Zone 2: 4 concise single-line text nav links */}
+          {/* Zone 2: concise single-line text nav links */}
           <nav className="hidden md:flex items-center gap-6" aria-label="Primary navigation">
             {navItems.map((item) => (
               <button
@@ -202,7 +215,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{runningPipeline ? 'Running Scan...' : 'Run Analysis Now'}</span>
+              <span>{runningPipeline ? 'Job Running...' : 'Run Analysis Now'}</span>
             </button>
 
             <button
@@ -244,6 +257,43 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+        {status.databaseConfigured === false && (
+          <div
+            role="status"
+            className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            <strong>Supabase PostgreSQL not configured on this runtime:</strong> set{' '}
+            <code className="font-mono text-xs">SUPABASE_DB_URL</code> in the server environment to load persistent daily scans, SportyBet Desk records, and background jobs.
+          </div>
+        )}
+
+        {status.activeJob && (
+          <div
+            role="status"
+            className="mb-6 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold">
+                Background Job Active: {status.activeJob.jobType} ({status.activeJob.currentStage})
+              </span>
+              <span className="font-mono tabular-nums font-semibold">
+                {status.activeJob.progressPercent}% · Attempt {status.activeJob.attempt}/{status.activeJob.maxAttempts}
+              </span>
+            </div>
+            {status.activeJob.checkpoint?.message && (
+              <p className="mt-1 text-emerald-800 dark:text-emerald-300">
+                {status.activeJob.checkpoint.message}
+              </p>
+            )}
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-emerald-200 dark:bg-emerald-900">
+              <div
+                className="h-full bg-emerald-700 transition-all duration-300 dark:bg-emerald-400"
+                style={{ width: `${Math.max(4, status.activeJob.progressPercent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {bannerError && (
           <div
             role="alert"
@@ -277,6 +327,7 @@ export default function App() {
             report={report}
             predictions={predictions}
             rawPredictions={rawPredictions}
+            diagnostics={diagnostics}
             sportybetVerifications={sportybetVerifications}
             loading={loading}
             runningPipeline={runningPipeline}

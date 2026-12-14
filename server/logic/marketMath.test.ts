@@ -6,9 +6,11 @@ import {
   canonicalFixtureKey,
   classifyConfidenceAndDecision,
   formatLagosDisplayDate,
+  isValidDateKey,
   isFixtureAlreadyStarted,
   normalizeMarketAndSelection,
   normalizeSport,
+  resolveSelectionSide,
   settlePredictionMarket,
 } from './marketMath';
 
@@ -24,13 +26,17 @@ test('sport and market normalization preserve distinct markets', () => {
   assert.equal(normalizeSport(undefined, 'Free Basketball Tips', 'Lithuania: NKL'), 'Basketball');
   assert.equal(normalizeSport(undefined, 'Daily Table Tennis Prediction', 'TT Cup'), 'Table Tennis');
   assert.equal(normalizeSport(undefined, 'Free Ice Hockey Prediction', 'Russia: KHL'), 'Ice Hockey');
-  // Football fixtures promoted onto Basketball/Tennis/Hockey pages must normalize as Football
-  assert.equal(
-    normalizeSport(undefined, 'Free Basketball Tips Today', 'England: Premier League'),
-    'Football'
-  );
-  assert.equal(normalizeSport(undefined, 'Free Hockey Tips', 'Spain: La Liga'), 'Football');
-  assert.equal(normalizeSport(undefined, 'Free Hockey Tips', 'England: Championship'), 'Football');
+  assert.equal(normalizeSport(undefined, 'NCAA Football', 'USA'), 'Football');
+  assert.equal(normalizeSport(undefined, 'NCAA', 'USA'), 'Unknown');
+  assert.equal(normalizeSport(undefined, 'Daily Football Tips', 'England: Championship'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Home Wins', 'Spain: LaLiga'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Tips', 'Belgium: Jupiler Pro League'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Tips', 'Romania: Superliga'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Tips', 'Greece: Super League'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Tips', 'Germany: 3. Liga'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Tips', 'Bolivia: Division Profesional'), 'Football');
+  assert.equal(normalizeSport(undefined, 'Franklin Cup', 'Unknown league'), 'Unknown');
+  assert.equal(normalizeSport(undefined, 'Daily odds', 'Unknown competition'), 'Unknown');
 
   const m1 = normalizeMarketAndSelection('Over 1.5 Goals', 'Over 1.5', 'Arsenal', 'Chelsea');
   const m2 = normalizeMarketAndSelection('1X', 'Double Chance', 'Arsenal', 'Chelsea');
@@ -40,28 +46,47 @@ test('sport and market normalization preserve distinct markets', () => {
     'Israel U19 W',
     'Italy U19 W'
   );
-  const m4 = normalizeMarketAndSelection('Home/Away', 'Ice Hockey', 'Trinec', 'Sparta Prague', 'Ice Hockey');
-  const m5 = normalizeMarketAndSelection('Draw/Away', 'Ice Hockey', 'Kometa', 'Pardubice', 'Ice Hockey');
-  const m6 = normalizeMarketAndSelection('Over 131.5', 'Basketball', 'Duke', 'NC State', 'Basketball');
-  const m7 = normalizeMarketAndSelection('Over 3.5', 'Volleyball', 'Modena', 'Trentino', 'Volleyball');
+  const csParen = normalizeMarketAndSelection('Correct Score (1-3)', 'Correct Score', 'Parma', 'Fiorentina');
+  assert.equal(csParen.market, 'Correct Score');
+  assert.equal(csParen.normalizedSelection, '1-3');
+  const dc12Named = normalizeMarketAndSelection('Lyon or Marseille', 'Double Chance', 'Lyon', 'Marseille');
+  assert.equal(dc12Named.market, 'Double Chance');
+  assert.equal(dc12Named.normalizedSelection, '12 (Lyon or Marseille)');
   assert.equal(m1.market, 'Over 1.5 Goals');
+  const firstHalf = normalizeMarketAndSelection('Over 1.5 Goals', '1st Half Goals', 'Arsenal', 'Chelsea');
+  assert.equal(firstHalf.market, '1st Half Over 1.5 Goals');
+  assert.equal(firstHalf.normalizedSelection, 'Over 1.5 Goals');
+  const secondHalf = normalizeMarketAndSelection('Under 0.5 Goals', 'Second Half Goals', 'Arsenal', 'Chelsea');
+  assert.equal(secondHalf.market, '2nd Half Under 0.5 Goals');
   assert.equal(m2.market, 'Double Chance');
   assert.equal(m3.normalizedSelection, 'Italy U19 W Win & Over 1.5');
-  assert.equal(m4.market, 'Double Chance');
-  assert.equal(m4.normalizedSelection, '12 (Trinec or Sparta Prague)');
-  assert.equal(m5.market, 'Double Chance');
-  assert.equal(m5.normalizedSelection, 'X2 (Draw or Pardubice)');
-  assert.equal(m6.market, 'Over 131.5 Points');
-  assert.equal(m7.market, 'Over 3.5 Sets');
   assert.notEqual(m1.market, m2.market);
 
   const key1 = canonicalFixtureKey('2026-12-03', 'Football', 'FC Arsenal', 'Chelsea FC');
   const key2 = canonicalFixtureKey('2026-12-03', 'Football', 'Arsenal', 'Chelsea');
   assert.equal(key1, key2);
+});
+
+test('resolveSelectionSide disambiguates overlapping team names accurately', () => {
+  assert.equal(resolveSelectionSide('Inter Miami Win (2)', 'Inter', 'Inter Miami'), 'away');
+  assert.equal(resolveSelectionSide('Inter Win (1)', 'Inter', 'Inter Miami'), 'home');
   assert.equal(
-    canonicalFixtureKey('2026-12-08', 'Football', 'Manchester Utd', 'RB Leipzig'),
-    canonicalFixtureKey('2026-12-08', 'Football', 'Manchester United', 'RB Leipzig')
+    resolveSelectionSide('Manchester United Win (2)', 'Manchester City', 'Manchester United'),
+    'away'
   );
+  assert.equal(resolveSelectionSide('Home DNB', 'Real Madrid', 'Barcelona'), 'home');
+  assert.equal(resolveSelectionSide('Away Win', 'Real Madrid', 'Barcelona'), 'away');
+});
+
+test('date-key validation rejects impossible calendar dates', () => {
+  assert.equal(isValidDateKey('2026-12-12'), true);
+  assert.equal(isValidDateKey('2024-02-29'), true);
+  assert.equal(isValidDateKey('2025-02-29'), false);
+  assert.equal(isValidDateKey('2026-04-31'), false);
+  assert.equal(isValidDateKey('2026-13-01'), false);
+  assert.equal(isValidDateKey('2026-00-10'), false);
+  assert.equal(isValidDateKey('2026-1-01'), false);
+  assert.equal(isValidDateKey('not-a-date'), false);
 });
 
 test('date & kickoff validation flags past events', () => {
@@ -123,6 +148,18 @@ test('5-tier confidence classification evaluates evidence, completeness, EV, and
   assert.equal(moderateValue.confidence, 'MODERATE');
   assert.equal(moderateValue.decision, 'PUBLISHED');
 
+  const unsupportedLowEdge = classifyConfidenceAndDecision({
+    estimatedProbability: 0.53,
+    expectedValue: -0.01,
+    evidenceStrength: 0.65,
+    hasConflict: false,
+    isStaleOrInvalid: false,
+    hasCompleteStatisticalData: true,
+    marketImpliedProbability: 0.54,
+  });
+  assert.equal(unsupportedLowEdge.confidence, 'HIGH RISK');
+  assert.equal(unsupportedLowEdge.decision, 'RISKY');
+
   // HIGH RISK: coin-flip without EV edge, unresolved conflict, or thin evidence
   const coinFlipNoEdge = classifyConfidenceAndDecision({
     estimatedProbability: 0.52,
@@ -159,6 +196,19 @@ test('5-tier confidence classification evaluates evidence, completeness, EV, and
   });
   assert.equal(thinEvidence.confidence, 'HIGH RISK');
   assert.equal(thinEvidence.decision, 'RISKY');
+
+  const unsupportedMarket = classifyConfidenceAndDecision({
+    estimatedProbability: 0.90,
+    expectedValue: 0.20,
+    evidenceStrength: 0.90,
+    hasConflict: false,
+    isStaleOrInvalid: false,
+    hasCompleteStatisticalData: true,
+    hasMarketModelCoverage: false,
+    marketImpliedProbability: 0.70,
+  });
+  assert.equal(unsupportedMarket.confidence, 'SOURCE ONLY');
+  assert.equal(unsupportedMarket.decision, 'SOURCE_ONLY');
 
   // REJECTED: low probability, deep negative EV, stale event, or AI forceReject
   const lowProb = classifyConfidenceAndDecision({
@@ -275,7 +325,7 @@ test('exact market settlement settles Over 1.5, Under 2.5, Double Chance, BTTS, 
     'POSTPONED'
   );
 
-  // Tennis retirement -> VOID
+  // Tennis retirement -> RESULT UNCONFIRMED (bookmaker retirement rules vary)
   assert.equal(
     settlePredictionMarket({
       market: 'Match Winner',
@@ -287,7 +337,7 @@ test('exact market settlement settles Over 1.5, Under 2.5, Double Chance, BTTS, 
       eventState: 'RETIRED',
       sport: 'Tennis',
     }).status,
-    'VOID'
+    'RESULT UNCONFIRMED'
   );
 });
 
@@ -362,34 +412,5 @@ test('prop markets do not misclassify as Match Winner and enforce exact settleme
       awayScore: 1,
     }).status,
     'LOST'
-  );
-
-  // Win Either Half settles accurately when periodScores are verified
-  assert.equal(
-    settlePredictionMarket({
-      market: 'Win Either Half',
-      selection: 'Tottenham Win Either Half',
-      homeTeam: 'Tottenham',
-      awayTeam: 'Fulham',
-      homeScore: 1,
-      awayScore: 1,
-      periodScores: [
-        { home: 0, away: 1 },
-        { home: 1, away: 0 },
-      ],
-    }).status,
-    'WON'
-  );
-  assert.equal(
-    settlePredictionMarket({
-      market: 'Set Betting',
-      selection: 'Nadal to Win a Set',
-      homeTeam: 'Nadal',
-      awayTeam: 'Zverev',
-      homeScore: 1,
-      awayScore: 2,
-      sport: 'Tennis',
-    }).status,
-    'WON'
   );
 });

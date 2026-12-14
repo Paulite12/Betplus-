@@ -16,6 +16,7 @@ interface ArchiveDateEntry {
   totalPublished: number;
   totalRisky?: number;
   totalRejected: number;
+  totalSourceOnly?: number;
   sportsCovered: string[];
 }
 
@@ -77,7 +78,7 @@ export function ArchiveView() {
 
   const visiblePredictions = showRejected
     ? predictions
-    : predictions.filter((p) => p.decision !== 'REJECTED');
+    : predictions.filter((p) => p.decision === 'PUBLISHED');
 
   return (
     <div className="space-y-6">
@@ -102,7 +103,7 @@ export function ArchiveView() {
               >
                 {dates.map((d) => (
                   <option key={d.dateKey} value={d.dateKey}>
-                    {d.dateKey} — {d.totalPublished + (d.totalRisky ?? 0)} published
+                    {d.dateKey} — {d.totalPublished} qualified{d.totalRisky ? ` · ${d.totalRisky} high risk` : ''}
                   </option>
                 ))}
               </select>
@@ -123,7 +124,7 @@ export function ArchiveView() {
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                 }`}
               >
-                {d.dateKey} ({d.totalPublished + (d.totalRisky ?? 0)})
+                {d.dateKey} ({d.totalPublished} qualified)
               </button>
             ))}
           </div>
@@ -158,17 +159,37 @@ export function ArchiveView() {
                   <span className="mx-2">·</span>
                   Raw: <span className="font-mono tabular-nums">{report.totalRawCollected}</span>
                   <span className="mx-2">·</span>
-                  Published: <span className="font-mono tabular-nums">{report.totalPublished + report.totalRisky}</span>
+                  Qualified: <span className="font-mono tabular-nums">{report.totalPublished}</span>
+                  <span className="mx-2">·</span>
+                  High Risk: <span className="font-mono tabular-nums">{report.totalRisky}</span>
+                  <span className="mx-2">·</span>
+                  Source-Only: <span className="font-mono tabular-nums">{report.totalSourceOnly ?? 0}</span>
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setShowRejected((v) => !v)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {showRejected ? 'Hide Rejected Candidates' : `Show All (${predictions.length})`}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href={`/api/daily/${encodeURIComponent(report.dateKey)}/diagnostics/export.csv`}
+                  download={`betpulse-diagnostics-${report.dateKey}.csv`}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Diagnostics CSV
+                </a>
+                <a
+                  href={`/api/daily/${encodeURIComponent(report.dateKey)}/diagnostics/export.json`}
+                  download={`betpulse-diagnostics-${report.dateKey}.json`}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Diagnostics JSON
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setShowRejected((v) => !v)}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {showRejected ? 'Show Model-Qualified Only' : `Show Full Pool (${predictions.length})`}
+                </button>
+              </div>
             </div>
 
             <div className="space-y-3">

@@ -6,13 +6,14 @@ export type ConfidenceLevel =
   | 'MODERATE'
   | 'HIGH RISK'
   | 'SPECULATIVE'
+  | 'SOURCE ONLY'
   | 'REJECTED'
   | 'VERY HIGH CONFIDENCE'
   | 'HIGH CONFIDENCE'
   | 'MODERATE CONFIDENCE'
   | 'RISKY';
 
-export type DecisionStatus = 'PUBLISHED' | 'RISKY' | 'REJECTED';
+export type DecisionStatus = 'PUBLISHED' | 'RISKY' | 'REJECTED' | 'SOURCE_ONLY';
 
 export type SourceAgreementStatus =
   | 'AGREE_ALL'
@@ -42,7 +43,8 @@ export type SectionAccessStatus =
   | 'EMPTY'
   | 'INACCESSIBLE_RESTRICTED'
   | 'INACCESSIBLE_ERROR'
-  | 'BLOCKED_ROBOTS';
+  | 'BLOCKED_ROBOTS'
+  | 'UNSCANNED';
 
 export interface SectionAudit {
   url: string;
@@ -71,6 +73,7 @@ export interface SourceCoverageReport {
   sectionsScanned: number;
   sectionsFailed: number;
   sectionsRestricted: number;
+  sectionsUnscanned?: number;
   rawPredictionsCollected: number;
   uniqueFixturesCollected: number;
   marketsCollected: number;
@@ -187,6 +190,7 @@ export interface DailyReport {
   totalPublished: number;
   totalRisky: number;
   totalRejected: number;
+  totalSourceOnly?: number;
   sportsCovered: string[];
   coverageReports: SourceCoverageReport[];
   regressionAlerts?: string[];
@@ -312,6 +316,56 @@ export interface ProviderStatus {
   statusLabel: 'OPERATIONAL' | 'NOT CONFIGURED';
 }
 
+export type BackgroundJobType =
+  | 'DAILY_SCAN'
+  | 'SOURCE_RETRY'
+  | 'RESULTS_CHECK'
+  | 'SPORTYBET_VERIFY'
+  | 'SPORTYBET_BUILD';
+
+export type BackgroundJobStatus =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export interface BackgroundJobCheckpoint {
+  completedSources?: SourceId[];
+  currentSource?: SourceId | null;
+  completedSections?: number;
+  totalSections?: number;
+  message?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface BackgroundJobRecord {
+  id: string;
+  jobType: BackgroundJobType;
+  dateKey: string;
+  idempotencyKey: string | null;
+  status: BackgroundJobStatus;
+  payload: Record<string, unknown>;
+  checkpoint: BackgroundJobCheckpoint;
+  progressPercent: number;
+  currentStage: string;
+  processedItems: number;
+  totalItems: number;
+  attempt: number;
+  maxAttempts: number;
+  runAfter: string;
+  lockOwner: string | null;
+  lockExpiresAt: string | null;
+  resultSummary: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string;
+}
+
+export type SchedulerAuthorityMode = 'external' | 'in_process';
+
 export interface SystemStatusResponse {
   lagosDateKey: string;
   lagosDisplayDate: string;
@@ -319,8 +373,12 @@ export interface SystemStatusResponse {
   nextScheduledScan: string;
   schedulerActive: boolean;
   schedulerCron: string;
+  schedulerAuthority?: SchedulerAuthorityMode;
   resultsCheckIntervalMinutes: number;
   isPipelineRunning: boolean;
+  databaseConfigured?: boolean;
+  activeJob?: BackgroundJobRecord | null;
+  recentJobs?: BackgroundJobRecord[];
   lastSuccessfulScan: string | null;
   activeModelVersion: string;
   providers: ProviderStatus[];
@@ -451,6 +509,16 @@ export interface SportyBetRequestLog {
   createdAt: string;
 }
 
+export type SportyBetApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface SportyBetSelectionApproval {
+  dateKey: string;
+  predictionId: string;
+  approvalStatus: SportyBetApprovalStatus;
+  note: string | null;
+  updatedAt: string;
+}
+
 export interface SportyBetDeskResponse {
   dateKey: string;
   displayDate: string;
@@ -458,10 +526,14 @@ export interface SportyBetDeskResponse {
   versionHistory: SportyBetSlip[];
   verifications: SportyBetVerificationRecord[];
   unavailableVerifications: SportyBetVerificationRecord[];
+  approvals?: Record<string, SportyBetSelectionApproval>;
   summary: {
     totalChecked: number;
     verifiedCount: number;
     unavailableCount: number;
+    approvedCount?: number;
+    rejectedCount?: number;
+    pendingApprovalCount?: number;
     lastVerifiedAt: string | null;
     maxSelectionsCap: number;
   };
@@ -495,4 +567,135 @@ export interface SportyBetHistoryResponse {
     unconfirmed: number;
   };
 }
+
+export type DiagnosticStageNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+
+export type DiagnosticFailureCategory =
+  | 'GENUINE_REJECTION'
+  | 'MISSING_DATA'
+  | 'UNSUPPORTED_MARKET'
+  | 'STALE_FIXTURE'
+  | 'DUPLICATE'
+  | 'SYSTEM_ERROR';
+
+export interface DiagnosticReasonEntry {
+  code: string;
+  label: string;
+  category: DiagnosticFailureCategory;
+  stage: DiagnosticStageNumber;
+  detail: string;
+}
+
+export interface DiagnosticStageSummary {
+  stage: DiagnosticStageNumber;
+  name: string;
+  description: string;
+  enteredCount: number;
+  passedCount: number;
+  droppedCount: number;
+  passRatePercent: number;
+  dropRateOfTotalPercent: number;
+}
+
+export interface DiagnosticBreakdownRow {
+  key: string;
+  totalCollected: number;
+  deskEligible: number;
+  dropped: number;
+  eligibleRatePercent: number;
+  genuineRejections: number;
+  missingData: number;
+  unsupportedMarket: number;
+  staleFixture: number;
+  duplicates: number;
+  systemErrors: number;
+}
+
+export interface DiagnosticReasonBreakdownRow {
+  code: string;
+  label: string;
+  category: DiagnosticFailureCategory;
+  stage: DiagnosticStageNumber;
+  primaryDropCount: number;
+  totalOccurrences: number;
+  percentOfTotalCollected: number;
+}
+
+export interface DiagnosticExampleRecord {
+  rawId: string;
+  sourceId: SourceId;
+  sourceName: string;
+  sport: string;
+  competition: string;
+  fixture: string;
+  startTime: string;
+  market: string;
+  selection: string;
+  odds: number | null;
+  estimatedProbability: number | null;
+  expectedValue: number | null;
+  firstFailedStage: DiagnosticStageNumber;
+  firstFailedStageName: string;
+  primaryCategory: DiagnosticFailureCategory;
+  primaryReasonCode: string;
+  primaryReasonLabel: string;
+  explanation: string;
+  reasons: DiagnosticReasonEntry[];
+}
+
+export interface DiagnosticRecordTrace {
+  rawId: string;
+  candidateKey: string | null;
+  sourceId: SourceId;
+  sourceName: string;
+  sectionName: string;
+  sport: string;
+  competition: string;
+  fixture: string;
+  startTime: string;
+  market: string;
+  selection: string;
+  odds: number | null;
+  estimatedProbability: number | null;
+  expectedValue: number | null;
+  confidence: ConfidenceLevel | null;
+  decision: DecisionStatus | 'DUPLICATE_MERGED' | 'DROPPED';
+  outcome: 'DESK_ELIGIBLE' | 'DUPLICATE_MERGED' | 'EXCLUDED';
+  firstFailedStage: DiagnosticStageNumber | null;
+  primaryCategory: DiagnosticFailureCategory | null;
+  rejectionReasons: DiagnosticReasonEntry[];
+  explanation: string;
+}
+
+export interface ScanDiagnosticsReport {
+  dateKey: string;
+  generatedAt: string;
+  modelVersion: string;
+  reconstructedFromStoredData: boolean;
+  reconciliation: {
+    reportedTotalRawCollected: number;
+    totalRecordsTraced: number;
+    collectorPreFilterDropped: number;
+    storageRowDiscrepancy: number;
+    totalDeskEligible: number;
+    totalExcludedOrMerged: number;
+    isReconciled: boolean;
+    notes: string[];
+  };
+  stages: DiagnosticStageSummary[];
+  categoryTotals: Record<DiagnosticFailureCategory, number>;
+  bySource: DiagnosticBreakdownRow[];
+  bySport: DiagnosticBreakdownRow[];
+  byMarket: DiagnosticBreakdownRow[];
+  byRejectionReason: DiagnosticReasonBreakdownRow[];
+  examples: DiagnosticExampleRecord[];
+  systemIssues: Array<{
+    severity: 'ERROR' | 'WARNING';
+    scope: 'SOURCE' | 'PROVIDER' | 'STORAGE' | 'COLLECTOR';
+    title: string;
+    detail: string;
+  }>;
+  records?: DiagnosticRecordTrace[];
+}
+
 

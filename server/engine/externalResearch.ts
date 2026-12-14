@@ -1,16 +1,6 @@
 import { normalizeTeamName } from '../logic/marketMath';
+import { canonicalTeamKey, isSameMatchup, teamSimilarity } from '../logic/teamIdentity';
 import type { DeduplicatedCandidate } from '../collectors/deduplicator';
-
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit = {},
-  timeoutMs: number = 8000
-): Promise<Response> {
-  return fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-}
 
 export interface ExternalFixtureResearch {
   fixtureKey: string;
@@ -71,70 +61,75 @@ export interface ExternalResearchReport {
   };
 }
 
-const EXTERNAL_TEAM_ALIASES: Array<[RegExp, string]> = [
-  [/\bman(?:chester)?\s+utd\b|\bman\s+united\b/g, 'manchester united'],
-  [/\bman(?:chester)?\s+city\b/g, 'manchester city'],
-  [/\btottenham(?:\s+hotspur)?\b|\bspurs\b/g, 'tottenham hotspur'],
-  [/\bwolves\b|\bwolverhampton(?:\s+wanderers)?\b/g, 'wolverhampton wanderers'],
-  [/\binter(?:\s+milan|\s+milano)?\b|\binternazionale\b/g, 'internazionale'],
-  [/\bpsg\b|\bparis\s+sg\b|\bparis\s+st\s+germain\b|\bparis\s+saint\s+germain\b/g, 'paris saint germain'],
-  [/\bbayern(?:\s+munich|\s+munchen)?\b/g, 'bayern munchen'],
-  [/\batletico(?:\s+de)?\s+madrid\b/g, 'atletico madrid'],
-  [/\bathletic\s+(?:club|bilbao)\b/g, 'athletic bilbao'],
-];
-
 function canonicalizeExternalTeam(name: string): string {
-  let n = normalizeTeamName(name);
-  for (const [pat, rep] of EXTERNAL_TEAM_ALIASES) {
-    n = n.replace(pat, rep);
-  }
-  return n.replace(/\s+/g, ' ').trim();
+  return canonicalTeamKey(name);
 }
 
 function teamMatchScore(a: string, b: string): number {
-  const na = canonicalizeExternalTeam(a);
-  const nb = canonicalizeExternalTeam(b);
-  if (!na || !nb) return 0;
-  if (na === nb) return 1;
-  if (na.includes(nb) || nb.includes(na)) {
-    const minL = Math.min(na.length, nb.length);
-    const maxL = Math.max(na.length, nb.length);
-    if (minL >= 4) return 0.74 + (minL / maxL) * 0.24;
-  }
-  const ta = na.split(' ').filter((x) => x.length >= 2);
-  const tb = nb.split(' ').filter((x) => x.length >= 2);
-  if (!ta.length || !tb.length) return 0;
-  const setB = new Set(tb);
-  let overlap = 0;
-  for (const t of ta) {
-    if (setB.has(t)) overlap++;
-  }
-  return overlap === 0 ? 0 : (2 * overlap) / (ta.length + tb.length);
+  return teamSimilarity(a, b);
 }
 
-function isSameMatchup(
-  homeA: string,
-  awayA: string,
-  homeB: string,
-  awayB: string
-): boolean {
-  return teamMatchScore(homeA, homeB) >= 0.58 && teamMatchScore(awayA, awayB) >= 0.58;
+const ODDS_LEAGUE_MATCHERS: Record<string, { sports: string[]; terms: string[] }> = {
+  soccer_epl: { sports: ['football'], terms: ['premier league', 'epl', 'england premier'] },
+  soccer_spain_la_liga: { sports: ['football'], terms: ['la liga', 'laliga', 'spanish primera'] },
+  soccer_italy_serie_a: { sports: ['football'], terms: ['serie a', 'italian serie'] },
+  soccer_germany_bundesliga: { sports: ['football'], terms: ['bundesliga', 'german bundesliga'] },
+  soccer_france_ligue_one: { sports: ['football'], terms: ['ligue 1', 'ligue one'] },
+  soccer_uefa_champs_league: { sports: ['football'], terms: ['champions league', 'uefa champions', 'ucl'] },
+  soccer_uefa_europa_league: { sports: ['football'], terms: ['europa league', 'uefa europa'] },
+  basketball_nba: { sports: ['basketball'], terms: ['nba', 'national basketball association'] },
+  basketball_euroleague: { sports: ['basketball'], terms: ['euroleague'] },
+  icehockey_nhl: { sports: ['ice hockey'], terms: ['nhl', 'national hockey league'] },
+};
+
+export interface OddsSportDescriptor {
+  key: string;
+  group: string;
+  title: string;
+  active: boolean;
 }
 
-const DEFAULT_ODDS_SPORT_KEYS = [
-  'soccer_epl',
-  'soccer_spain_la_liga',
-  'soccer_italy_serie_a',
-  'soccer_germany_bundesliga',
-  'soccer_france_ligue_one',
-  'soccer_uefa_champs_league',
-  'soccer_uefa_europa_league',
-  'basketball_nba',
-  'basketball_ncaab',
-  'basketball_euroleague',
-  'icehockey_nhl',
-  'icehockey_sweden_hockey_league',
-];
+/** Select only odds leagues represented by actual candidate competitions.
+ * The free plan is limited, so unrelated default leagues must never be queried.
+ */
+export function selectOddsSportKeys(
+  activeSports: OddsSportDescriptor[],
+  candidates: Array<Pick<DeduplicatedCandidate, 'sport' | 'competition'>>,
+  maxKeys = 5
+): string[] {
+  const matches: Array<{ key: string; candidateCount: number; priority: number }> = [];
+  const orderedKeys = Object.keys(ODDS_LEAGUE_MATCHERS);
+
+  for (const sport of activeSports) {
+    if (!sport.active) continue;
+    const matcher = ODDS_LEAGUE_MATCHERS[sport.key.toLowerCase()];
+    if (!matcher) continue;
+    const group = sport.group.toLowerCase();
+    const groupMatches = matcher.sports.some((expected) =>
+      expected === 'football' ? group.includes('soccer') : group.includes(expected)
+    );
+    if (!groupMatches) continue;
+
+    const candidateCount = candidates.filter((candidate) => {
+      const candidateSport = candidate.sport.toLowerCase();
+      if (!matcher.sports.includes(candidateSport)) return false;
+      const competition = candidate.competition.toLowerCase().trim();
+      if (!competition) return false;
+      const title = sport.title.toLowerCase();
+      return competition.includes(title) || title.includes(competition) ||
+        matcher.terms.some((term) => competition.includes(term));
+    }).length;
+
+    if (candidateCount > 0) {
+      matches.push({ key: sport.key, candidateCount, priority: orderedKeys.indexOf(sport.key.toLowerCase()) });
+    }
+  }
+
+  return matches
+    .sort((a, b) => b.candidateCount - a.candidateCount || a.priority - b.priority)
+    .slice(0, Math.max(0, maxKeys))
+    .map((item) => item.key);
+}
 
 async function fetchTheOddsApiConsensus(
   candidates: DeduplicatedCandidate[]
@@ -168,10 +163,11 @@ async function fetchTheOddsApiConsensus(
     avgOverOdds?: number;
     avgUnderOdds?: number;
   }> = [];
+  const warnings: string[] = [];
 
   try {
     // 1. Discover active in-season sport keys to avoid querying off-season leagues
-    const sportsRes = await fetchWithTimeout(`https://api.the-odds-api.com/v4/sports?apiKey=${encodeURIComponent(apiKey)}`);
+    const sportsRes = await fetch(`https://api.the-odds-api.com/v4/sports?apiKey=${encodeURIComponent(apiKey)}`);
     if (!sportsRes.ok) {
       return { matches: [], warning: `The Odds API /sports returned HTTP ${sportsRes.status}` };
     }
@@ -182,70 +178,31 @@ async function fetchTheOddsApiConsensus(
       active: boolean;
     }>;
 
-    const candidateSports = new Set(candidates.map((c) => c.sport.toLowerCase()));
-    const candidateCompText = candidates.map((c) => c.competition.toLowerCase()).join(' | ');
-
-    const prioritized = [...activeSports].sort((a, b) => {
-      const aDef = DEFAULT_ODDS_SPORT_KEYS.indexOf(a.key);
-      const bDef = DEFAULT_ODDS_SPORT_KEYS.indexOf(b.key);
-      const aRank = aDef === -1 ? 999 : aDef;
-      const bRank = bDef === -1 ? 999 : bDef;
-      return aRank - bRank;
-    });
-
-    // Reserve dedicated per-sport slots so soccer keys cannot crowd out basketball/hockey/tennis/etc.
-    const chosenKeys: string[] = [];
-    const sportQuotas: Array<{ sportMatch: (g: string) => boolean; limit: number }> = [];
-    if (candidateSports.has('football')) sportQuotas.push({ sportMatch: (g) => g.includes('soccer'), limit: 5 });
-    if (candidateSports.has('basketball')) sportQuotas.push({ sportMatch: (g) => g.includes('basketball'), limit: 4 });
-    if (candidateSports.has('ice hockey')) sportQuotas.push({ sportMatch: (g) => g.includes('ice hockey'), limit: 3 });
-    if (candidateSports.has('tennis')) sportQuotas.push({ sportMatch: (g) => g.includes('tennis'), limit: 2 });
-    if (candidateSports.has('handball')) sportQuotas.push({ sportMatch: (g) => g.includes('handball'), limit: 2 });
-    if (candidateSports.has('volleyball')) sportQuotas.push({ sportMatch: (g) => g.includes('volleyball'), limit: 2 });
-    if (candidateSports.has('baseball')) sportQuotas.push({ sportMatch: (g) => g.includes('baseball'), limit: 2 });
-    if (candidateSports.has('rugby')) sportQuotas.push({ sportMatch: (g) => g.includes('rugby'), limit: 2 });
-
-    for (const q of sportQuotas) {
-      let added = 0;
-      for (const sp of prioritized) {
-        if (!sp.active || added >= q.limit || chosenKeys.length >= 14) break;
-        if (chosenKeys.includes(sp.key)) continue;
-        const g = sp.group.toLowerCase();
-        if (!q.sportMatch(g)) continue;
-        if (
-          DEFAULT_ODDS_SPORT_KEYS.includes(sp.key.toLowerCase()) ||
-          candidateCompText.includes(sp.title.toLowerCase()) ||
-          !g.includes('soccer')
-        ) {
-          chosenKeys.push(sp.key);
-          added++;
-        }
-      }
-    }
-
-    // Fallback to top active keys matching candidate sports if none matched titles
+    const chosenKeys = selectOddsSportKeys(activeSports, candidates, 5);
     if (chosenKeys.length === 0) {
-      for (const sp of activeSports) {
-        if (!sp.active) continue;
-        if (chosenKeys.length >= 6) break;
-        const g = sp.group.toLowerCase();
-        if (
-          (candidateSports.has('football') && g.includes('soccer')) ||
-          (candidateSports.has('basketball') && g.includes('basketball')) ||
-          (candidateSports.has('ice hockey') && g.includes('ice hockey')) ||
-          (candidateSports.has('tennis') && g.includes('tennis'))
-        ) {
-          chosenKeys.push(sp.key);
-        }
-      }
+      return {
+        matches: [],
+        warning: 'No active, mapped odds league matched the candidate competitions; no quota-consuming odds requests were made.',
+      };
     }
 
+    // Free-plan budget guard: at most five mapped leagues, one region and two markets.
+    // The Odds API charges one credit per market per region, so a full run costs at most 10 credits.
+    // This leaves room under the published 500-credit monthly free quota for retries/manual runs.
     for (const sk of chosenKeys) {
       const url = `https://api.the-odds-api.com/v4/sports/${encodeURIComponent(
         sk
-      )}/odds?apiKey=${encodeURIComponent(apiKey)}&regions=eu,uk&markets=h2h,totals&oddsFormat=decimal`;
-      const oddsRes = await fetchWithTimeout(url);
-      if (!oddsRes.ok) continue;
+      )}/odds?apiKey=${encodeURIComponent(apiKey)}&regions=eu&markets=h2h,totals&oddsFormat=decimal`;
+      const oddsRes = await fetch(url);
+      const remainingHeader = oddsRes.headers.get('x-requests-remaining');
+      const remainingCredits = remainingHeader ? Number(remainingHeader) : Number.NaN;
+      if (Number.isFinite(remainingCredits) && remainingCredits < 100) {
+        warnings.push(`The Odds API reports ${remainingCredits} free-plan credits remaining.`);
+      }
+      if (!oddsRes.ok) {
+        warnings.push(`The Odds API ${sk} odds request returned HTTP ${oddsRes.status}.`);
+        continue;
+      }
       const events = (await oddsRes.json()) as Array<{
         sport_title: string;
         home_team: string;
@@ -306,11 +263,12 @@ async function fetchTheOddsApiConsensus(
       }
     }
 
-    return { matches: results, warning: null };
+    return { matches: results, warning: warnings.length > 0 ? warnings.join(' | ') : null };
   } catch (err) {
+    warnings.push(`The Odds API error: ${err instanceof Error ? err.message : String(err)}`);
     return {
       matches: results,
-      warning: `The Odds API error: ${err instanceof Error ? err.message : String(err)}`,
+      warning: warnings.join(' | '),
     };
   }
 }
@@ -352,7 +310,7 @@ async function fetchFootballDataResearch(
 
   const standingsByCode = new Map<string, Map<string, FootballStandingRow>>();
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetch(
       `https://api.football-data.org/v4/matches?dateFrom=${dateKey}&dateTo=${dateKey}`,
       { headers: { 'X-Auth-Token': apiKey } }
     );
@@ -383,22 +341,33 @@ async function fetchFootballDataResearch(
         competitionCode: m.competition?.code ?? '',
       }));
 
-    // Only fetch standings for competition codes that actually overlap our candidate pool (max 6 requests within rate limit)
-    const neededCodes = new Set<string>();
+    // Only fetch standings for competition codes that actually overlap our candidate pool (max 6 requests within rate limit),
+    // prioritizing competitions with unstarted matches and the largest candidate counts.
+    const codeStats = new Map<string, { count: number; hasUnstarted: boolean }>();
     for (const cand of candidates) {
       if (cand.sport !== 'Football') continue;
       const found = rawMatches.find((m) =>
         isSameMatchup(cand.homeTeam, cand.awayTeam, m.homeTeam, m.awayTeam)
       );
       if (found?.competitionCode) {
-        neededCodes.add(found.competitionCode);
+        const prev = codeStats.get(found.competitionCode) ?? { count: 0, hasUnstarted: false };
+        const isUnstarted = /^(SCHEDULED|TIMED)$/i.test(found.status);
+        codeStats.set(found.competitionCode, {
+          count: prev.count + 1,
+          hasUnstarted: prev.hasUnstarted || isUnstarted,
+        });
       }
-      if (neededCodes.size >= 6) break;
     }
+    const neededCodes = new Set<string>(
+      Array.from(codeStats.entries())
+        .sort((a, b) => Number(b[1].hasUnstarted) - Number(a[1].hasUnstarted) || b[1].count - a[1].count)
+        .slice(0, 6)
+        .map(([code]) => code)
+    );
 
     for (const code of neededCodes) {
       try {
-        const stRes = await fetchWithTimeout(
+        const stRes = await fetch(
           `https://api.football-data.org/v4/competitions/${encodeURIComponent(code)}/standings`,
           { headers: { 'X-Auth-Token': apiKey } }
         );
@@ -507,15 +476,6 @@ async function fetchApiSportsFixtures(
   if (candidateSports.has('handball')) {
     endpoints.push({ sport: 'Handball', url: `https://v1.handball.api-sports.io/games?date=${dateKey}` });
   }
-  if (candidateSports.has('volleyball')) {
-    endpoints.push({ sport: 'Volleyball', url: `https://v1.volleyball.api-sports.io/games?date=${dateKey}` });
-  }
-  if (candidateSports.has('rugby')) {
-    endpoints.push({ sport: 'Rugby', url: `https://v1.rugby.api-sports.io/games?date=${dateKey}` });
-  }
-  if (candidateSports.has('baseball')) {
-    endpoints.push({ sport: 'Baseball', url: `https://v1.baseball.api-sports.io/games?date=${dateKey}` });
-  }
 
   const fixtures: Array<{
     sport: string;
@@ -529,7 +489,7 @@ async function fetchApiSportsFixtures(
   await Promise.all(
     endpoints.map(async (ep) => {
       try {
-        const res = await fetchWithTimeout(ep.url, { headers: { 'x-apisports-key': apiKey } });
+        const res = await fetch(ep.url, { headers: { 'x-apisports-key': apiKey } });
         if (!res.ok) {
           warnings.push(`API-Sports ${ep.sport} HTTP ${res.status}`);
           return;
@@ -580,7 +540,7 @@ function findStandingForTeam(
   table: Map<string, FootballStandingRow>,
   teamName: string
 ): FootballStandingRow | undefined {
-  const exact = table.get(normalizeTeamName(teamName));
+  const exact = table.get(canonicalTeamKey(teamName));
   if (exact) return exact;
   let best: FootballStandingRow | undefined;
   let bestScore = 0;
@@ -615,22 +575,80 @@ interface EspnStandingEntry {
 }
 
 const ESPN_FOOTBALL_LEAGUES: Array<{ slug: string; name: string; keywords: string[] }> = [
-  { slug: 'eng.1', name: 'Premier League', keywords: ['premier league', 'england'] },
-  { slug: 'eng.2', name: 'Championship', keywords: ['championship', 'england'] },
-  { slug: 'ger.1', name: 'Bundesliga', keywords: ['bundesliga', 'germany'] },
-  { slug: 'ita.1', name: 'Serie A', keywords: ['serie a', 'italy'] },
-  { slug: 'esp.1', name: 'La Liga', keywords: ['la liga', 'laliga', 'spain'] },
-  { slug: 'fra.1', name: 'Ligue 1', keywords: ['ligue 1', 'france'] },
+  { slug: 'eng.1', name: 'Premier League', keywords: ['premier league', 'england: premier'] },
+  { slug: 'eng.2', name: 'Championship', keywords: ['championship', 'england: championship'] },
+  { slug: 'ger.1', name: 'Bundesliga', keywords: ['germany: bundesliga', 'bundesliga'] },
+  { slug: 'ger.2', name: '2. Bundesliga', keywords: ['2. bundesliga', '2 bundesliga'] },
+  { slug: 'ita.1', name: 'Serie A', keywords: ['serie a', 'italy: serie a'] },
+  { slug: 'ita.2', name: 'Serie B', keywords: ['serie b', 'italy: serie b'] },
+  { slug: 'esp.1', name: 'La Liga', keywords: ['la liga', 'laliga', 'spain: laliga'] },
+  { slug: 'esp.2', name: 'LaLiga 2', keywords: ['laliga2', 'laliga 2', 'segunda'] },
+  { slug: 'fra.1', name: 'Ligue 1', keywords: ['ligue 1', 'france: ligue 1'] },
+  { slug: 'fra.2', name: 'Ligue 2', keywords: ['ligue 2', 'france: ligue 2'] },
   { slug: 'ned.1', name: 'Eredivisie', keywords: ['eredivisie', 'netherlands'] },
   { slug: 'por.1', name: 'Primeira Liga', keywords: ['primeira', 'liga portugal', 'portugal'] },
   { slug: 'aut.1', name: 'Austrian Bundesliga', keywords: ['austria'] },
   { slug: 'bel.1', name: 'Belgian Pro League', keywords: ['belgium', 'jupiler', 'pro league'] },
   { slug: 'sco.1', name: 'Scottish Premiership', keywords: ['scotland', 'premiership'] },
   { slug: 'tur.1', name: 'Super Lig', keywords: ['turkey', 'super lig'] },
+  { slug: 'gre.1', name: 'Greek Super League', keywords: ['greece', 'super league'] },
+  { slug: 'den.1', name: 'Danish Superliga', keywords: ['denmark', 'superliga'] },
+  { slug: 'sui.1', name: 'Swiss Super League', keywords: ['switzerland', 'swiss'] },
   { slug: 'rus.1', name: 'Russian Premier League', keywords: ['russia'] },
   { slug: 'uefa.champions', name: 'UEFA Champions League', keywords: ['champions league'] },
   { slug: 'uefa.europa', name: 'UEFA Europa League', keywords: ['europa league'] },
 ];
+
+export interface EspnTargetDescriptor {
+  sport: string;
+  path: string;
+  name: string;
+  fetchStandings: boolean;
+}
+
+export function selectEspnTargets(
+  candidates: Array<Pick<DeduplicatedCandidate, 'sport' | 'competition'>>,
+  maxTargets = 18
+): EspnTargetDescriptor[] {
+  const sportsSet = new Set(candidates.map((c) => c.sport.toLowerCase()));
+  const reservedNonFootball: EspnTargetDescriptor[] = [];
+  if (sportsSet.has('basketball')) {
+    reservedNonFootball.push({ sport: 'Basketball', path: 'basketball/nba', name: 'NBA', fetchStandings: true });
+  }
+  if (sportsSet.has('ice hockey')) {
+    reservedNonFootball.push({ sport: 'Ice Hockey', path: 'hockey/nhl', name: 'NHL', fetchStandings: true });
+  }
+
+  const footballTargets: EspnTargetDescriptor[] = [];
+  if (sportsSet.has('football')) {
+    const footballCands = candidates.filter((c) => c.sport.toLowerCase() === 'football');
+    const scored = ESPN_FOOTBALL_LEAGUES.map((lg) => {
+      let matchCount = 0;
+      for (const c of footballCands) {
+        const comp = c.competition.toLowerCase();
+        if (lg.keywords.some((kw) => comp.includes(kw))) {
+          matchCount += 1;
+        }
+      }
+      const isCoreTop5 = ['eng.1', 'ger.1', 'ita.1', 'esp.1', 'fra.1'].includes(lg.slug);
+      return { lg, matchCount, isCoreTop5 };
+    })
+      .filter((entry) => entry.matchCount > 0 || entry.isCoreTop5)
+      .sort((a, b) => b.matchCount - a.matchCount || Number(b.isCoreTop5) - Number(a.isCoreTop5));
+
+    for (const entry of scored) {
+      footballTargets.push({
+        sport: 'Football',
+        path: `soccer/${entry.lg.slug}`,
+        name: entry.lg.name,
+        fetchStandings: true,
+      });
+    }
+  }
+
+  const remainingForFootball = Math.max(0, maxTargets - reservedNonFootball.length);
+  return [...reservedNonFootball, ...footballTargets.slice(0, remainingForFootball)];
+}
 
 async function fetchEspnMultiSportResearch(
   dateKey: string,
@@ -640,47 +658,15 @@ async function fetchEspnMultiSportResearch(
   standingsByLeague: Map<string, Map<string, EspnStandingEntry>>;
 }> {
   const yyyymmdd = dateKey.replace(/-/g, '');
-  const compBlob = candidates.map((c) => c.competition.toLowerCase()).join(' | ');
-  const sportsSet = new Set(candidates.map((c) => c.sport.toLowerCase()));
-
-  const targets: Array<{ sport: string; path: string; name: string; fetchStandings: boolean }> = [];
-  if (sportsSet.has('basketball')) {
-    targets.push({ sport: 'Basketball', path: 'basketball/nba', name: 'NBA', fetchStandings: true });
-    targets.push({ sport: 'Basketball', path: 'basketball/mens-college-basketball', name: 'NCAA Men', fetchStandings: true });
-    targets.push({ sport: 'Basketball', path: 'basketball/womens-college-basketball', name: 'NCAA Women', fetchStandings: false });
-    targets.push({ sport: 'Basketball', path: 'basketball/wnba', name: 'WNBA', fetchStandings: true });
-  }
-  if (sportsSet.has('ice hockey')) {
-    targets.push({ sport: 'Ice Hockey', path: 'hockey/nhl', name: 'NHL', fetchStandings: true });
-    targets.push({ sport: 'Ice Hockey', path: 'hockey/mens-college-hockey', name: 'NCAA Hockey', fetchStandings: false });
-  }
-  if (sportsSet.has('tennis')) {
-    targets.push({ sport: 'Tennis', path: 'tennis/atp', name: 'ATP Tour', fetchStandings: false });
-    targets.push({ sport: 'Tennis', path: 'tennis/wta', name: 'WTA Tour', fetchStandings: false });
-  }
-  if (sportsSet.has('football')) {
-    for (const lg of ESPN_FOOTBALL_LEAGUES) {
-      if (
-        ['eng.1', 'eng.2', 'ger.1', 'ita.1', 'esp.1', 'fra.1'].includes(lg.slug) ||
-        lg.keywords.some((kw) => compBlob.includes(kw))
-      ) {
-        targets.push({
-          sport: 'Football',
-          path: `soccer/${lg.slug}`,
-          name: lg.name,
-          fetchStandings: true,
-        });
-      }
-    }
-  }
+  const targets = selectEspnTargets(candidates, 18);
 
   const matches: EspnMatchItem[] = [];
   const standingsByLeague = new Map<string, Map<string, EspnStandingEntry>>();
 
   await Promise.all(
-    targets.slice(0, 22).map(async (tgt) => {
+    targets.map(async (tgt) => {
       try {
-        const sbRes = await fetchWithTimeout(
+        const sbRes = await fetch(
           `https://site.api.espn.com/apis/site/v2/sports/${tgt.path}/scoreboard?dates=${yyyymmdd}`
         );
         if (sbRes.ok) {
@@ -721,7 +707,7 @@ async function fetchEspnMultiSportResearch(
 
       if (!tgt.fetchStandings) return;
       try {
-        const stRes = await fetchWithTimeout(
+        const stRes = await fetch(
           `https://site.api.espn.com/apis/v2/sports/${tgt.path}/standings`
         );
         if (!stRes.ok) return;
@@ -997,10 +983,10 @@ export async function gatherExternalResearch(
     );
     if (espnMatch) {
       espnMatched++;
-      research.providersQueried.push('ESPN Official Stats');
+      research.providersQueried.push('ESPN public endpoints (unofficial)');
       if (!research.eventVerification) {
         research.eventVerification = {
-          provider: 'ESPN',
+          provider: 'ESPN public endpoints (unofficial)',
           status: espnMatch.status,
           competitionName: espnMatch.leagueName,
         };
@@ -1011,7 +997,7 @@ export async function gatherExternalResearch(
         const aSt = leagueStandings ? findEspnStanding(leagueStandings, espnMatch.awayTeam) : undefined;
         if (hSt || aSt || espnMatch.homeForm || espnMatch.awayForm) {
           research.standingsContext = {
-            provider: 'ESPN',
+            provider: 'ESPN public endpoints (unofficial)',
             competitionName: espnMatch.leagueName,
             homeRank: hSt?.rank,
             homePlayed: hSt?.played,
@@ -1039,7 +1025,7 @@ export async function gatherExternalResearch(
             );
           }
           if (summaryBits.length > 0) {
-            research.notes.push(`ESPN (${espnMatch.leagueName}): ${summaryBits.join(' | ')}.`);
+            research.notes.push(`ESPN public endpoint (unofficial; ${espnMatch.leagueName}): ${summaryBits.join(' | ')}.`);
           }
         }
       } else if (espnMatch.homeForm || espnMatch.awayForm) {

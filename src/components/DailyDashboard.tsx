@@ -4,6 +4,7 @@ import type {
   AnalyzedPrediction,
   DailyReport,
   RawPrediction,
+  ScanDiagnosticsReport,
   SourceCoverageReport,
   SourceId,
   SportyBetVerificationRecord,
@@ -15,12 +16,14 @@ import {
   getCanonicalConfidence,
 } from '../utils/formatters';
 import { PredictionCard } from './PredictionCard';
+import { ScanDiagnosticsPanel } from './ScanDiagnosticsPanel';
 
 interface DailyDashboardProps {
   status: SystemStatusResponse;
   report: DailyReport;
   predictions: AnalyzedPrediction[];
   rawPredictions: RawPrediction[];
+  diagnostics?: ScanDiagnosticsReport | null;
   sportybetVerifications?: SportyBetVerificationRecord[];
   loading: boolean;
   runningPipeline: boolean;
@@ -29,7 +32,7 @@ interface DailyDashboardProps {
   onToggleDarkMode: () => void;
 }
 
-type DashboardSubTab = 'today' | 'by-sport' | 'by-source' | 'audit' | 'candidates';
+type DashboardSubTab = 'today' | 'by-sport' | 'by-source' | 'audit' | 'diagnostics' | 'candidates';
 
 const SOURCE_OPTIONS: Array<{ id: SourceId | 'ALL'; label: string }> = [
   { id: 'ALL', label: 'All Sources' },
@@ -43,6 +46,7 @@ export function DailyDashboard({
   report,
   predictions,
   rawPredictions,
+  diagnostics = null,
   sportybetVerifications = [],
   loading,
   runningPipeline,
@@ -191,7 +195,7 @@ export function DailyDashboard({
         </div>
 
         {/* Clean Tabular Pipeline Metrics Grid */}
-        <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
+        <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-4">
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400">Websites Scanned</div>
             <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
@@ -226,6 +230,12 @@ export function DailyDashboard({
             <div className="text-xs text-slate-500 dark:text-slate-400">Desk Eligible</div>
             <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
               {publishedList.length}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Source Only</div>
+            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+              {report.totalSourceOnly ?? predictions.filter((p) => p.decision === 'SOURCE_ONLY').length}
             </div>
           </div>
           <div>
@@ -267,6 +277,7 @@ export function DailyDashboard({
               { id: 'by-sport', label: `By Sport (${sportGroups.length})` },
               { id: 'by-source', label: 'By Source' },
               { id: 'audit', label: 'Daily Source Audit' },
+              { id: 'diagnostics', label: 'Scan Diagnostics' },
               { id: 'candidates', label: `Full Candidate Pool (${predictions.length})` },
             ] as const
           ).map((t) => (
@@ -362,7 +373,7 @@ export function DailyDashboard({
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                 >
                   <option value="ALL">
-                    {subTab === 'today' ? 'All Desk-Eligible (VS / S / M)' : 'All 5 Classifications'}
+                    {subTab === 'today' ? 'All Desk-Eligible (VS / S / M)' : 'All Classifications'}
                   </option>
                   <option value="STRONG_OR_BETTER">Very Strong &amp; Strong</option>
                   <option value="VERY STRONG">Very Strong Only</option>
@@ -371,6 +382,7 @@ export function DailyDashboard({
                   {subTab === 'candidates' && (
                     <>
                       <option value="HIGH RISK">High Risk Only</option>
+                      <option value="SOURCE ONLY">Source Only (Unmodelled)</option>
                       <option value="REJECTED">Rejected Only</option>
                     </>
                   )}
@@ -423,7 +435,25 @@ export function DailyDashboard({
         <div className="space-y-3" data-testid="predictions-list">
           {filteredPublished.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-              No collected predictions qualified under VERY STRONG, STRONG, or MODERATE under the current filters. Open the Full Candidate Pool tab to inspect every collected prediction, its classification, and decision reason.
+              <p>
+                No collected predictions qualified under VERY STRONG, STRONG, or MODERATE under the current filters.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSubTab('diagnostics')}
+                  className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-emerald-700 dark:hover:bg-emerald-600 cursor-pointer"
+                >
+                  Open Scan Diagnostics Funnel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('candidates')}
+                  className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Inspect Full Candidate Pool ({predictions.length})
+                </button>
+              </div>
             </div>
           ) : (
             filteredPublished.map((pred) => (
@@ -517,6 +547,7 @@ export function DailyDashboard({
                   <th className="px-4 py-3 font-medium text-right">Discovered</th>
                   <th className="px-4 py-3 font-medium text-right">Scanned</th>
                   <th className="px-4 py-3 font-medium text-right">Restricted</th>
+                  <th className="px-4 py-3 font-medium text-right">Unscanned</th>
                   <th className="px-4 py-3 font-medium text-right">Failed</th>
                   <th className="px-4 py-3 font-medium text-right">Raw Picks</th>
                   <th className="px-4 py-3 font-medium text-right">Unique Fixtures</th>
@@ -558,6 +589,7 @@ export function DailyDashboard({
                       <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.sectionsDiscovered}</td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.sectionsScanned}</td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.sectionsRestricted}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.sectionsUnscanned ?? 0}</td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.sectionsFailed}</td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.rawPredictionsCollected}</td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">{cov.uniqueFixturesCollected}</td>
@@ -617,7 +649,7 @@ export function DailyDashboard({
                                     ? 'text-emerald-700 dark:text-emerald-400'
                                     : sec.status === 'EMPTY'
                                       ? 'text-slate-500'
-                                      : sec.status === 'INACCESSIBLE_RESTRICTED'
+                                      : sec.status === 'INACCESSIBLE_RESTRICTED' || sec.status === 'UNSCANNED'
                                         ? 'text-amber-700 dark:text-amber-400'
                                         : 'text-rose-700 dark:text-rose-400'
                                 }`}
@@ -640,14 +672,20 @@ export function DailyDashboard({
         </div>
       )}
 
-      {/* SUBTAB 5: Full Candidate Pool (including Rejected / Downgraded) */}
+      {/* SUBTAB 5: 10-Stage Scan Diagnostics */}
+      {!loading && report.status !== 'NOT_RUN' && subTab === 'diagnostics' && (
+        <ScanDiagnosticsPanel diagnostics={diagnostics} report={report} loading={loading} />
+      )}
+
+      {/* SUBTAB 6: Full Candidate Pool (including Rejected / Downgraded / Source-Only) */}
       {!loading && report.status !== 'NOT_RUN' && subTab === 'candidates' && (
         <div className="space-y-3">
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
             Showing <strong>{filteredCandidates.length}</strong> deduplicated candidates originating from the three
             websites, including <strong>{independentOverrideCount}</strong> independent source disagreements,{' '}
-            <strong>{report.totalRisky}</strong> high risk selections (excluded from SportyBet Desk), and{' '}
-            <strong>{report.totalRejected}</strong> rejected candidates with full decision reasons.
+            <strong>{report.totalRisky}</strong> high risk selections,{' '}
+            <strong>{report.totalSourceOnly ?? predictions.filter((p) => p.decision === 'SOURCE_ONLY').length}</strong> source-only (unmodelled), and{' '}
+            <strong>{report.totalRejected}</strong> rejected candidates (all excluded from SportyBet Desk).
           </div>
           {filteredCandidates.map((pred) => (
             <PredictionCard
