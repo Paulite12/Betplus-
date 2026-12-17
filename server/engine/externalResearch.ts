@@ -4,6 +4,7 @@ import type { DeduplicatedCandidate } from '../collectors/deduplicator';
 
 export interface ExternalFixtureResearch {
   fixtureKey: string;
+  fetchedAt?: string;
   providersQueried: string[];
   bookmakerConsensus?: {
     bookmakerCount: number;
@@ -22,6 +23,7 @@ export interface ExternalFixtureResearch {
   standingsContext?: {
     provider: string;
     competitionName: string;
+    leagueAvgGoals?: number;
     homeRank?: number;
     homePlayed?: number;
     homePoints?: number;
@@ -75,6 +77,9 @@ export interface ExternalFixtureResearch {
       awayRunsAgainstPerGame: number;
       homePitcherEra?: number;
       awayPitcherEra?: number;
+      homePitcherEraSource?: string;
+      awayPitcherEraSource?: string;
+      pitcherEraUpdatedAt?: string;
     };
     rugby?: {
       homePointsForPerGame: number;
@@ -221,7 +226,10 @@ async function fetchTheOddsApiConsensus(
 
   try {
     // 1. Discover active in-season sport keys to avoid querying off-season leagues
-    const sportsRes = await fetch(`https://api.the-odds-api.com/v4/sports?apiKey=${encodeURIComponent(apiKey)}`);
+    const sportsRes = await fetch(
+      `https://api.the-odds-api.com/v4/sports?apiKey=${encodeURIComponent(apiKey)}`,
+      { signal: AbortSignal.timeout(8000) }
+    );
     if (!sportsRes.ok) {
       return { matches: [], warning: `The Odds API /sports returned HTTP ${sportsRes.status}` };
     }
@@ -243,31 +251,46 @@ async function fetchTheOddsApiConsensus(
     // Free-plan budget guard: at most five mapped leagues, one region and two markets.
     // The Odds API charges one credit per market per region, so a full run costs at most 10 credits.
     // This leaves room under the published 500-credit monthly free quota for retries/manual runs.
-    for (const sk of chosenKeys) {
-      const url = `https://api.the-odds-api.com/v4/sports/${encodeURIComponent(
-        sk
-      )}/odds?apiKey=${encodeURIComponent(apiKey)}&regions=eu&markets=h2h,totals&oddsFormat=decimal`;
-      const oddsRes = await fetch(url);
-      const remainingHeader = oddsRes.headers.get('x-requests-remaining');
-      const remainingCredits = remainingHeader ? Number(remainingHeader) : Number.NaN;
-      if (Number.isFinite(remainingCredits) && remainingCredits < 100) {
-        warnings.push(`The Odds API reports ${remainingCredits} free-plan credits remaining.`);
-      }
-      if (!oddsRes.ok) {
-        warnings.push(`The Odds API ${sk} odds request returned HTTP ${oddsRes.status}.`);
-        continue;
-      }
-      const events = (await oddsRes.json()) as Array<{
-        sport_title: string;
-        home_team: string;
-        away_team: string;
-        bookmakers?: Array<{
-          markets?: Array<{
-            key: string;
-            outcomes?: Array<{ name: string; price: number; point?: number }>;
+    const perKeyOutcomes = await Promise.all(
+      chosenKeys.map(async (sk) => {
+        const url = `https://api.the-odds-api.com/v4/sports/${encodeURIComponent(
+          sk
+        )}/odds?apiKey=${encodeURIComponent(apiKey)}&regions=eu&markets=h2h,totals&oddsFormat=decimal`;
+        try {
+          const oddsRes = await fetch(url, { signal: AbortSignal.timeout(8000) });
+          const remainingHeader = oddsRes.headers.get('x-requests-remaining');
+          const remainingCredits = remainingHeader ? Number(remainingHeader) : Number.NaN;
+          const localWarnings: string[] = [];
+          if (Number.isFinite(remainingCredits) && remainingCredits < 100) {
+            localWarnings.push(`The Odds API reports ${remainingCredits} free-plan credits remaining.`);
+          }
+          if (!oddsRes.ok) {
+            localWarnings.push(`The Odds API ${sk} odds request returned HTTP ${oddsRes.status}.`);
+            return { events: [], localWarnings };
+          }
+          const events = (await oddsRes.json()) as Array<{
+            sport_title: string;
+            home_team: string;
+            away_team: string;
+            bookmakers?: Array<{
+              markets?: Array<{
+                key: string;
+                outcomes?: Array<{ name: string; price: number; point?: number }>;
+              }>;
+            }>;
           }>;
-        }>;
-      }>;
+          return { events, localWarnings };
+        } catch (err) {
+          return {
+            events: [],
+            localWarnings: [`The Odds API ${sk} error: ${err instanceof Error ? err.message : String(err)}`],
+          };
+        }
+      })
+    );
+
+    for (const { events, localWarnings } of perKeyOutcomes) {
+      warnings.push(...localWarnings);
 
       for (const ev of events) {
         const homePrices: number[] = [];
@@ -366,7 +389,7 @@ async function fetchFootballDataResearch(
   try {
     const res = await fetch(
       `https://api.football-data.org/v4/matches?dateFrom=${dateKey}&dateTo=${dateKey}`,
-      { headers: { 'X-Auth-Token': apiKey } }
+      { headers: { 'X-Auth-Token': apiKey }, signal: AbortSignal.timeout(8000) }
     );
     if (!res.ok) {
       return {
@@ -419,75 +442,77 @@ async function fetchFootballDataResearch(
         .map(([code]) => code)
     );
 
-    for (const code of neededCodes) {
-      try {
-        const stRes = await fetch(
-          `https://api.football-data.org/v4/competitions/${encodeURIComponent(code)}/standings`,
-          { headers: { 'X-Auth-Token': apiKey } }
-        );
-        if (!stRes.ok) continue;
-        const stData = (await stRes.json()) as {
-          standings?: Array<{
-            type?: string;
-            table?: Array<{
-              position: number;
-              playedGames: number;
-              points: number;
-              goalsFor: number;
-              goalsAgainst: number;
-              form?: string;
-              team?: { name?: string };
+    await Promise.all(
+      Array.from(neededCodes).map(async (code) => {
+        try {
+          const stRes = await fetch(
+            `https://api.football-data.org/v4/competitions/${encodeURIComponent(code)}/standings`,
+            { headers: { 'X-Auth-Token': apiKey }, signal: AbortSignal.timeout(8000) }
+          );
+          if (!stRes.ok) return;
+          const stData = (await stRes.json()) as {
+            standings?: Array<{
+              type?: string;
+              table?: Array<{
+                position: number;
+                playedGames: number;
+                points: number;
+                goalsFor: number;
+                goalsAgainst: number;
+                form?: string;
+                team?: { name?: string };
+              }>;
             }>;
-          }>;
-        };
-        const totalTable =
-          stData.standings?.find((s) => s.type === 'TOTAL')?.table ?? stData.standings?.[0]?.table;
-        if (!totalTable) continue;
-        const homeTable = stData.standings?.find((s) => s.type === 'HOME')?.table ?? [];
-        const awayTable = stData.standings?.find((s) => s.type === 'AWAY')?.table ?? [];
-        const homeSplitMap = new Map(
-          homeTable
-            .filter((r) => r.team?.name)
-            .map((r) => [canonicalizeExternalTeam(r.team!.name!), r])
-        );
-        const awaySplitMap = new Map(
-          awayTable
-            .filter((r) => r.team?.name)
-            .map((r) => [canonicalizeExternalTeam(r.team!.name!), r])
-        );
+          };
+          const totalTable =
+            stData.standings?.find((s) => s.type === 'TOTAL')?.table ?? stData.standings?.[0]?.table;
+          if (!totalTable) return;
+          const homeTable = stData.standings?.find((s) => s.type === 'HOME')?.table ?? [];
+          const awayTable = stData.standings?.find((s) => s.type === 'AWAY')?.table ?? [];
+          const homeSplitMap = new Map(
+            homeTable
+              .filter((r) => r.team?.name)
+              .map((r) => [canonicalizeExternalTeam(r.team!.name!), r])
+          );
+          const awaySplitMap = new Map(
+            awayTable
+              .filter((r) => r.team?.name)
+              .map((r) => [canonicalizeExternalTeam(r.team!.name!), r])
+          );
 
-        const teamMap = new Map<string, FootballStandingRow>();
-        for (const row of totalTable) {
-          if (!row.team?.name) continue;
-          const canon = canonicalizeExternalTeam(row.team.name);
-          const hSplit = homeSplitMap.get(canon);
-          const aSplit = awaySplitMap.get(canon);
-          teamMap.set(canon, {
-            teamName: row.team.name,
-            position: row.position,
-            playedGames: row.playedGames,
-            points: row.points,
-            goalsFor: row.goalsFor,
-            goalsAgainst: row.goalsAgainst,
-            homePlayed: hSplit?.playedGames,
-            homeGoalsFor: hSplit?.goalsFor,
-            homeGoalsAgainst: hSplit?.goalsAgainst,
-            awayPlayed: aSplit?.playedGames,
-            awayGoalsFor: aSplit?.goalsFor,
-            awayGoalsAgainst: aSplit?.goalsAgainst,
-            form: row.form
-              ? row.form
-                  .split(',')
-                  .map((x) => x.trim())
-                  .filter(Boolean)
-              : undefined,
-          });
+          const teamMap = new Map<string, FootballStandingRow>();
+          for (const row of totalTable) {
+            if (!row.team?.name) continue;
+            const canon = canonicalizeExternalTeam(row.team.name);
+            const hSplit = homeSplitMap.get(canon);
+            const aSplit = awaySplitMap.get(canon);
+            teamMap.set(canon, {
+              teamName: row.team.name,
+              position: row.position,
+              playedGames: row.playedGames,
+              points: row.points,
+              goalsFor: row.goalsFor,
+              goalsAgainst: row.goalsAgainst,
+              homePlayed: hSplit?.playedGames,
+              homeGoalsFor: hSplit?.goalsFor,
+              homeGoalsAgainst: hSplit?.goalsAgainst,
+              awayPlayed: aSplit?.playedGames,
+              awayGoalsFor: aSplit?.goalsFor,
+              awayGoalsAgainst: aSplit?.goalsAgainst,
+              form: row.form
+                ? row.form
+                    .split(',')
+                    .map((x) => x.trim())
+                    .filter(Boolean)
+                : undefined,
+            });
+          }
+          standingsByCode.set(code, teamMap);
+        } catch {
+          // ignore single competition standings error
         }
-        standingsByCode.set(code, teamMap);
-      } catch {
-        // ignore single competition standings error
-      }
-    }
+      })
+    );
 
     return { matches: rawMatches, standingsByCode, warning: null };
   } catch (err) {
@@ -552,7 +577,10 @@ async function fetchApiSportsFixtures(
   await Promise.all(
     endpoints.map(async (ep) => {
       try {
-        const res = await fetch(ep.url, { headers: { 'x-apisports-key': apiKey } });
+        const res = await fetch(ep.url, {
+          headers: { 'x-apisports-key': apiKey },
+          signal: AbortSignal.timeout(8000),
+        });
         if (!res.ok) {
           warnings.push(`API-Sports ${ep.sport} HTTP ${res.status}`);
           return;
@@ -679,7 +707,16 @@ export function selectEspnTargets(
     const bbComps = candidates
       .filter((c) => c.sport.toLowerCase() === 'basketball')
       .map((c) => c.competition.toLowerCase());
-    if (bbComps.some((c) => /\bnba\b/.test(c) && !/\bwnba\b/.test(c)) || bbComps.every((c) => !/\b(wnba|ncaa|college)\b/.test(c))) {
+    if (
+      bbComps.some(
+        (c) =>
+          /\bnba\b/.test(c) &&
+          !/\b(wnba|g\s*-?\s*league|summer\s+league)\b/.test(c)
+      ) ||
+      bbComps.every(
+        (c) => !/\b(wnba|ncaa|college|g\s*-?\s*league|summer\s+league|euroleague|acb|fiba)\b/.test(c)
+      )
+    ) {
       reservedNonFootball.push({ sport: 'Basketball', path: 'basketball/nba', name: 'NBA', fetchStandings: true });
     }
     if (bbComps.some((c) => /\bwnba\b/.test(c))) {
@@ -754,7 +791,8 @@ async function fetchEspnMultiSportResearch(
     targets.map(async (tgt) => {
       try {
         const sbRes = await fetch(
-          `https://site.api.espn.com/apis/site/v2/sports/${tgt.path}/scoreboard?dates=${yyyymmdd}`
+          `https://site.api.espn.com/apis/site/v2/sports/${tgt.path}/scoreboard?dates=${yyyymmdd}`,
+          { signal: AbortSignal.timeout(8000) }
         );
         if (sbRes.ok) {
           const sbJson = (await sbRes.json()) as {
@@ -795,7 +833,8 @@ async function fetchEspnMultiSportResearch(
       if (!tgt.fetchStandings) return;
       try {
         const stRes = await fetch(
-          `https://site.api.espn.com/apis/v2/sports/${tgt.path}/standings`
+          `https://site.api.espn.com/apis/v2/sports/${tgt.path}/standings`,
+          { signal: AbortSignal.timeout(8000) }
         );
         if (!stRes.ok) return;
         const stJson = (await stRes.json()) as {
@@ -941,8 +980,13 @@ async function fetchEspnTennisResearch(
       const tour = tourLow === 'atp' ? 'ATP' : 'WTA';
       try {
         const [rkRes, sbRes] = await Promise.all([
-          fetch(`https://site.api.espn.com/apis/site/v2/sports/tennis/${tourLow}/rankings`),
-          fetch(`https://site.api.espn.com/apis/site/v2/sports/tennis/${tourLow}/scoreboard?dates=${yyyymmdd}`),
+          fetch(`https://site.api.espn.com/apis/site/v2/sports/tennis/${tourLow}/rankings`, {
+            signal: AbortSignal.timeout(8000),
+          }),
+          fetch(
+            `https://site.api.espn.com/apis/site/v2/sports/tennis/${tourLow}/scoreboard?dates=${yyyymmdd}`,
+            { signal: AbortSignal.timeout(8000) }
+          ),
         ]);
 
         if (rkRes.ok) {
@@ -1031,7 +1075,9 @@ async function fetchOpenDotaTeams(
   );
   if (!hasDota) return [];
   try {
-    const res = await fetch('https://api.opendota.com/api/teams');
+    const res = await fetch('https://api.opendota.com/api/teams', {
+      signal: AbortSignal.timeout(8000),
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as Array<{
       name?: string;
@@ -1130,9 +1176,12 @@ export async function gatherExternalResearch(
   let apiSportsMatched = 0;
   let espnMatched = 0;
 
+  const fetchedAt = new Date().toISOString();
+
   for (const [fixtureKey, sample] of uniqueFixtures.entries()) {
     const research: ExternalFixtureResearch = {
       fixtureKey,
+      fetchedAt,
       providersQueried: [],
       notes: [],
     };
@@ -1209,11 +1258,22 @@ export async function gatherExternalResearch(
           const hRow = findStandingForTeam(stTable, fdMatch.homeTeam);
           const aRow = findStandingForTeam(stTable, fdMatch.awayTeam);
           if (hRow && aRow) {
+            let totalTableGoals = 0;
+            let totalTableGames = 0;
+            for (const row of stTable.values()) {
+              if (row.playedGames > 0 && Number.isFinite(row.goalsFor)) {
+                totalTableGoals += row.goalsFor;
+                totalTableGames += row.playedGames;
+              }
+            }
+            const dynamicLeagueAvg =
+              totalTableGames >= 20 ? Number((totalTableGoals / totalTableGames).toFixed(3)) : undefined;
             const hSiteP = hRow.homePlayed && hRow.homePlayed >= 3 ? hRow.homePlayed : undefined;
             const aSiteP = aRow.awayPlayed && aRow.awayPlayed >= 3 ? aRow.awayPlayed : undefined;
             research.standingsContext = {
               provider: 'Football-Data.org',
               competitionName: fdMatch.competitionName,
+              leagueAvgGoals: dynamicLeagueAvg,
               homeRank: hRow.position,
               homePlayed: hRow.playedGames,
               homePoints: hRow.points,
@@ -1281,9 +1341,22 @@ export async function gatherExternalResearch(
         const hSt = leagueStandings ? findEspnStanding(leagueStandings, espnMatch.homeTeam) : undefined;
         const aSt = leagueStandings ? findEspnStanding(leagueStandings, espnMatch.awayTeam) : undefined;
         if (hSt || aSt || espnMatch.homeForm || espnMatch.awayForm) {
+          let sumForPg = 0;
+          let countTeams = 0;
+          if (leagueStandings) {
+            for (const entry of leagueStandings.values()) {
+              if (entry.forPerGame !== undefined && Number.isFinite(entry.forPerGame)) {
+                sumForPg += entry.forPerGame;
+                countTeams++;
+              }
+            }
+          }
+          const dynamicLeagueAvg =
+            countTeams >= 6 ? Number((sumForPg / countTeams).toFixed(3)) : undefined;
           research.standingsContext = {
             provider: 'ESPN public endpoints (unofficial)',
             competitionName: espnMatch.leagueName,
+            leagueAvgGoals: dynamicLeagueAvg,
             homeRank: hSt?.rank,
             homePlayed: hSt?.played,
             homePoints: hSt?.points,
@@ -1316,6 +1389,9 @@ export async function gatherExternalResearch(
                   homeRunsAgainstPerGame: hSt.againstPerGame,
                   awayRunsForPerGame: aSt.forPerGame,
                   awayRunsAgainstPerGame: aSt.againstPerGame,
+                  homePitcherEraSource: 'unavailable',
+                  awayPitcherEraSource: 'unavailable',
+                  pitcherEraUpdatedAt: fetchedAt,
                 },
               };
             }

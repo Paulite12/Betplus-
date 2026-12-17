@@ -14,6 +14,17 @@ import {
   settlePredictionMarket,
 } from '../logic/marketMath';
 
+export function getMinimumMatchElapsedMinutes(sport: string): number {
+  const s = sport.toLowerCase().trim();
+  if (s === 'table tennis') return 35;
+  if (s === 'handball') return 85;
+  if (s === 'tennis' || s === 'volleyball' || s === 'badminton') return 95;
+  if (s === 'basketball' || s === 'ice hockey' || s === 'baseball' || s === 'rugby' || s === 'field hockey') {
+    return 130;
+  }
+  return 110;
+}
+
 async function fetchFootballDataScores(dateKey: string): Promise<Map<string, VerifiedOutcome>> {
   const map = new Map<string, VerifiedOutcome>();
   const apiKey = process.env.FOOTBALL_DATA_API_KEY?.trim();
@@ -22,6 +33,7 @@ async function fetchFootballDataScores(dateKey: string): Promise<Map<string, Ver
   try {
     const res = await fetch(`https://api.football-data.org/v4/matches?dateFrom=${dateKey}&dateTo=${dateKey}`, {
       headers: { 'X-Auth-Token': apiKey },
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return map;
     const data = (await res.json()) as {
@@ -89,6 +101,7 @@ async function fetchApiSportsScoresForDate(
         try {
           const res = await fetch(`https://v3.football.api-sports.io/fixtures?date=${dateKey}`, {
             headers: { 'x-apisports-key': apiKey },
+            signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) return;
           const json = (await res.json()) as {
@@ -134,6 +147,7 @@ async function fetchApiSportsScoresForDate(
         try {
           const res = await fetch(`https://v1.baseball.api-sports.io/games?date=${dateKey}`, {
             headers: { 'x-apisports-key': apiKey },
+            signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) return;
           const baseballOutcomes = parseApiSportsBaseballGames(await res.json());
@@ -153,6 +167,7 @@ async function fetchApiSportsScoresForDate(
         try {
           const res = await fetch(`https://v1.rugby.api-sports.io/games?date=${dateKey}`, {
             headers: { 'x-apisports-key': apiKey },
+            signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) return;
           const rugbyOutcomes = parseApiSportsRugbyGames(await res.json());
@@ -172,6 +187,7 @@ async function fetchApiSportsScoresForDate(
         try {
           const res = await fetch(`https://v1.basketball.api-sports.io/games?date=${dateKey}`, {
             headers: { 'x-apisports-key': apiKey },
+            signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) return;
           const json = (await res.json()) as {
@@ -222,6 +238,7 @@ async function fetchApiSportsScoresForDate(
         try {
           const res = await fetch(`https://v1.hockey.api-sports.io/games?date=${dateKey}`, {
             headers: { 'x-apisports-key': apiKey },
+            signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) return;
           const json = (await res.json()) as {
@@ -272,6 +289,7 @@ async function fetchApiSportsScoresForDate(
         try {
           const res = await fetch(`https://v1.handball.api-sports.io/games?date=${dateKey}`, {
             headers: { 'x-apisports-key': apiKey },
+            signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) return;
           const json = (await res.json()) as {
@@ -320,6 +338,119 @@ async function fetchApiSportsScoresForDate(
   return map;
 }
 
+const ESPN_SCORE_PATHS: Array<{ sport: string; path: string; unit: 'goals' | 'points' | 'runs' }> = [
+  { sport: 'football', path: 'soccer/eng.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/eng.2', unit: 'goals' },
+  { sport: 'football', path: 'soccer/esp.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/ger.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/ita.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/fra.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/ned.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/por.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/uefa.champions', unit: 'goals' },
+  { sport: 'football', path: 'soccer/uefa.europa', unit: 'goals' },
+  { sport: 'basketball', path: 'basketball/nba', unit: 'points' },
+  { sport: 'basketball', path: 'basketball/wnba', unit: 'points' },
+  { sport: 'ice hockey', path: 'hockey/nhl', unit: 'goals' },
+  { sport: 'baseball', path: 'baseball/mlb', unit: 'runs' },
+];
+
+async function fetchEspnCompletedScoresForDate(
+  dateKey: string,
+  sportsInDate: Set<string>
+): Promise<Map<string, VerifiedOutcome>> {
+  const map = new Map<string, VerifiedOutcome>();
+  const yyyymmdd = dateKey.replace(/-/g, '');
+  const activeTargets = ESPN_SCORE_PATHS.filter((t) => sportsInDate.has(t.sport));
+  if (activeTargets.length === 0) return map;
+
+  await Promise.all(
+    activeTargets.map(async (tgt) => {
+      try {
+        const res = await fetch(
+          `https://site.api.espn.com/apis/site/v2/sports/${tgt.path}/scoreboard?dates=${yyyymmdd}`,
+          { signal: AbortSignal.timeout(8000) }
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          events?: Array<{
+            status?: { type?: { name?: string; state?: string; completed?: boolean; shortDetail?: string } };
+            competitions?: Array<{
+              competitors?: Array<{
+                homeAway?: string;
+                score?: string;
+                team?: { displayName?: string; shortDisplayName?: string };
+              }>;
+            }>;
+          }>;
+        };
+
+        for (const ev of json.events ?? []) {
+          const stType = ev.status?.type;
+          const stName = (stType?.name ?? '').toUpperCase();
+          const detail = (stType?.shortDetail ?? '').toUpperCase();
+          const comps = ev.competitions?.[0]?.competitors ?? [];
+          const home = comps.find((c) => c.homeAway === 'home');
+          const away = comps.find((c) => c.homeAway === 'away');
+          const hName = home?.team?.displayName || home?.team?.shortDisplayName;
+          const aName = away?.team?.displayName || away?.team?.shortDisplayName;
+          if (!hName || !aName) continue;
+          const key = `${tgt.sport}::${canonicalTeamKey(hName)}::${canonicalTeamKey(aName)}`;
+
+          if (stName.includes('POSTPONED')) {
+            map.set(key, {
+              homeScore: null,
+              awayScore: null,
+              eventState: 'POSTPONED',
+              provider: 'ESPN scoreboard',
+              notes: 'Postponed per ESPN scoreboard.',
+            });
+            continue;
+          }
+          if (stName.includes('CANCELED') || stName.includes('CANCELLED')) {
+            map.set(key, {
+              homeScore: null,
+              awayScore: null,
+              eventState: 'CANCELLED',
+              provider: 'ESPN scoreboard',
+              notes: 'Cancelled per ESPN scoreboard.',
+            });
+            continue;
+          }
+
+          const isFinished = Boolean(stType?.completed) || stType?.state === 'post';
+          if (!isFinished) continue;
+
+          const hScore = home?.score !== undefined ? Number(home.score) : Number.NaN;
+          const aScore = away?.score !== undefined ? Number(away.score) : Number.NaN;
+          if (!Number.isFinite(hScore) || !Number.isFinite(aScore)) continue;
+
+          const hasOtOrPen = /\b(OT|AET|PEN|PK|SO|ET)\b/i.test(`${stName} ${detail}`);
+          const scoreScope =
+            tgt.sport === 'basketball' || tgt.sport === 'baseball' || hasOtOrPen
+              ? 'FINAL_INCL_OVERTIME'
+              : 'REGULATION';
+
+          map.set(key, {
+            homeScore: hScore,
+            awayScore: aScore,
+            eventState: 'FINISHED',
+            provider: 'ESPN scoreboard',
+            notes: `Verified completed score (${stType?.shortDetail ?? stName}) via ESPN scoreboard.`,
+            scoreUnit: tgt.unit,
+            scoreScope,
+            wentToOvertime: hasOtOrPen,
+          });
+        }
+      } catch {
+        // ignore transient ESPN timeout
+      }
+    })
+  );
+
+  return map;
+}
+
 export async function runResultsVerification(targetDateKey?: string): Promise<{
   checked: number;
   settled: number;
@@ -344,7 +475,8 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
     }
     if (p.dateKey === nowDateKey) {
       const startMin = parseTimeToMinutes(p.startTime);
-      if (startMin !== null && nowMinutesLagos >= startMin + 120) {
+      const minElapsed = getMinimumMatchElapsedMinutes(p.sport);
+      if (startMin !== null && nowMinutesLagos >= startMin + minElapsed) {
         eligible.push(p);
       } else {
         stillPending++;
@@ -362,18 +494,21 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   const uniqueDates = Array.from(new Set(eligible.map((e) => e.dateKey)));
   const fdScoresByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const apiSportsByDate = new Map<string, Map<string, VerifiedOutcome>>();
+  const espnByDate = new Map<string, Map<string, VerifiedOutcome>>();
 
   await Promise.all(
     uniqueDates.map(async (dk) => {
       const sportsForDate = new Set(
         eligible.filter((e) => e.dateKey === dk).map((e) => e.sport.toLowerCase())
       );
-      const [fdMap, asMap] = await Promise.all([
+      const [fdMap, asMap, espnMap] = await Promise.all([
         sportsForDate.has('football') ? fetchFootballDataScores(dk) : Promise.resolve(new Map()),
         fetchApiSportsScoresForDate(dk, sportsForDate),
+        fetchEspnCompletedScoresForDate(dk, sportsForDate),
       ]);
       fdScoresByDate.set(dk, fdMap);
       apiSportsByDate.set(dk, asMap);
+      espnByDate.set(dk, espnMap);
     })
   );
 
@@ -387,9 +522,10 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
 
     const fd = fdScoresByDate.get(pred.dateKey)?.get(teamKey);
     const asOut = apiSportsByDate.get(pred.dateKey)?.get(sportTeamKey);
+    const espnOut = espnByDate.get(pred.dateKey)?.get(sportTeamKey);
 
     outcome = reconcileVerifiedOutcomes(
-      [fd, asOut].filter((item): item is VerifiedOutcome => item !== undefined)
+      [fd, asOut, espnOut].filter((item): item is VerifiedOutcome => item !== undefined)
     );
 
     if (!outcome) {
@@ -455,14 +591,15 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
       if (rp.dateKey > nowDateKey) continue;
       if (rp.dateKey === nowDateKey) {
         const startMin = parseTimeToMinutes(rp.startTime);
-        if (startMin === null || nowMinutesLagos < startMin + 120) continue;
+        if (startMin === null || nowMinutesLagos < startMin + getMinimumMatchElapsedMinutes(rp.sport)) continue;
       }
       const teamKey = `${canonicalTeamKey(rp.homeTeam)}::${canonicalTeamKey(rp.awayTeam)}`;
       const sportTeamKey = `${rp.sport.toLowerCase()}::${teamKey}`;
       const fdOutcome = fdScoresByDate.get(rp.dateKey)?.get(teamKey);
       const apiOutcome = apiSportsByDate.get(rp.dateKey)?.get(sportTeamKey);
+      const espnOutcome = espnByDate.get(rp.dateKey)?.get(sportTeamKey);
       const outcome = reconcileVerifiedOutcomes(
-        [fdOutcome, apiOutcome].filter((item): item is VerifiedOutcome => item !== undefined)
+        [fdOutcome, apiOutcome, espnOutcome].filter((item): item is VerifiedOutcome => item !== undefined)
       );
       if (!outcome) continue;
       const settledResult = settlePredictionMarket({

@@ -32,7 +32,7 @@ export function isFinalPredictionStatus(status: PredictionStatus): boolean {
   return status === 'WON' || status === 'LOST' || status === 'VOID' || status === 'ABANDONED';
 }
 
-export type VerifiedScoreUnit = 'goals' | 'points' | 'sets' | 'games';
+export type VerifiedScoreUnit = 'goals' | 'points' | 'runs' | 'sets' | 'games' | 'maps';
 export type VerifiedScoreScope = 'REGULATION' | 'FINAL_INCL_OVERTIME';
 
 export interface VerifiedOutcome {
@@ -98,7 +98,7 @@ export function parseApiSportsBaseballGames(payload: unknown): Map<string, Verif
         eventState: 'FINISHED',
         provider: 'API-Sports Baseball',
         notes: 'Verified final baseball score via API-Sports.',
-        scoreUnit: 'points', scoreScope: 'FINAL_INCL_OVERTIME', wentToOvertime: false,
+        scoreUnit: 'runs', scoreScope: 'FINAL_INCL_OVERTIME', wentToOvertime: false,
       });
       continue;
     }

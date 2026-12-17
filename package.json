@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/*.test.ts server/collectors/*.test.ts server/engine/*.test.ts server/jobs/*.test.ts server/logic/*.test.ts server/sportybet/*.test.ts"
+    "test": "tsx --test server/*.test.ts server/collectors/*.test.ts server/engine/*.test.ts server/jobs/*.test.ts server/logic/*.test.ts server/sportybet/*.test.ts",
+    "smoke:sources": "tsx scripts/source-smoke.ts",
+    "demo:tickets": "tsx scripts/demo-tickets.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

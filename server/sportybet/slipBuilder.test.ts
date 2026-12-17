@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { AnalyzedPrediction } from '../../src/types/prediction';
+import type {
+  AnalyzedPrediction,
+  SportyBetSelectionApproval,
+  SportyBetSlip,
+  SportyBetVerificationRecord,
+} from '../../src/types/prediction';
+import { ACTIVE_MODEL_VERSION } from '../modelVersion';
 import {
   buildAllFiveSlips,
   calculateAccumulatorProbability,
@@ -9,17 +15,27 @@ import {
   mapPredictionToSportyBetMarket,
   matchSportyBetEvent,
   matchSportyBetEventDetailed,
+  normalizeCodeOutcomeStatus,
   revalidateSlipAtLiveOdds,
   settleSlipFromPredictions,
+  validateSportyBetSlipSelection,
   type MatchedCandidate,
   type SportyBetRawEvent,
 } from './slipBuilder';
+import { evaluateShareResponseForBookingCode } from './sportybetClient';
+import {
+  refreshActiveSlipsOdds,
+  retrySlipBookingCodeGeneration,
+  validateSportyBetApprovalItems,
+  verifyAllSportyBetHistoryCodes,
+  verifyExistingOrManualBookingCode,
+} from './deskService';
 
 function makePrediction(overrides: Partial<AnalyzedPrediction> = {}): AnalyzedPrediction {
   return {
     id: overrides.id ?? 'p1',
-    dateKey: overrides.dateKey ?? '2026-12-03',
-    fixtureKey: overrides.fixtureKey ?? '2026-12-03::football::tottenham::fulham',
+    dateKey: overrides.dateKey ?? '2099-12-03',
+    fixtureKey: overrides.fixtureKey ?? '2099-12-03::football::tottenham::fulham',
     sport: overrides.sport ?? 'Football',
     competition: overrides.competition ?? 'England: Premier League',
     fixture: overrides.fixture ?? 'Tottenham vs Fulham',
@@ -47,8 +63,12 @@ function makePrediction(overrides: Partial<AnalyzedPrediction> = {}): AnalyzedPr
     actualScore: overrides.actualScore ?? null,
     settledAt: null,
     settlementNotes: null,
-    modelVersion: 'v1.0.0-quant-lagos',
-    createdAt: '2026-12-03T07:00:00.000Z',
+    modelVersion: overrides.modelVersion ?? ACTIVE_MODEL_VERSION,
+    createdAt: '2099-12-03T07:00:00.000Z',
+    methodology:
+      overrides.methodology !== undefined
+        ? overrides.methodology
+        : 'Football Dixon-Coles Bivariate Poisson + Elo Rating & Home/Away Split Model',
     ...overrides,
   };
 }
@@ -74,11 +94,11 @@ test('matchSportyBetEvent matches direct home/away teams on same date and reject
     },
   ];
 
-  const matched = matchSportyBetEvent(makePrediction(), events);
+  const matched = matchSportyBetEvent(makePrediction({ dateKey: '2026-12-03' }), events);
   assert.equal(matched?.eventId, 'sr:match:100');
 
   const reversed = matchSportyBetEvent(
-    makePrediction({ homeTeam: 'Fulham', awayTeam: 'Tottenham' }),
+    makePrediction({ dateKey: '2026-12-03', homeTeam: 'Fulham', awayTeam: 'Tottenham' }),
     events
   );
   assert.equal(reversed, null);
@@ -96,6 +116,7 @@ test('matchSportyBetEvent matches direct home/away teams on same date and reject
   ];
   const aliasMatch = matchSportyBetEventDetailed(
     makePrediction({
+      dateKey: '2026-12-03',
       homeTeam: 'Man Utd',
       awayTeam: 'Newcastle Utd',
       fixture: 'Man Utd vs Newcastle Utd',
@@ -427,11 +448,14 @@ test('buildAllFiveSlips prioritizes VERY STRONG and STRONG, allows justified pos
           },
         },
       ],
-    ])
+    ]),
+    { approvedPredictionIds: new Set(['p1', 'p2', 'p12']) }
   );
   assert.equal(revalFail.allValid, false);
   assert.equal(revalFail.changed, true);
   assert.ok(revalFail.issues.some((msg) => /failed live EV/i.test(msg)));
+  // Failed and missing selections must NEVER be silently kept in updatedSelections
+  assert.equal(revalFail.updatedSelections.length, 0);
 });
 
 test('settleSlipFromPredictions settles accumulator as LOST when any single leg loses', () => {
@@ -485,6 +509,7 @@ test('settleSlipFromPredictions settles accumulator as LOST when any single leg 
     ],
     maxSelectionsCap: 10,
     onlyCategory: 'TWO_ODDS',
+    approvedPredictionIds: new Set(['p1', 'p2']),
   });
 
   const slip = slips[0];
@@ -499,7 +524,7 @@ test('settleSlipFromPredictions settles accumulator as LOST when any single leg 
   assert.equal(settled.updatedSelections[1].legStatus, 'LOST');
   assert.equal(settled.effectiveSettledOdds, 0);
 
-  // Partially settled when one leg WON and one leg PENDING
+  // Pending when one leg WON and one leg PENDING (strict WON | LOST | PENDING)
   const partial = settleSlipFromPredictions(
     slip,
     new Map<string, AnalyzedPrediction>([
@@ -507,7 +532,7 @@ test('settleSlipFromPredictions settles accumulator as LOST when any single leg 
       ['p2', makePrediction({ id: 'p2', status: 'PENDING', actualScore: null })],
     ])
   );
-  assert.equal(partial.settlementStatus, 'PARTIALLY SETTLED');
+  assert.equal(partial.settlementStatus, 'PENDING');
   assert.equal(partial.settledLegCount, 1);
   assert.equal(partial.pendingLegCount, 1);
 
@@ -550,6 +575,7 @@ test('settleSlipFromPredictions settles accumulator as LOST when any single leg 
     })),
     maxSelectionsCap: 10,
     onlyCategory: 'MAXIMUM_ODDS',
+    approvedPredictionIds: new Set(['p1', 'p2', 'p3']),
   })[0];
 
   const lostWithPending = settleSlipFromPredictions(
@@ -616,8 +642,885 @@ test('TWO_ODDS returns the best single qualified pick without forcing a second l
     matchedCandidates: [mk('a', 1.48)],
     maxSelectionsCap: 5,
     onlyCategory: 'TWO_ODDS',
+    approvedPredictionIds: new Set(['a']),
   });
   assert.equal(slips[0].closestAlternative, false);
   assert.equal(slips[0].status, 'READY');
   assert.equal(slips[0].combinedOdds, 1.48);
 });
+
+// ============================================================
+// STAGE 1 REGRESSION & SECURITY TESTS (1-10)
+// ============================================================
+
+test('Stage 1 #1 & #2: booking code verification checks exact (eventId, marketId, specifier, outcomeId) identity and preserves verified slip on mismatch', async () => {
+  const slipSelections = [
+    {
+      predictionId: 'p1',
+      sport: 'Football',
+      competition: 'England: Premier League',
+      fixture: 'Tottenham vs Fulham',
+      homeTeam: 'Tottenham',
+      awayTeam: 'Fulham',
+      startTime: '20:00',
+      market: 'Over 2.5 Goals',
+      ourSelection: 'Over 2.5 Goals',
+      confidence: 'VERY STRONG' as const,
+      estimatedProbability: 0.82,
+      sourceOdds: 1.75,
+      sportybetEventId: 'sr:match:100',
+      sportybetMarketId: '18',
+      sportybetSpecifier: 'total=2.5',
+      sportybetOutcomeId: '12',
+      sportybetMarketDesc: 'Over/Under',
+      sportybetOutcomeDesc: 'Over 2.5',
+      sportybetOdds: 1.75,
+      oddsDeltaPercent: 0,
+      reasonForSelection: 'Strong xG edge',
+      riskNote: 'None',
+      legStatus: 'PENDING' as const,
+      actualScore: null,
+    },
+  ];
+
+  // Exact identity match succeeds
+  const exactMatch = evaluateShareResponseForBookingCode({
+    shareCode: 'EXACT1',
+    expectedSelections: slipSelections,
+    data: {
+      outcomes: [
+        {
+          eventId: 'sr:match:100',
+          status: 0,
+          markets: [
+            {
+              id: '18',
+              specifier: 'total=2.5',
+              status: 0,
+              outcomes: [{ id: '12', odds: '1.78', isActive: 1 }],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(exactMatch.valid, true);
+  assert.equal(exactMatch.combinedOdds, 1.78);
+
+  // Same count (1 == 1) but different specifier (total=1.5 vs total=2.5) MUST reject!
+  const wrongSpecifier = evaluateShareResponseForBookingCode({
+    shareCode: 'BADSPEC',
+    expectedSelections: slipSelections,
+    data: {
+      outcomes: [
+        {
+          eventId: 'sr:match:100',
+          status: 0,
+          markets: [
+            {
+              id: '18',
+              specifier: 'total=1.5',
+              status: 0,
+              outcomes: [{ id: '12', odds: '1.30', isActive: 1 }],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(wrongSpecifier.valid, false);
+
+  // Same count (1 == 1) but different eventId / outcomeId / extra leg MUST reject!
+  const wrongOutcome = evaluateShareResponseForBookingCode({
+    shareCode: 'BADOUT',
+    expectedSelections: slipSelections,
+    data: {
+      outcomes: [
+        {
+          eventId: 'sr:match:100',
+          status: 0,
+          markets: [
+            {
+              id: '18',
+              specifier: 'total=2.5',
+              status: 0,
+              outcomes: [{ id: '13', odds: '2.05', isActive: 1 }],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(wrongOutcome.valid, false);
+
+  const wrongEventId = evaluateShareResponseForBookingCode({
+    shareCode: 'BADEVT',
+    expectedSelections: slipSelections,
+    data: {
+      outcomes: [
+        {
+          eventId: 'sr:match:200',
+          status: 0,
+          markets: [
+            {
+              id: '18',
+              specifier: 'total=2.5',
+              status: 0,
+              outcomes: [{ id: '12', odds: '1.75', isActive: 1 }],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(wrongEventId.valid, false);
+
+  const wrongMarketId = evaluateShareResponseForBookingCode({
+    shareCode: 'BADMKT',
+    expectedSelections: slipSelections,
+    data: {
+      outcomes: [
+        {
+          eventId: 'sr:match:100',
+          status: 0,
+          markets: [
+            {
+              id: '19',
+              specifier: 'total=2.5',
+              status: 0,
+              outcomes: [{ id: '12', odds: '1.75', isActive: 1 }],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(wrongMarketId.valid, false);
+
+  const extraLeg = evaluateShareResponseForBookingCode({
+    shareCode: 'EXTRALEG',
+    expectedSelections: slipSelections,
+    data: {
+      outcomes: [
+        {
+          eventId: 'sr:match:100',
+          status: 0,
+          markets: [
+            {
+              id: '18',
+              specifier: 'total=2.5',
+              status: 0,
+              outcomes: [{ id: '12', odds: '1.75', isActive: 1 }],
+            },
+          ],
+        },
+        {
+          eventId: 'sr:match:999',
+          status: 0,
+          markets: [
+            {
+              id: '1',
+              specifier: '',
+              status: 0,
+              outcomes: [{ id: '1', odds: '1.50', isActive: 1 }],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(extraLeg.valid, false);
+
+  // Mismatched manual code on an already-verified slip MUST reject and preserve verified slip data untouched
+  let storedSlip: SportyBetSlip = {
+    id: 'slip_verified_1',
+    dateKey: '2099-12-03',
+    displayDate: 'THURSDAY, DECEMBER 3, 2099',
+    category: 'TWO_ODDS',
+    categoryLabel: 'Top 2 Strong Picks',
+    version: 1,
+    isActive: true,
+    status: 'READY',
+    targetRangeLabel: 'Up to 2',
+    combinedOdds: 1.75,
+    estimatedProbability: 0.82,
+    isCorrelated: false,
+    correlationNotes: 'Independent',
+    riskLevel: 'LOW',
+    riskSummary: 'Approved',
+    explanation: 'Verified',
+    closestAlternative: false,
+    selections: slipSelections,
+    bookingCode: 'VERIF99',
+    shareUrl: 'https://www.sportybet.com/ng/?shareCode=VERIF99',
+    bookingCodeStatus: 'VERIFIED',
+    bookingCodeVerifiedAt: '2099-12-03T07:30:00.000Z',
+    bookingCodeError: null,
+    settlementStatus: 'PENDING',
+    settledAt: null,
+    lastVerifiedAt: '2099-12-03T07:30:00.000Z',
+    createdAt: '2099-12-03T07:30:00.000Z',
+  };
+  let updateCalled = false;
+
+  const manualRes = await verifyExistingOrManualBookingCode(
+    { code: 'WRONG1', slipId: storedSlip.id },
+    {
+      getSportyBetSlipById: async () => storedSlip,
+      verifySportyBetBookingCode: async (code, expected) =>
+        evaluateShareResponseForBookingCode({
+          shareCode: code,
+          expectedSelections: expected,
+          data: {
+            outcomes: [
+              {
+                eventId: 'sr:match:other',
+                status: 0,
+                markets: [
+                  {
+                    id: '1',
+                    specifier: '',
+                    status: 0,
+                    outcomes: [{ id: '1', odds: '1.50', isActive: 1 }],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      updateSportyBetSlipFields: async (patch) => {
+        updateCalled = true;
+        storedSlip = { ...storedSlip, ...patch } as SportyBetSlip;
+      },
+      insertSportyBetRequestLog: async () => {},
+    }
+  );
+
+  assert.equal(manualRes.ok, false);
+  assert.equal(manualRes.valid, false);
+  assert.equal(updateCalled, false, 'Verified slip must not be overwritten on mismatched manual check');
+  assert.equal(manualRes.slip?.bookingCode, 'VERIF99');
+  assert.equal(manualRes.slip?.bookingCodeStatus, 'VERIFIED');
+  assert.equal(manualRes.slip?.combinedOdds, 1.75);
+});
+
+test('Stage 1 #3, #4 & #5: retry/refresh block unapproved/ineligible/missing checks and recalculate EV on odds changes', async () => {
+  const pred1 = makePrediction({
+    id: 'p1',
+    dateKey: '2099-12-03',
+    startTime: '20:00',
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+    odds: 1.5,
+  });
+  const pred2 = makePrediction({
+    id: 'p2',
+    dateKey: '2099-12-03',
+    fixtureKey: '2099-12-03::football::arsenal::chelsea',
+    fixture: 'Arsenal vs Chelsea',
+    homeTeam: 'Arsenal',
+    awayTeam: 'Chelsea',
+    startTime: '21:00',
+    estimatedProbability: 0.8,
+    confidence: 'VERY STRONG',
+    odds: 1.55,
+  });
+
+  const makeLiveEvent = (eventId: string, home: string, away: string, oddsStr: string): SportyBetRawEvent => ({
+    eventId,
+    estimateStartTime: Date.UTC(2099, 11, 3, 19, 0, 0),
+    status: 0,
+    homeTeamName: home,
+    awayTeamName: away,
+    markets: [
+      {
+        id: '1',
+        desc: '1X2',
+        status: 0,
+        outcomes: [
+          { id: '1', desc: 'Home', odds: oddsStr, isActive: 1 },
+          { id: '2', desc: 'Draw', odds: '3.50', isActive: 1 },
+          { id: '3', desc: 'Away', odds: '5.50', isActive: 1 },
+        ],
+      },
+    ],
+  });
+
+  const baseSlip: SportyBetSlip = {
+    id: 'slip_retry_1',
+    dateKey: '2099-12-03',
+    displayDate: 'THURSDAY, DECEMBER 3, 2099',
+    category: 'TWO_ODDS',
+    categoryLabel: 'Top 2 Strong Picks',
+    version: 1,
+    isActive: true,
+    status: 'READY',
+    targetRangeLabel: 'Up to 2',
+    combinedOdds: 2.33,
+    estimatedProbability: 0.656,
+    isCorrelated: false,
+    correlationNotes: 'Independent',
+    riskLevel: 'MODERATE',
+    riskSummary: 'Approved',
+    explanation: 'Valid',
+    closestAlternative: false,
+    selections: [
+      {
+        predictionId: 'p1',
+        sport: 'Football',
+        competition: 'England: Premier League',
+        fixture: 'Tottenham vs Fulham',
+        homeTeam: 'Tottenham',
+        awayTeam: 'Fulham',
+        startTime: '20:00',
+        market: 'Match Winner',
+        ourSelection: 'Tottenham Win (1)',
+        confidence: 'VERY STRONG',
+        estimatedProbability: 0.82,
+        sourceOdds: 1.5,
+        sportybetEventId: 'sb:1',
+        sportybetMarketId: '1',
+        sportybetSpecifier: '',
+        sportybetOutcomeId: '1',
+        sportybetMarketDesc: '1X2',
+        sportybetOutcomeDesc: 'Home',
+        sportybetOdds: 1.5,
+        oddsDeltaPercent: 0,
+        reasonForSelection: 'Model edge',
+        riskNote: 'None',
+        legStatus: 'PENDING',
+        actualScore: null,
+      },
+      {
+        predictionId: 'p2',
+        sport: 'Football',
+        competition: 'England: Premier League',
+        fixture: 'Arsenal vs Chelsea',
+        homeTeam: 'Arsenal',
+        awayTeam: 'Chelsea',
+        startTime: '21:00',
+        market: 'Match Winner',
+        ourSelection: 'Arsenal Win (1)',
+        confidence: 'VERY STRONG',
+        estimatedProbability: 0.8,
+        sourceOdds: 1.55,
+        sportybetEventId: 'sb:2',
+        sportybetMarketId: '1',
+        sportybetSpecifier: '',
+        sportybetOutcomeId: '1',
+        sportybetMarketDesc: '1X2',
+        sportybetOutcomeDesc: 'Home',
+        sportybetOdds: 1.55,
+        oddsDeltaPercent: 0,
+        reasonForSelection: 'Model edge',
+        riskNote: 'None',
+        legStatus: 'PENDING',
+        actualScore: null,
+      },
+    ],
+    bookingCode: null,
+    shareUrl: null,
+    bookingCodeStatus: 'PENDING',
+    bookingCodeVerifiedAt: null,
+    bookingCodeError: null,
+    settlementStatus: 'PENDING',
+    settledAt: null,
+    lastVerifiedAt: '2099-12-03T07:30:00.000Z',
+    createdAt: '2099-12-03T07:30:00.000Z',
+  };
+
+  // #3: Retry when p2 lost user approval MUST reject and NOT call generateAndVerifySportyBetBookingCode
+  let slipForRetry = { ...baseSlip };
+  let mintCalled = false;
+  const approvalsMissingP2 = new Map<string, SportyBetSelectionApproval>([
+    ['p1', { dateKey: '2099-12-03', predictionId: 'p1', approvalStatus: 'APPROVED', note: null, updatedAt: '' }],
+    ['p2', { dateKey: '2099-12-03', predictionId: 'p2', approvalStatus: 'REJECTED', note: null, updatedAt: '' }],
+  ]);
+
+  const retryRes = await retrySlipBookingCodeGeneration(slipForRetry.id, {
+    getSportyBetSlipById: async () => slipForRetry,
+    getAnalyzedPredictionsByDate: async () => [pred1, pred2],
+    getSportyBetApprovalsByDate: async () => approvalsMissingP2,
+    fetchSportyBetEventDetail: async (id) =>
+      id === 'sb:1'
+        ? makeLiveEvent('sb:1', 'Tottenham', 'Fulham', '1.50')
+        : makeLiveEvent('sb:2', 'Arsenal', 'Chelsea', '1.55'),
+    generateAndVerifySportyBetBookingCode: async () => {
+      mintCalled = true;
+      return {
+        ok: true,
+        shareCode: 'BYPASS',
+        shareUrl: 'https://www.sportybet.com/ng/?shareCode=BYPASS',
+        status: 'VERIFIED',
+        verifiedCombinedOdds: 2.33,
+        updatedOddsByKey: new Map(),
+        error: null,
+      };
+    },
+    updateSportyBetSlipFields: async (patch) => {
+      slipForRetry = { ...slipForRetry, ...patch } as SportyBetSlip;
+    },
+    insertSportyBetRequestLog: async () => {},
+    now: () => new Date('2099-12-03T06:00:00Z'),
+  });
+
+  assert.equal(retryRes.ok, false);
+  assert.equal(mintCalled, false, 'Retry must NOT generate booking code when a leg is unapproved/rejected');
+  assert.ok(retryRes.slip?.selections.every((s) => s.predictionId !== 'p2'), 'Rejected selection must be removed');
+
+  // #4 & #5: refreshActiveSlipsOdds must drop leg with missing live verification AND drop leg whose odds crashed below EV threshold
+  let slipForRefresh = { ...baseSlip };
+  const approvalsBoth = new Map<string, SportyBetSelectionApproval>([
+    ['p1', { dateKey: '2099-12-03', predictionId: 'p1', approvalStatus: 'APPROVED', note: null, updatedAt: '' }],
+    ['p2', { dateKey: '2099-12-03', predictionId: 'p2', approvalStatus: 'APPROVED', note: null, updatedAt: '' }],
+  ]);
+
+  const refreshRes = await refreshActiveSlipsOdds('2099-12-03', {
+    getActiveSportyBetSlipsByDate: async () => [slipForRefresh],
+    getAnalyzedPredictionsByDate: async () => [pred1, pred2],
+    getSportyBetApprovalsByDate: async () => approvalsBoth,
+    // sb:1 odds dropped to 1.09 (0.82 * 1.09 - 1 = -10.6% < -3.5% threshold -> fail EV!)
+    // sb:2 returns null (missing live verification -> MUST reject, never silently retain!)
+    fetchSportyBetEventDetail: async (id) =>
+      id === 'sb:1' ? makeLiveEvent('sb:1', 'Tottenham', 'Fulham', '1.09') : null,
+    updateSportyBetSlipFields: async (patch) => {
+      slipForRefresh = { ...slipForRefresh, ...patch } as SportyBetSlip;
+    },
+    insertSportyBetRequestLog: async () => {},
+    now: () => new Date('2099-12-03T06:00:00Z'),
+  });
+
+  assert.equal(refreshRes.issues.length, 2);
+  assert.equal(slipForRefresh.selections.length, 0);
+  assert.equal(slipForRefresh.status, 'UNAVAILABLE');
+});
+
+test('Stage 1 #6, #7, #8 & #9: validator rejects unknown/started kickoff, free-text competition spoofing, and forged confidence labels', () => {
+  const now = new Date('2026-12-14T15:00:00+01:00'); // 15:00 WAT on 2026-12-14
+
+  // #6: Unknown kickoff time cannot enter an approved slip
+  const unknownKickoffPred = makePrediction({
+    id: 'unk1',
+    dateKey: '2026-12-14',
+    startTime: '',
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+  });
+  assert.equal(
+    validateSportyBetSlipSelection({
+      prediction: unknownKickoffPred,
+      liveOdds: 1.5,
+      availabilityStatus: 'VERIFIED',
+      approvalStatus: 'APPROVED',
+      now,
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateSportyBetSlipSelection({
+      prediction: { ...unknownKickoffPred, startTime: 'TBA' },
+      liveOdds: 1.5,
+      availabilityStatus: 'VERIFIED',
+      approvalStatus: 'APPROVED',
+      now,
+    }).ok,
+    false
+  );
+
+  // #7: Already-started fixtures (past time today or past date) are rejected
+  const startedTodayPred = makePrediction({
+    id: 'started1',
+    dateKey: '2026-12-14',
+    startTime: '14:30', // 30m before 15:00 WAT
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+  });
+  assert.equal(
+    validateSportyBetSlipSelection({
+      prediction: startedTodayPred,
+      liveOdds: 1.5,
+      availabilityStatus: 'VERIFIED',
+      approvalStatus: 'APPROVED',
+      now,
+    }).ok,
+    false
+  );
+
+  // Future kickoff passes
+  const futurePred = makePrediction({
+    id: 'fut1',
+    dateKey: '2026-12-14',
+    startTime: '17:00',
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+  });
+  assert.equal(
+    validateSportyBetSlipSelection({
+      prediction: futurePred,
+      liveOdds: 1.5,
+      availabilityStatus: 'VERIFIED',
+      approvalStatus: 'APPROVED',
+      now,
+    }).ok,
+    true
+  );
+
+  // #8: Unsupported competition cannot become eligible via misleading free text in externalSignalsUsed
+  const spoofedAcb = makePrediction({
+    id: 'spoof_acb',
+    dateKey: '2026-12-14',
+    startTime: '18:00',
+    sport: 'Basketball',
+    competition: 'Spain: ACB',
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+    externalSignalsUsed: ['Matched alias USA: NBA standings context for testing'],
+  });
+  assert.equal(isSportyBetEligible(spoofedAcb, now), false);
+  assert.equal(
+    validateSportyBetSlipSelection({
+      prediction: spoofedAcb,
+      liveOdds: 1.5,
+      availabilityStatus: 'VERIFIED',
+      approvalStatus: 'APPROVED',
+      now,
+    }).ok,
+    false
+  );
+
+  // #9: Forged confidence-tier label cannot bypass probability requirements
+  const forgedVeryStrongOnLowProb = makePrediction({
+    id: 'forged1',
+    dateKey: '2026-12-14',
+    startTime: '18:00',
+    estimatedProbability: 0.48,
+    confidence: 'VERY STRONG', // forged! 0.48 recalculates to HIGH RISK
+  });
+  const forgedLowRes = validateSportyBetSlipSelection({
+    prediction: forgedVeryStrongOnLowProb,
+    liveOdds: 2.5,
+    availabilityStatus: 'VERIFIED',
+    approvalStatus: 'APPROVED',
+    now,
+  });
+  assert.equal(forgedLowRes.ok, false);
+  assert.equal(forgedLowRes.tier, 'HIGH RISK');
+
+  // Forged VERY STRONG on MODERATE probability (0.60) is capped to MODERATE -> fails negative-EV at 1.62 (-2.8%)
+  const forgedVeryStrongOnModerate = makePrediction({
+    id: 'forged2',
+    dateKey: '2026-12-14',
+    startTime: '18:00',
+    estimatedProbability: 0.6,
+    confidence: 'VERY STRONG',
+  });
+  const forgedModRes = evaluateLiveSportyBetSelection(forgedVeryStrongOnModerate, 1.62, { now });
+  assert.equal(forgedModRes.tier, 'MODERATE');
+  assert.equal(forgedModRes.ok, false);
+});
+
+test('Stage 1 Approval Validation: POST /api/sportybet/approvals validator rejects missing/invalid verification, unknown kickoff, stale model, and spoofed competition', () => {
+  const now = new Date('2026-12-14T15:00:00+01:00');
+  const validPred = makePrediction({
+    id: 'ok1',
+    dateKey: '2026-12-14',
+    startTime: '19:00',
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+  });
+  const staleModelPred = makePrediction({
+    id: 'stale_model',
+    dateKey: '2026-12-14',
+    startTime: '19:00',
+    estimatedProbability: 0.82,
+    confidence: 'VERY STRONG',
+    modelVersion: 'v1.0.0-old',
+  });
+
+  const makeVerif = (predId: string, overrides: Partial<SportyBetVerificationRecord> = {}): SportyBetVerificationRecord => ({
+    id: `v_${predId}`,
+    dateKey: '2026-12-14',
+    predictionId: predId,
+    fixture: 'Tottenham vs Fulham',
+    sport: 'Football',
+    competition: 'England: Premier League',
+    startTime: '19:00',
+    market: 'Match Winner',
+    selection: 'Tottenham Win (1)',
+    sourceOdds: 1.5,
+    sportybetEventId: 'sb:1',
+    sportybetHomeTeam: 'Tottenham',
+    sportybetAwayTeam: 'Fulham',
+    sportybetStartTime: '19:00',
+    sportybetMarketId: '1',
+    sportybetMarketDesc: '1X2',
+    sportybetSpecifier: null,
+    sportybetOutcomeId: '1',
+    sportybetOutcomeDesc: 'Home',
+    sportybetOdds: 1.5,
+    oddsDeltaPercent: 0,
+    availabilityStatus: 'VERIFIED',
+    notes: 'Verified',
+    verifiedAt: '2026-12-14T10:00:00.000Z',
+    ...overrides,
+  });
+
+  const predMap = new Map([
+    ['ok1', validPred],
+    ['stale_model', staleModelPred],
+  ]);
+
+  // Missing verification record MUST reject approval
+  const missingVerif = validateSportyBetApprovalItems({
+    dateKey: '2026-12-14',
+    rawItems: [{ predictionId: 'ok1', approvalStatus: 'APPROVED' }],
+    predMap,
+    verifMap: new Map(),
+    now,
+  });
+  assert.equal(missingVerif.ok, false);
+
+  // SUSPENDED verification MUST reject approval
+  const suspendedVerif = validateSportyBetApprovalItems({
+    dateKey: '2026-12-14',
+    rawItems: [{ predictionId: 'ok1', approvalStatus: 'APPROVED' }],
+    predMap,
+    verifMap: new Map([['ok1', makeVerif('ok1', { availabilityStatus: 'SUSPENDED', sportybetOdds: null })]]),
+    now,
+  });
+  assert.equal(suspendedVerif.ok, false);
+
+  // Stale modelVersion MUST reject approval
+  const staleRes = validateSportyBetApprovalItems({
+    dateKey: '2026-12-14',
+    rawItems: [{ predictionId: 'stale_model', approvalStatus: 'APPROVED' }],
+    predMap,
+    verifMap: new Map([['stale_model', makeVerif('stale_model')]]),
+    now,
+  });
+  assert.equal(staleRes.ok, false);
+
+  // Fully valid pending prediction with live verification passes
+  const validRes = validateSportyBetApprovalItems({
+    dateKey: '2026-12-14',
+    rawItems: [{ predictionId: 'ok1', approvalStatus: 'APPROVED' }],
+    predMap,
+    verifMap: new Map([['ok1', makeVerif('ok1')]]),
+    now,
+  });
+  assert.equal(validRes.ok, true);
+});
+
+test('SportyBet Codes History strictly marks WON, LOST, or PENDING (never VOID/PARTIALLY SETTLED/RESULT UNCONFIRMED)', () => {
+  assert.equal(normalizeCodeOutcomeStatus('WON'), 'WON');
+  assert.equal(normalizeCodeOutcomeStatus('LOST'), 'LOST');
+  assert.equal(normalizeCodeOutcomeStatus('PARTIALLY SETTLED'), 'PENDING');
+  assert.equal(normalizeCodeOutcomeStatus('VOID'), 'PENDING');
+  assert.equal(normalizeCodeOutcomeStatus('POSTPONED'), 'PENDING');
+  assert.equal(normalizeCodeOutcomeStatus('ABANDONED'), 'PENDING');
+  assert.equal(normalizeCodeOutcomeStatus('RESULT UNCONFIRMED'), 'PENDING');
+  assert.equal(normalizeCodeOutcomeStatus(null), 'PENDING');
+
+  const slips = buildAllFiveSlips({
+    dateKey: '2099-12-03',
+    matchedCandidates: ['p1', 'p2'].map((id, idx) => ({
+      prediction: makePrediction({
+        id,
+        dateKey: '2099-12-03',
+        fixtureKey: `f_strict_${idx}`,
+        confidence: 'VERY STRONG',
+        estimatedProbability: 0.86,
+      }),
+      sportybetEventId: `e_strict_${idx}`,
+      sportybetHomeTeam: `H${idx}`,
+      sportybetAwayTeam: `A${idx}`,
+      sportybetStartTime: '18:00',
+      sportybetMarketId: '1',
+      sportybetSpecifier: '',
+      sportybetOutcomeId: '1',
+      sportybetMarketDesc: '1X2',
+      sportybetOutcomeDesc: 'Home',
+      sportybetOdds: 1.42,
+      oddsDeltaPercent: 0,
+      availabilityStatus: 'VERIFIED',
+      notes: 'ok',
+    })),
+    maxSelectionsCap: 10,
+    onlyCategory: 'TWO_ODDS',
+    approvedPredictionIds: new Set(['p1', 'p2']),
+  });
+  const slip = slips[0];
+
+  // All VOID -> PENDING
+  const allVoid = settleSlipFromPredictions(
+    slip,
+    new Map<string, AnalyzedPrediction>([
+      ['p1', makePrediction({ id: 'p1', status: 'VOID' })],
+      ['p2', makePrediction({ id: 'p2', status: 'POSTPONED' })],
+    ])
+  );
+  assert.equal(allVoid.settlementStatus, 'PENDING');
+
+  // One WON + one RESULT UNCONFIRMED -> PENDING
+  const unconfirmed = settleSlipFromPredictions(
+    slip,
+    new Map<string, AnalyzedPrediction>([
+      ['p1', makePrediction({ id: 'p1', status: 'WON', actualScore: '2-0' })],
+      ['p2', makePrediction({ id: 'p2', status: 'RESULT UNCONFIRMED' })],
+    ])
+  );
+  assert.equal(unconfirmed.settlementStatus, 'PENDING');
+});
+
+test('verifyAllSportyBetHistoryCodes verifies pre-kickoff share codes, flags mismatches safely, and preserves post-kickoff/settled codes', async () => {
+  const makeSelection = (predId: string, eventId: string, startTime: string, legStatus: 'PENDING' | 'WON' = 'PENDING') => ({
+    predictionId: predId,
+    sport: 'Football',
+    competition: 'England: Premier League',
+    fixture: 'Team A vs Team B',
+    homeTeam: 'Team A',
+    awayTeam: 'Team B',
+    startTime,
+    market: 'Match Winner',
+    ourSelection: 'Team A Win (1)',
+    confidence: 'VERY STRONG' as const,
+    estimatedProbability: 0.84,
+    sourceOdds: 1.5,
+    sportybetEventId: eventId,
+    sportybetMarketId: '1',
+    sportybetSpecifier: '',
+    sportybetOutcomeId: '1',
+    sportybetMarketDesc: '1X2',
+    sportybetOutcomeDesc: 'Home',
+    sportybetOdds: 1.5,
+    oddsDeltaPercent: 0,
+    reasonForSelection: 'Edge',
+    riskNote: 'None',
+    legStatus,
+    actualScore: legStatus === 'WON' ? '2-0' : null,
+  });
+
+  const makeSlip = (overrides: Partial<SportyBetSlip>): SportyBetSlip => ({
+    id: 'slip_h1',
+    dateKey: '2026-12-16',
+    displayDate: 'WEDNESDAY, DECEMBER 16, 2026',
+    category: 'TWO_ODDS',
+    categoryLabel: 'Top 2 Strong Picks',
+    version: 1,
+    isActive: true,
+    status: 'READY',
+    targetRangeLabel: 'Up to 2',
+    combinedOdds: 1.5,
+    estimatedProbability: 0.84,
+    isCorrelated: false,
+    correlationNotes: 'Independent',
+    riskLevel: 'LOW',
+    riskSummary: 'Approved',
+    explanation: 'Verified',
+    closestAlternative: false,
+    selections: [makeSelection('p1', 'sr:e1', '20:00')],
+    bookingCode: 'CODEOK1',
+    shareUrl: 'https://www.sportybet.com/ng/?shareCode=CODEOK1',
+    bookingCodeStatus: 'VERIFIED',
+    bookingCodeVerifiedAt: '2026-12-16T07:00:00.000Z',
+    bookingCodeError: null,
+    settlementStatus: 'PENDING',
+    settledAt: null,
+    lastVerifiedAt: '2026-12-16T07:00:00.000Z',
+    createdAt: '2026-12-16T07:00:00.000Z',
+    ...overrides,
+  });
+
+  const slipsStore = new Map<string, SportyBetSlip>([
+    // 1) Pre-kickoff valid share match
+    ['s_ok', makeSlip({ id: 's_ok', bookingCode: 'CODEOK1', selections: [makeSelection('p1', 'sr:e1', '20:00')] })],
+    // 2) Pre-kickoff mismatch on already-VERIFIED slip -> preserve VERIFIED + bookingCode, record error
+    ['s_mismatch', makeSlip({ id: 's_mismatch', bookingCode: 'CODEMIS1', selections: [makeSelection('p2', 'sr:e2', '21:00')] })],
+    // 3) Post-kickoff / already started -> must NOT call share verify (SportyBet drops expired codes), preserve verified
+    ['s_started', makeSlip({ id: 's_started', bookingCode: 'CODEOLD1', selections: [makeSelection('p3', 'sr:e3', '10:00')] })],
+    // 4) Already settled WON -> must NOT call share verify, preserve status
+    ['s_won', makeSlip({ id: 's_won', isActive: false, settlementStatus: 'WON', bookingCode: 'CODEWON1', selections: [makeSelection('p4', 'sr:e4', '20:00', 'WON')] })],
+  ]);
+
+  const shareCheckedCodes: string[] = [];
+  let resultsCheckTriggered = false;
+  let syncCalled = false;
+
+  const res = await verifyAllSportyBetHistoryCodes(
+    { triggerResultsCheck: true },
+    {
+      now: () => new Date('2026-12-16T14:00:00+01:00'),
+      runResultsVerification: async () => {
+        resultsCheckTriggered = true;
+        return { checked: 0, settled: 0, unconfirmed: 0, stillPending: 0 };
+      },
+      syncSportyBetSlipsSettlement: async () => {
+        syncCalled = true;
+        return 1;
+      },
+      getSportyBetHistorySlipsForVerification: async () => Array.from(slipsStore.values()),
+      verifySportyBetBookingCode: async (code) => {
+        shareCheckedCodes.push(code);
+        if (code === 'CODEOK1') {
+          return {
+            valid: true,
+            shareCode: 'CODEOK1',
+            shareUrl: 'https://www.sportybet.com/ng/?shareCode=CODEOK1',
+            combinedOdds: 1.55,
+            outcomeCount: 1,
+            unavailableCount: 0,
+            message: 'Verified exact match',
+            updatedOddsByKey: new Map<string, number>(),
+          };
+        }
+        return {
+          valid: false,
+          shareCode: code,
+          shareUrl: `https://www.sportybet.com/ng/?shareCode=${code}`,
+          combinedOdds: null,
+          outcomeCount: 1,
+          unavailableCount: 1,
+          message: 'Selection mismatch on SportyBet share endpoint',
+          updatedOddsByKey: new Map<string, number>(),
+        };
+      },
+      updateSportyBetSlipFields: async (patch) => {
+        const cur = slipsStore.get(patch.id)!;
+        slipsStore.set(patch.id, { ...cur, ...patch } as SportyBetSlip);
+      },
+      insertSportyBetRequestLog: async () => {},
+      getSportyBetAllTimeHistory: async () => ({
+        slips: Array.from(slipsStore.values()),
+        totals: {
+          totalTickets: 4,
+          won: 1,
+          lost: 0,
+          voided: 0,
+          partiallySettled: 0,
+          pending: 3,
+          unconfirmed: 0,
+        },
+      }),
+    }
+  );
+
+  assert.equal(resultsCheckTriggered, true);
+  assert.equal(syncCalled, true);
+  assert.equal(res.checkedCodes, 4);
+  assert.equal(res.preKickoffVerifiedCount, 1);
+  assert.equal(res.preKickoffMismatchCount, 1);
+  assert.equal(res.postKickoffOrSettledCount, 2);
+  assert.deepEqual(shareCheckedCodes.sort(), ['CODEMIS1', 'CODEOK1']);
+
+  assert.equal(slipsStore.get('s_ok')?.combinedOdds, 1.55);
+  assert.equal(slipsStore.get('s_ok')?.bookingCodeError, null);
+  // Pre-kickoff mismatch must preserve previously verified snapshot while surfacing warning
+  assert.equal(slipsStore.get('s_mismatch')?.bookingCodeStatus, 'VERIFIED');
+  assert.equal(slipsStore.get('s_mismatch')?.bookingCode, 'CODEMIS1');
+  assert.ok(slipsStore.get('s_mismatch')?.bookingCodeError?.includes('Selection mismatch'));
+  // Post-kickoff / settled preserved cleanly
+  assert.equal(slipsStore.get('s_started')?.bookingCodeStatus, 'VERIFIED');
+  assert.equal(slipsStore.get('s_won')?.settlementStatus, 'WON');
+});
+
+

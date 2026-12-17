@@ -1,4 +1,6 @@
-export type SourceId = 'everydaywinningtips' | 'victorspredict' | 'bet360prediction';
+export type ActiveSourceId = 'everydaywinningtips' | 'bet360prediction';
+// 'victorspredict' is permanently RETIRED and never scanned; kept in SourceId only for historical DB readability.
+export type SourceId = ActiveSourceId | 'victorspredict';
 
 export type ConfidenceLevel =
   | 'VERY STRONG'
@@ -111,10 +113,52 @@ export interface RawPrediction {
     criteriaNotes?: string[];
     probabilities1X2?: { home?: number; draw?: number; away?: number };
     statusTextOnSource?: string;
+    sportClassification?: {
+      status: 'IDENTIFIED' | 'UNKNOWN';
+      confidence: 'HIGH' | 'MEDIUM' | 'LOW';
+      reason: string;
+      signals: string[];
+      rawSourceSport?: string;
+      rawSectionName?: string;
+      rawLeague?: string;
+    };
   };
   collectedAt: string;
   isDuplicate: boolean;
   duplicateOfId: string | null;
+}
+
+export type DataQualityLevel =
+  | 'COMPLETE'
+  | 'PARTIAL'
+  | 'STALE'
+  | 'MISSING'
+  | 'SYNTHETIC_BLOCKED';
+
+export type SettlementSupportStatus = 'SUPPORTED' | 'PARTIAL' | 'UNCONFIRMED';
+
+export interface ModelEvaluationMetadata {
+  sport: string;
+  competition: string;
+  fixtureKey: string;
+  market: string;
+  selection: string;
+  modelProbability: number | null;
+  sourcePublishedProbability: number | null;
+  bookmakerImpliedProbability: number | null;
+  modelVersion: string;
+  validationStatus: ModelValidationStatus;
+  dataQuality: DataQualityLevel;
+  dataFreshness: {
+    provider: string;
+    fetchedAt?: string | null;
+    isFresh: boolean;
+    reason?: string;
+  };
+  estimatedUncertainty: number | null;
+  settlementSupport: SettlementSupportStatus;
+  settlementSupportReason: string;
+  eligibilityOrRestrictionReason: string;
 }
 
 export interface SourceAttribution {
@@ -172,6 +216,7 @@ export interface AnalyzedPrediction {
     note: string;
   }>;
   externalSignalsUsed?: string[];
+  modelEvaluation?: ModelEvaluationMetadata;
   revision?: number;
   isLatestRevision?: boolean;
 }
@@ -242,6 +287,13 @@ export interface PerformanceBreakdownRow {
   avgEstimatedProb: number | null;
   avgImpliedProb: number | null;
   roiPercent: number | null;
+  brierScore?: number | null;
+  logLoss?: number | null;
+  sampleSizeSufficient?: boolean;
+  evaluationPeriod?: {
+    fromDate: string | null;
+    toDate: string | null;
+  };
 }
 
 export interface PerformanceSummary {
@@ -527,6 +579,10 @@ export interface SportyBetDeskResponse {
   verifications: SportyBetVerificationRecord[];
   unavailableVerifications: SportyBetVerificationRecord[];
   approvals?: Record<string, SportyBetSelectionApproval>;
+  boundApprovals?: Record<string, BoundSelectionApproval>;
+  candidateEvaluations?: CandidateEvaluationRecord[];
+  stage4Tickets?: Stage4Ticket[];
+  activePolicyVersion?: string;
   summary: {
     totalChecked: number;
     verifiedCount: number;
@@ -701,12 +757,15 @@ export interface ScanDiagnosticsReport {
 export type ModelValidationStatus =
   | 'IMPLEMENTED'
   | 'TESTED'
+  | 'SOURCE_ONLY'
   | 'VALIDATED'
-  | 'PRODUCTION_READY';
+  | 'PRODUCTION_READY'
+  | 'UNSUPPORTED';
 
 export interface SportCoverageSpec {
   sport: string;
   modelName: string;
+  modelVersion?: string;
   statisticalMethod: string;
   validationStatus: ModelValidationStatus;
   deskPublishAllowed: boolean;
@@ -715,6 +774,23 @@ export interface SportCoverageSpec {
   excludedMarkets: string[];
   statisticalDataRequirements: string[];
   freeDataSources: string[];
+  dataFreshnessPolicy?: {
+    maxAgeHours: number;
+    liveStatsFeedConnected: boolean;
+    notes: string;
+  };
+  calibrationEvidence?: {
+    minimumSampleThreshold: number;
+    settledSampleSize: number;
+    evidenceStatus: 'VERIFIED' | 'PENDING_LIVE_SAMPLE' | 'UNVERIFIED';
+    notes: string;
+  };
+  settlementAvailability?: {
+    status: SettlementSupportStatus;
+    supportedRules: string[];
+    gaps: string[];
+  };
+  explicitRestrictionReason?: string;
   knownLimitations: string[];
   testsPassed: string[];
 }
@@ -723,3 +799,279 @@ export interface ModelCoverageResponse {
   modelVersion: string;
   sports: SportCoverageSpec[];
 }
+
+export interface Stage3RegistrySourceDto {
+  id: SourceId;
+  name: string;
+  baseUrl: string;
+  adapterId: string;
+  status: 'ACTIVE' | 'RETIRED';
+  sourceTimezone: string;
+  robotsPolicy: string;
+  notes?: string;
+}
+
+export interface Stage3SectionCoverageRow {
+  sectionUrl: string;
+  sectionLabel: string;
+  rawSportLabel: string | null;
+  classifiedSport: string | null;
+  kind: string;
+  status: string;
+  pagesAttempted: number;
+  pagesSucceeded: number;
+  pagesFailed: number;
+  predictionsExtracted: number;
+  unparsedCount: number;
+  invalidCount: number;
+  capTruncated: boolean;
+  errorClass: string | null;
+  reason: string | null;
+}
+
+export interface Stage3SportCoverageRow {
+  sport: string;
+  sectionsCount: number;
+  predictionsExtracted: number;
+  normalizedOk: number;
+  unparsedCount: number;
+  invalidCount: number;
+  ambiguousCount: number;
+  conflictsCount: number;
+  staleCount: number;
+}
+
+export interface Stage3SourceCoverageSummary {
+  sourceId: SourceId;
+  sourceName: string;
+  status: 'ACTIVE' | 'RETIRED';
+  sectionsDiscovered: number;
+  sectionsScanned: number;
+  sectionsFailed: number;
+  sectionsRestricted: number;
+  pagesAttempted: number;
+  pagesSucceeded: number;
+  pagesFailed: number;
+  predictionsExtracted: number;
+  normalizedOk: number;
+  unparsedCount: number;
+  invalidCount: number;
+  ambiguousCount: number;
+  conflictsCount: number;
+  staleCount: number;
+  duplicatesCount: number;
+  summaryText: string;
+  sections: Stage3SectionCoverageRow[];
+  bySport: Stage3SportCoverageRow[];
+}
+
+export interface Stage3CoverageApiResponse {
+  scanRunId: string | null;
+  dateKey: string;
+  windowStartUtc: string | null;
+  windowEndUtc: string | null;
+  status: string;
+  sources: Stage3SourceCoverageSummary[];
+  totals: {
+    sectionsDiscovered: number;
+    sectionsScanned: number;
+    pagesAttempted: number;
+    pagesSucceeded: number;
+    predictionsExtracted: number;
+    normalizedOk: number;
+    unparsedCount: number;
+    invalidCount: number;
+  };
+}
+
+// ============================================================
+// STAGE 4: MULTI-SPORT TICKET ENGINE, SNAPSHOTS & ELIGIBILITY
+// ============================================================
+
+export type EligibilityDisposition =
+  | 'RETAINED'
+  | 'DOWNGRADED'
+  | 'REJECTED'
+  | 'SOURCE_ONLY'
+  | 'AWAITING_VERIFICATION';
+
+export type EligibilityReasonCode =
+  | 'ELIGIBLE'
+  | 'MISSING_PREDICTION'
+  | 'DECISION_NOT_PUBLISHED'
+  | 'STATUS_NOT_PENDING'
+  | 'MODEL_VERSION_MISMATCH'
+  | 'MISSING_OR_STALE_MODEL_EVIDENCE'
+  | 'UNVALIDATED_MODEL_OR_MARKET'
+  | 'UNSUPPORTED_COMPETITION'
+  | 'UNCONFIRMED_SETTLEMENT'
+  | 'PERIOD_MARKET_EXCLUDED'
+  | 'MISSING_SPORTYBET_MAPPING'
+  | 'ODDS_SNAPSHOT_MISSING'
+  | 'ODDS_SNAPSHOT_EXPIRED'
+  | 'MARKET_UNAVAILABLE_OR_SUSPENDED'
+  | 'UNKNOWN_OR_STARTED_KICKOFF'
+  | 'INVALID_PROBABILITY'
+  | 'CONFIDENCE_FLOOR_FAILED'
+  | 'NEGATIVE_EV_AT_LIVE_ODDS'
+  | 'LOW_DATA_QUALITY'
+  | 'HIGH_DIVERGENCE'
+  | 'FORGED_OR_MISSING_METHODOLOGY'
+  | 'DISAGREEING_SOURCES'
+  | 'AWAITING_USER_APPROVAL'
+  | 'APPROVAL_BINDING_MISMATCH';
+
+export type Stage4RiskProfile = 'LOW_RISK' | 'MODERATE_RISK' | 'CALCULATED_RISK';
+
+export type Stage4TargetTier = 'TWO_ODDS' | 'THREE_TO_SEVEN_ODDS' | 'TEN_ODDS' | 'MAX_REASONABLE';
+
+export interface OddsSnapshotRecord {
+  id: string;
+  dateKey: string;
+  predictionId: string;
+  sportybetEventId: string;
+  sportybetMarketId: string;
+  sportybetSpecifier: string;
+  sportybetOutcomeId: string;
+  sportybetMarketDesc: string;
+  sportybetOutcomeDesc: string;
+  sportybetOdds: number;
+  sourceOdds: number | null;
+  availabilityStatus: SportyBetAvailabilityStatus;
+  fetchedAt: string;
+  expiresAt: string;
+}
+
+export interface BoundSelectionApproval extends SportyBetSelectionApproval {
+  predictionRevision: number;
+  oddsSnapshotId: string | null;
+  policyVersion: string;
+}
+
+export interface CandidateEvaluationRecord {
+  id: string;
+  dateKey: string;
+  predictionId: string;
+  predictionRevision: number;
+  sport: string;
+  competition: string;
+  fixture: string;
+  marketFamily: string;
+  lineType: string;
+  selection: string;
+  pRaw: number | null;
+  pCons: number | null;
+  pPrior: number | null;
+  shrinkageWeight: number | null;
+  dataQualityScore: number;
+  modelReliability: number;
+  evRaw: number | null;
+  evCons: number | null;
+  validationStatus: ModelValidationStatus;
+  disposition: EligibilityDisposition;
+  reasonCodes: EligibilityReasonCode[];
+  explanation: string;
+  policyVersion: string;
+  oddsSnapshotId: string | null;
+  createdAt: string;
+}
+
+export interface Stage4TicketLeg {
+  id: string;
+  ticketId: string;
+  legOrder: number;
+  predictionId: string;
+  predictionRevision: number;
+  sport: string;
+  competition: string;
+  fixture: string;
+  startTime: string;
+  market: string;
+  selection: string;
+  pRaw: number;
+  pCons: number;
+  odds: number;
+  oddsSnapshotId: string;
+  sportybetEventId: string;
+  sportybetMarketId: string;
+  sportybetSpecifier: string;
+  sportybetOutcomeId: string;
+  correlationGroup: string;
+  legExplanation: string;
+}
+
+export interface RejectedAlternativeRecord {
+  id: string;
+  ticketId: string;
+  predictionId: string;
+  fixture: string;
+  sport: string;
+  market: string;
+  selection: string;
+  disposition: EligibilityDisposition;
+  reasonCodes: EligibilityReasonCode[];
+  reasonText: string;
+  scoreDelta: number | null;
+}
+
+export interface Stage4Ticket {
+  id: string;
+  dateKey: string;
+  riskProfile: Stage4RiskProfile;
+  targetTier: Stage4TargetTier;
+  version: number;
+  isActive: boolean;
+  status: 'READY' | 'PARTIAL' | 'SHORTFALL' | 'UNAVAILABLE';
+  combinedOdds: number;
+  pNaive: number;
+  pJoint: number;
+  correlationHaircut: number;
+  expectedValue: number;
+  shortfallReason: string | null;
+  explanation: string;
+  policyVersion: string;
+  modelVersion: string;
+  bookingCode: string | null;
+  shareUrl: string | null;
+  bookingCodeStatus: BookingCodeStatus;
+  bookingCodeVerifiedAt: string | null;
+  bookingCodeError: string | null;
+  settlementStatus: PredictionStatus;
+  approvalStatus?: SportyBetApprovalStatus;
+  snapshotBundleHash?: string;
+  legs: Stage4TicketLeg[];
+  rejectedAlternatives: RejectedAlternativeRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ModelValidationRegistryRow {
+  id: string;
+  sport: string;
+  competitionGroup: string;
+  marketFamily: string;
+  modelVersion: string;
+  status: ModelValidationStatus;
+  sampleSize: number;
+  brierScore: number | null;
+  logLoss: number | null;
+  calibrationEce: number | null;
+  skillVsBaseline: number | null;
+  settlementConfirmed: boolean;
+  missingEvidenceSummary: string;
+  updatedAt: string;
+}
+
+export interface MarketRegistryRow {
+  id: string;
+  sport: string;
+  canonicalMarketFamily: string;
+  defaultLineType: string;
+  settlementRuleId: string;
+  settlementConfirmed: boolean;
+  sportybetMappingAvailable: boolean;
+  notes: string;
+  updatedAt: string;
+}
+
+

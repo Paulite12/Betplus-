@@ -15,11 +15,15 @@ import {
 import type {
   AnalyzedPrediction,
   BackgroundJobRecord,
+  ModelValidationRegistryRow,
   SlipCategory,
   SportyBetApprovalStatus,
   SportyBetDeskResponse,
   SportyBetHistoryResponse,
   SportyBetSlip,
+  Stage4RiskProfile,
+  Stage4TargetTier,
+  Stage4Ticket,
 } from '../types/prediction';
 import {
   formatBannerDisplayDate,
@@ -30,6 +34,7 @@ import {
   formatTicketStatusIndicator,
   getConfidenceStyle,
   getTicketStatusColorClass,
+  normalizeCodeOutcomeStatus,
 } from '../utils/formatters';
 import {
   buildAdminHeaders,
@@ -42,6 +47,19 @@ interface SportyBetDeskProps {
   isPipelineRunning?: boolean;
   onRefreshParent?: () => Promise<void>;
 }
+
+const STAGE4_RISK_TABS: Array<{ id: Stage4RiskProfile; label: string; floor: string }> = [
+  { id: 'LOW_RISK', label: 'Low Risk', floor: 'pCons >= 72% · Max 5 legs' },
+  { id: 'MODERATE_RISK', label: 'Moderate Risk', floor: 'pCons >= 62% · Max 8 legs' },
+  { id: 'CALCULATED_RISK', label: 'Calculated Risk', floor: 'pCons >= 56% · Max 12 legs' },
+];
+
+const STAGE4_TIER_LABELS: Record<Stage4TargetTier, string> = {
+  TWO_ODDS: '2 Odds Target (1.75x – 2.60x)',
+  THREE_TO_SEVEN_ODDS: '3–7 Odds Target (3.00x – 7.00x)',
+  TEN_ODDS: '10 Odds Target (8.50x – 13.00x)',
+  MAX_REASONABLE: 'Max Reasonable Accumulator',
+};
 
 const CATEGORY_TABS: Array<{ id: 'ALL' | SlipCategory; label: string }> = [
   { id: 'ALL', label: 'All 5 Slips' },
@@ -575,9 +593,18 @@ export function SportyBetDesk({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [activeDeskJob, setActiveDeskJob] = useState<BackgroundJobRecord | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [historyFeedback, setHistoryFeedback] = useState<{
+    tone: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
   const [needsPasscode, setNeedsPasscode] = useState(false);
   const [passcodeInput, setPasscodeInput] = useState(() => getStoredAdminPasscode());
   const [showUnavailable, setShowUnavailable] = useState(false);
+  const [validationRows, setValidationRows] = useState<ModelValidationRegistryRow[]>([]);
+  const [showValidationDrawer, setShowValidationDrawer] = useState(false);
+  const [selectedRiskProfile, setSelectedRiskProfile] = useState<Stage4RiskProfile>('LOW_RISK');
+  const [expandedTicketIds, setExpandedTicketIds] = useState<Record<string, boolean>>({});
+  const [copiedTicketId, setCopiedTicketId] = useState<string | null>(null);
 
   useEffect(() => {
     if (lagosDateKey && selectedDate === '') {
@@ -614,9 +641,10 @@ export function SportyBetDesk({
       setLoading(true);
       try {
         const target = dateKeyToLoad || 'today';
-        const [deskRes, dailyRes] = await Promise.all([
+        const [deskRes, dailyRes, valRes] = await Promise.all([
           fetch(`/api/sportybet/desk/${target}`),
           fetch(`/api/daily/${target}`),
+          fetch('/api/models/validation-registry'),
         ]);
         if (deskRes.ok) {
           const data = (await deskRes.json()) as SportyBetDeskResponse;
@@ -625,6 +653,10 @@ export function SportyBetDesk({
         if (dailyRes.ok) {
           const daily = (await dailyRes.json()) as { predictions?: AnalyzedPrediction[] };
           setDailyPredictions(daily.predictions ?? []);
+        }
+        if (valRes.ok) {
+          const valData = (await valRes.json()) as { rows?: ModelValidationRegistryRow[] };
+          setValidationRows(valData.rows ?? []);
         }
         await fetchHistory();
       } finally {
@@ -887,6 +919,134 @@ export function SportyBetDesk({
     }
   };
 
+  const handleVerifyAllHistoryCodes = async () => {
+    setBusyAction('verify-history-codes');
+    setFeedback(null);
+    setHistoryFeedback(null);
+    try {
+      const res = await fetch('/api/sportybet/history/verify', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+        body: JSON.stringify({ triggerResultsCheck: true }),
+      });
+      const data = await res.json();
+      if (res.status === 401) {
+        const msg =
+          data.error ||
+          'Admin passcode required to verify all booking codes. Enter the passcode at the top of SportyBet Desk.';
+        setNeedsPasscode(true);
+        setFeedback(msg);
+        setHistoryFeedback({ tone: 'warn', text: msg });
+      } else if (!res.ok) {
+        const msg = data.error || data.message || 'Could not verify booking codes.';
+        setNeedsPasscode(false);
+        setFeedback(msg);
+        setHistoryFeedback({ tone: 'warn', text: msg });
+      } else {
+        const msg = data.message || 'Verified all SportyBet booking codes.';
+        setNeedsPasscode(false);
+        if (data.history) {
+          setHistoryData(data.history as SportyBetHistoryResponse);
+        }
+        setFeedback(msg);
+        setHistoryFeedback({ tone: 'ok', text: msg });
+        await fetchDesk(effectiveDate);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleEvaluateStage4 = async () => {
+    setBusyAction('stage4-evaluate');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/sportybet/evaluate', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+        body: JSON.stringify({ dateKey: effectiveDate }),
+      });
+      const data = await res.json();
+      if (res.status === 401) setNeedsPasscode(true);
+      else setNeedsPasscode(false);
+      setFeedback(data.message || data.error || 'Stage 4 evaluation complete.');
+      await fetchDesk(effectiveDate);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBuildStage4Tickets = async () => {
+    setBusyAction('stage4-build');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/sportybet/build', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+        body: JSON.stringify({ dateKey: effectiveDate }),
+      });
+      const data = await res.json();
+      if (res.status === 401) setNeedsPasscode(true);
+      else setNeedsPasscode(false);
+      setFeedback(data.message || data.error || 'Stage 4 multi-sport tickets built.');
+      await fetchDesk(effectiveDate);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleApproveStage4Ticket = async (ticketId: string, approvalStatus: SportyBetApprovalStatus) => {
+    setBusyAction(`s4-approve-${ticketId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/sportybet/approve-ticket', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+        body: JSON.stringify({ ticketId, approvalStatus }),
+      });
+      const data = await res.json();
+      if (res.status === 401) setNeedsPasscode(true);
+      else setNeedsPasscode(false);
+      setFeedback(data.message || data.error || 'Ticket approval updated.');
+      await fetchDesk(effectiveDate);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleGenerateStage4Code = async (ticketId: string) => {
+    setBusyAction(`s4-code-${ticketId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/sportybet/generate-code', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+        body: JSON.stringify({ ticketId }),
+      });
+      const data = await res.json();
+      if (res.status === 401) setNeedsPasscode(true);
+      else setNeedsPasscode(false);
+      setFeedback(data.message || data.error || 'Stage 4 booking code checked.');
+      await fetchDesk(effectiveDate);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const evalByPredId = useMemo(() => {
+    const m = new Map<string, NonNullable<SportyBetDeskResponse['candidateEvaluations']>[number]>();
+    for (const ev of deskData?.candidateEvaluations ?? []) {
+      m.set(ev.predictionId, ev);
+    }
+    return m;
+  }, [deskData?.candidateEvaluations]);
+
+  const boundApprovalsMap = deskData?.boundApprovals ?? {};
+  const stage4Tickets = deskData?.stage4Tickets ?? [];
+  const profileTickets: Stage4Ticket[] = stage4Tickets.filter(
+    (t) => t.riskProfile === selectedRiskProfile
+  );
+
   const slips = deskData?.slips ?? [];
   const filteredSlips =
     activeTab === 'ALL' ? slips : slips.filter((s) => s.category === activeTab);
@@ -1051,6 +1211,345 @@ export function SportyBetDesk({
             )}
           </div>
         )}
+
+        {/* Model & Market Validation Registry Bar */}
+        <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-3 text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-slate-800 dark:text-slate-100">
+              Policy: <span className="font-mono">{deskData?.activePolicyVersion ?? 'policy-v4.0.0'}</span>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Validated Scopes:{' '}
+              <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                {validationRows.filter((r) => r.status === 'VALIDATED' || r.status === 'PRODUCTION_READY').length}
+              </span>
+              /{validationRows.length} (Zero Negative EV · Honest Settlement Holds)
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="toggle-validation-registry-btn"
+            onClick={() => setShowValidationDrawer((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {showValidationDrawer ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            <span>{showValidationDrawer ? 'Hide Validation Registry' : 'Model & Market Validation'}</span>
+          </button>
+        </div>
+
+        {showValidationDrawer && validationRows.length > 0 && (
+          <div
+            data-testid="validation-registry-drawer"
+            className="mt-3 overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700"
+          >
+            <table className="w-full min-w-[720px] text-left text-[11px]">
+              <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700">
+                <tr>
+                  <th className="px-3 py-2 font-medium whitespace-nowrap">Sport</th>
+                  <th className="px-3 py-2 font-medium whitespace-nowrap">Competition Scope</th>
+                  <th className="px-3 py-2 font-medium whitespace-nowrap">Market Family</th>
+                  <th className="px-3 py-2 font-medium whitespace-nowrap">Status</th>
+                  <th className="px-3 py-2 font-medium text-right whitespace-nowrap">n / Brier / ECE</th>
+                  <th className="px-3 py-2 font-medium">Restriction / Settlement Note</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {validationRows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="px-3 py-2 font-medium text-slate-900 dark:text-white whitespace-nowrap">{row.sport}</td>
+                    <td className="px-3 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">{row.competitionGroup}</td>
+                    <td className="px-3 py-2 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">{row.marketFamily}</td>
+                    <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">
+                      <span
+                        className={
+                          row.status === 'VALIDATED' || row.status === 'PRODUCTION_READY'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }
+                      >
+                        {row.status}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      {row.sampleSize} / {row.brierScore !== null ? row.brierScore.toFixed(3) : '—'} /{' '}
+                      {row.calibrationEce !== null ? row.calibrationEce.toFixed(3) : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-slate-600 dark:text-slate-400">{row.missingEvidenceSummary}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Stage 4 Multi-Sport Ticket Builder Matrix (3 Risk Profiles x 4 Target Tiers) */}
+      <section
+        data-testid="stage4-ticket-builder"
+        className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden"
+      >
+        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Multi-Sport Ticket Matrix ({STAGE4_RISK_TABS.find((t) => t.id === selectedRiskProfile)?.label})
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Evidence-based multi-sport tickets ranked strictly on conservative EV, calibrated joint probability, and correlation haircuts — never Football-biased or padded with weak legs.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="stage4-evaluate-btn"
+              disabled={busyAction !== null}
+              onClick={() => void handleEvaluateStage4()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>{busyAction === 'stage4-evaluate' ? 'Evaluating...' : 'Evaluate Pool'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="stage4-build-btn"
+              disabled={busyAction !== null || verifiedCandidates.length === 0}
+              onClick={() => void handleBuildStage4Tickets()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-700 dark:hover:bg-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>{busyAction === 'stage4-build' ? 'Building Matrix...' : 'Build 3×4 Ticket Matrix'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Risk Profile Selector Tabs */}
+        <div className="border-b border-slate-100 px-5 py-2.5 dark:border-slate-800 flex flex-wrap items-center gap-2">
+          {STAGE4_RISK_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              data-testid={`risk-tab-${tab.id}`}
+              onClick={() => setSelectedRiskProfile(tab.id)}
+              className={`rounded-lg px-3 py-1.5 text-left text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                selectedRiskProfile === tab.id
+                  ? 'bg-slate-900 text-white dark:bg-emerald-700'
+                  : 'border border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              <span className="font-semibold">{tab.label}</span>
+              <span className="ml-2 text-[11px] opacity-80">{tab.floor}</span>
+            </button>
+          ))}
+        </div>
+
+        {profileTickets.length === 0 ? (
+          <div className="px-5 py-6 text-xs text-slate-500 dark:text-slate-400">
+            No multi-sport Stage 4 tickets persisted for {effectiveDate} yet. Verify candidates on SportyBet Nigeria and click <strong>Build 3×4 Ticket Matrix</strong> to generate explainable tickets across all risk profiles.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 p-5">
+            {profileTickets.map((t) => {
+              const isExpanded = Boolean(expandedTicketIds[t.id]);
+              return (
+                <article
+                  key={t.id}
+                  data-testid={`stage4-ticket-${t.riskProfile}-${t.targetTier}`}
+                  className="rounded-lg border border-slate-200 bg-slate-50/50 dark:border-slate-700 dark:bg-slate-800/40 flex flex-col justify-between overflow-hidden"
+                >
+                  <div>
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          {STAGE4_TIER_LABELS[t.targetTier]} · v{t.version}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs">
+                          <span
+                            className={`font-semibold ${
+                              t.status === 'READY'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : t.status === 'SHORTFALL' || t.status === 'PARTIAL'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {t.status}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                            {t.combinedOdds > 0 ? `${t.combinedOdds.toFixed(2)}x` : '—'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {t.legs.length} leg(s)
+                          </span>
+                        </div>
+                      </div>
+                      <div className="text-right font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
+                        <div>
+                          pJoint: <strong className="text-slate-900 dark:text-white">{(t.pJoint * 100).toFixed(1)}%</strong>{' '}
+                          <span className="text-slate-400">(pNaive {(t.pNaive * 100).toFixed(1)}% · {t.correlationHaircut.toFixed(2)}x)</span>
+                        </div>
+                        <div className={t.expectedValue >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}>
+                          EV: {t.expectedValue >= 0 ? '+' : ''}
+                          {(t.expectedValue * 100).toFixed(1)}%
+                        </div>
+                      </div>
+                    </div>
+
+                    {t.shortfallReason && (
+                      <div className="mx-4 mt-3 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                        <AlertTriangle className="inline h-3.5 w-3.5 mr-1 -mt-0.5" aria-hidden="true" />
+                        {t.shortfallReason}
+                      </div>
+                    )}
+
+                    <div className="px-4 py-3 space-y-2">
+                      {t.legs.length === 0 ? (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">{t.explanation}</p>
+                      ) : (
+                        t.legs.map((leg) => (
+                          <div
+                            key={leg.id}
+                            className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  #{leg.legOrder} · <strong className="text-slate-700 dark:text-slate-200">{leg.sport}</strong> · {leg.competition} · {leg.startTime} WAT
+                                </div>
+                                <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
+                                <div className="text-slate-700 dark:text-slate-300">
+                                  {leg.market}: <strong>{leg.selection}</strong>
+                                </div>
+                              </div>
+                              <div className="text-right font-mono tabular-nums shrink-0">
+                                <div className="font-bold text-emerald-700 dark:text-emerald-400">{leg.odds.toFixed(2)}</div>
+                                <div className="text-[11px] text-slate-500">
+                                  pRaw {(leg.pRaw * 100).toFixed(0)}% → pCons {(leg.pCons * 100).toFixed(0)}%
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Ticket Actions & Explainability Footer */}
+                  <div className="border-t border-slate-200 px-4 py-2.5 dark:border-slate-700 flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          Approval:{' '}
+                          <strong
+                            className={
+                              t.approvalStatus === 'APPROVED'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }
+                          >
+                            {t.approvalStatus ?? 'PENDING'}
+                          </strong>
+                        </span>
+                        {t.bookingCode && (
+                          <>
+                            <span className="font-mono font-bold text-slate-900 dark:text-white ml-2">
+                              {t.bookingCode}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(t.bookingCode ?? '');
+                                  setCopiedTicketId(t.id);
+                                  setTimeout(() => setCopiedTicketId(null), 1500);
+                                } catch {
+                                  // ignore
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 px-1.5 py-0.5 text-[11px] text-slate-700 dark:border-slate-600 dark:text-slate-300 cursor-pointer"
+                            >
+                              {copiedTicketId === t.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                              <span>{copiedTicketId === t.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                            {t.shareUrl && (
+                              <a
+                                href={t.shareUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                <span>Load</span>
+                              </a>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {t.legs.length > 0 && t.approvalStatus !== 'APPROVED' && (
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleApproveStage4Ticket(t.id, 'APPROVED')}
+                            className="rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Approve Ticket
+                          </button>
+                        )}
+                        {t.legs.length > 0 && t.approvalStatus === 'APPROVED' && (
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleGenerateStage4Code(t.id)}
+                            className="rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-700 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {busyAction === `s4-code-${t.id}` ? 'Minting...' : 'Generate Code'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedTicketIds((prev) => ({ ...prev, [t.id]: !prev[t.id] }))
+                          }
+                          className="rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isExpanded
+                            ? 'Hide Audit'
+                            : `Explain & Rejected (${t.rejectedAlternatives.length})`}
+                        </button>
+                      </div>
+                    </div>
+
+                    {t.bookingCodeError && (
+                      <p className="text-[11px] text-rose-700 dark:text-rose-400">{t.bookingCodeError}</p>
+                    )}
+
+                    {isExpanded && (
+                      <div className="mt-1 pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2 text-[11px] text-slate-600 dark:text-slate-300">
+                        <p>{t.explanation}</p>
+                        {t.rejectedAlternatives.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="font-semibold text-slate-800 dark:text-slate-200">
+                              Rejected / Outscored Alternatives:
+                            </div>
+                            {t.rejectedAlternatives.slice(0, 6).map((alt) => (
+                              <div key={alt.id} className="rounded bg-white px-2.5 py-1.5 border border-slate-200 dark:bg-slate-900 dark:border-slate-700">
+                                <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                                  [{alt.disposition}]
+                                </span>{' '}
+                                <strong>{alt.fixture}</strong> ({alt.sport} · {alt.market}): {alt.reasonText}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Candidate Verification & Explicit User Approval Queue */}
@@ -1073,14 +1572,13 @@ export function SportyBetDesk({
                   const approvable = verifiedCandidates
                     .filter((v) => {
                       const pred = predById.get(v.predictionId);
+                      const evRec = evalByPredId.get(v.predictionId);
+                      if (evRec) return evRec.disposition === 'RETAINED' && (evRec.evCons ?? -1) >= 0;
                       if (!pred || pred.decision !== 'PUBLISHED') return false;
                       if (v.sportybetOdds === null) return false;
-                      const liveEv = pred.estimatedProbability * v.sportybetOdds - 1;
-                      const tier = getConfidenceStyle(pred.confidence).shortLabel;
-                      if (tier === 'Moderate' && (pred.estimatedProbability < 0.56 || liveEv < 0)) return false;
-                      if (tier === 'Strong' && liveEv < -0.045) return false;
-                      if (tier === 'Very Strong' && liveEv < -0.035) return false;
-                      return true;
+                      const pRaw = pred.estimatedProbability;
+                      const liveEvCons = pRaw * v.sportybetOdds - 1;
+                      return pRaw >= 0.56 && liveEvCons >= 0;
                     })
                     .map((v) => ({ predictionId: v.predictionId, approvalStatus: 'APPROVED' as const }));
                   void handleSetApproval(approvable);
@@ -1088,7 +1586,7 @@ export function SportyBetDesk({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-700 dark:hover:bg-emerald-800 cursor-pointer"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Approve All Live-Value Picks</span>
+                <span>Approve All Positive-EV Picks</span>
               </button>
               {approvedCount > 0 && (
                 <button
@@ -1122,22 +1620,28 @@ export function SportyBetDesk({
                 <tr>
                   <th className="px-4 py-2.5 font-medium">Fixture &amp; Sport</th>
                   <th className="px-3 py-2.5 font-medium">Market / Pick</th>
-                  <th className="px-3 py-2.5 font-medium">Tier / Prob</th>
+                  <th className="px-3 py-2.5 font-medium">Tier / pRaw → pCons</th>
+                  <th className="px-3 py-2.5 font-medium text-right">DQ %</th>
                   <th className="px-3 py-2.5 font-medium text-right">Source Odds</th>
                   <th className="px-3 py-2.5 font-medium text-right">SportyBet Live</th>
                   <th className="px-3 py-2.5 font-medium text-right">Live EV</th>
-                  <th className="px-3 py-2.5 font-medium">Approval</th>
+                  <th className="px-3 py-2.5 font-medium">Binding / Approval</th>
                   <th className="px-4 py-2.5 font-medium text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {verifiedCandidates.map((v) => {
                   const pred = predById.get(v.predictionId);
-                  const currentApproval = approvalsMap[v.predictionId]?.approvalStatus ?? 'PENDING';
+                  const evRec = evalByPredId.get(v.predictionId);
+                  const boundApp = boundApprovalsMap[v.predictionId];
+                  const currentApproval =
+                    boundApp?.approvalStatus ?? approvalsMap[v.predictionId]?.approvalStatus ?? 'PENDING';
+                  const pConsVal = evRec?.pCons ?? pred?.estimatedProbability ?? null;
                   const liveEv =
-                    pred && v.sportybetOdds !== null
+                    evRec?.evCons ??
+                    (pred && v.sportybetOdds !== null
                       ? pred.estimatedProbability * v.sportybetOdds - 1
-                      : null;
+                      : null);
                   const conf = pred ? getConfidenceStyle(pred.confidence) : null;
                   return (
                     <tr key={v.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
@@ -1159,7 +1663,11 @@ export function SportyBetDesk({
                         {conf && <div className={`font-semibold ${conf.textClass}`}>{conf.shortLabel}</div>}
                         <div className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
                           {pred ? formatPercent(pred.estimatedProbability) : '—'}
+                          {pConsVal !== null ? ` → ${formatPercent(pConsVal)}` : ''}
                         </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {evRec ? `${Math.round(evRec.dataQualityScore * 100)}%` : '—'}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums">
                         {formatOdds(v.sourceOdds)}
@@ -1185,23 +1693,28 @@ export function SportyBetDesk({
                             ? 'text-slate-400'
                             : liveEv >= 0
                               ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-amber-700 dark:text-amber-400'
+                              : 'text-rose-700 dark:text-rose-400'
                         }`}
                       >
                         {formatEv(liveEv)}
                       </td>
-                      <td className="px-3 py-2.5 font-mono font-semibold">
-                        <span
-                          className={
+                      <td className="px-3 py-2.5 font-mono">
+                        <div
+                          className={`font-semibold ${
                             currentApproval === 'APPROVED'
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : currentApproval === 'REJECTED'
                                 ? 'text-rose-700 dark:text-rose-400'
                                 : 'text-amber-700 dark:text-amber-400'
-                          }
+                          }`}
                         >
                           {currentApproval}
-                        </span>
+                        </div>
+                        {boundApp?.oddsSnapshotId && (
+                          <div className="text-[10px] text-slate-400">
+                            r{boundApp.predictionRevision} · {boundApp.oddsSnapshotId.slice(0, 8)}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
@@ -1356,27 +1869,49 @@ export function SportyBetDesk({
         data-testid="sportybet-ticket-history"
         className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
       >
-        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Permanent SportyBet Ticket &amp; Outcome History
+              Permanent SportyBet Codes History
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              All generated tickets and booking codes across all dates remain permanently archived for full Win / Loss auditing.
+              Every generated SportyBet booking code is permanently archived and verified automatically after each scan, build, and match completion. Statuses are strictly Won, Lost, or Pending.
             </p>
           </div>
-          {historyData && (
-            <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
-              <span>Total: {historyData.totals.totalTickets}</span>
-              <span className="text-emerald-700 dark:text-emerald-400">🟢 Won: {historyData.totals.won}</span>
-              <span className="text-rose-700 dark:text-rose-400">🔴 Lost: {historyData.totals.lost}</span>
-              <span className="text-slate-500">⚪ Void: {historyData.totals.voided}</span>
-              <span className="text-amber-700 dark:text-amber-300">
-                🟡 Pending/Partial: {historyData.totals.pending + historyData.totals.partiallySettled}
-              </span>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-4">
+            {historyData && (
+              <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+                <span>Total: {historyData.totals.totalTickets}</span>
+                <span className="text-emerald-700 dark:text-emerald-400">🟢 Won: {historyData.totals.won}</span>
+                <span className="text-rose-700 dark:text-rose-400">🔴 Lost: {historyData.totals.lost}</span>
+                <span className="text-amber-700 dark:text-amber-300">🟡 Pending: {historyData.totals.pending}</span>
+              </div>
+            )}
+            <button
+              type="button"
+              data-testid="verify-all-codes-btn"
+              disabled={busyAction !== null}
+              onClick={() => void handleVerifyAllHistoryCodes()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{busyAction === 'verify-history-codes' ? 'Verifying Codes...' : 'Verify All Codes'}</span>
+            </button>
+          </div>
         </div>
+
+        {historyFeedback && (
+          <div
+            data-testid="history-verify-feedback"
+            className={`border-b px-5 py-2.5 text-xs ${
+              historyFeedback.tone === 'ok'
+                ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-300'
+                : 'border-amber-200 bg-amber-50/80 text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300'
+            }`}
+          >
+            {historyFeedback.text}
+          </div>
+        )}
 
         <div className="overflow-x-auto max-h-[520px]">
           <table className="w-full text-left text-xs">
@@ -1388,22 +1923,27 @@ export function SportyBetDesk({
                 <th className="px-3 py-2.5 font-medium">Status</th>
                 <th className="px-3 py-2.5 font-medium text-right">Odds (Adj)</th>
                 <th className="px-3 py-2.5 font-medium text-right">Legs (W/L/V/P)</th>
-                <th className="px-4 py-2.5 font-medium">Settled / Leg Breakdown</th>
+                <th className="px-4 py-2.5 font-medium">Verification &amp; Leg Breakdown</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {!historyData || historyData.slips.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
-                    No SportyBet tickets archived yet.
+                    No SportyBet codes archived yet.
                   </td>
                 </tr>
               ) : (
                 historyData.slips.map((t) => {
+                  const strictStatus = normalizeCodeOutcomeStatus(t.settlementStatus);
                   const w = t.selections.filter((s) => s.legStatus === 'WON').length;
                   const l = t.selections.filter((s) => s.legStatus === 'LOST').length;
-                  const v = t.selections.filter((s) => s.legStatus === 'VOID').length;
-                  const p = t.selections.filter((s) => s.legStatus === 'PENDING').length;
+                  const v = t.selections.filter(
+                    (s) => s.legStatus === 'VOID' || s.legStatus === 'POSTPONED' || s.legStatus === 'ABANDONED'
+                  ).length;
+                  const p = t.selections.filter(
+                    (s) => s.legStatus === 'PENDING' || s.legStatus === 'RESULT UNCONFIRMED'
+                  ).length;
                   const lostNames = t.selections
                     .filter((s) => s.legStatus === 'LOST')
                     .map((s) => s.fixture);
@@ -1413,11 +1953,16 @@ export function SportyBetDesk({
                       <td className="px-3 py-2.5 font-medium">
                         {t.categoryLabel} <span className="text-slate-400 font-mono">v{t.version}</span>
                       </td>
-                      <td className="px-3 py-2.5 font-mono font-semibold">
-                        {t.bookingCode ?? '—'}
+                      <td className="px-3 py-2.5 font-mono font-semibold whitespace-nowrap">
+                        <div>{t.bookingCode ?? '—'}</div>
+                        {t.bookingCode && (
+                          <div className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                            {t.bookingCodeStatus}
+                          </div>
+                        )}
                       </td>
-                      <td className={`px-3 py-2.5 font-semibold whitespace-nowrap ${getTicketStatusColorClass(t.settlementStatus)}`}>
-                        {formatTicketStatusIndicator(t.settlementStatus)}
+                      <td className={`px-3 py-2.5 font-semibold whitespace-nowrap ${getTicketStatusColorClass(strictStatus)}`}>
+                        {formatTicketStatusIndicator(strictStatus)}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                         {t.combinedOdds > 0 ? t.combinedOdds.toFixed(2) : '—'}
@@ -1432,7 +1977,9 @@ export function SportyBetDesk({
                       </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300">
                         <div>
-                          {t.settledAt ? `Settled: ${formatIsoTimestamp(t.settledAt)}` : 'Monitoring active legs'}
+                          {strictStatus !== 'PENDING' && t.settledAt
+                            ? `Settled: ${formatIsoTimestamp(t.settledAt)}`
+                            : `Last verified: ${formatIsoTimestamp(t.lastVerifiedAt)}`}
                         </div>
                         {lostNames.length > 0 && (
                           <div className="text-[11px] text-rose-700 dark:text-rose-400">

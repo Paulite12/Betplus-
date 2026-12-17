@@ -114,22 +114,20 @@ export function formatSourceAgreement(
   }
 }
 
+export function normalizeCodeOutcomeStatus(
+  status: PredictionStatus | string | null | undefined
+): 'WON' | 'LOST' | 'PENDING' {
+  if (status === 'WON') return 'WON';
+  if (status === 'LOST') return 'LOST';
+  return 'PENDING';
+}
+
 export function formatAccumulatorStatus(status: PredictionStatus): string {
-  switch (status) {
+  switch (normalizeCodeOutcomeStatus(status)) {
     case 'WON':
       return 'ACCUMULATOR WON';
     case 'LOST':
       return 'ACCUMULATOR LOST';
-    case 'VOID':
-      return 'ACCUMULATOR VOID';
-    case 'PARTIALLY SETTLED':
-      return 'ACCUMULATOR PARTIALLY SETTLED';
-    case 'POSTPONED':
-      return 'ACCUMULATOR POSTPONED';
-    case 'ABANDONED':
-      return 'ACCUMULATOR ABANDONED';
-    case 'RESULT UNCONFIRMED':
-      return 'ACCUMULATOR RESULT UNCONFIRMED';
     case 'PENDING':
     default:
       return 'ACCUMULATOR PENDING';
@@ -137,21 +135,11 @@ export function formatAccumulatorStatus(status: PredictionStatus): string {
 }
 
 export function formatTicketStatusIndicator(status: PredictionStatus): string {
-  switch (status) {
+  switch (normalizeCodeOutcomeStatus(status)) {
     case 'WON':
       return '🟢 WON';
     case 'LOST':
       return '🔴 LOST';
-    case 'VOID':
-      return '⚪ VOID';
-    case 'PARTIALLY SETTLED':
-      return '🟡 PARTIALLY SETTLED';
-    case 'POSTPONED':
-      return '🟡 POSTPONED';
-    case 'ABANDONED':
-      return '🟡 ABANDONED';
-    case 'RESULT UNCONFIRMED':
-      return '🟠 RESULT UNCONFIRMED';
     case 'PENDING':
     default:
       return '🟡 PENDING';
@@ -159,19 +147,11 @@ export function formatTicketStatusIndicator(status: PredictionStatus): string {
 }
 
 export function getTicketStatusColorClass(status: PredictionStatus): string {
-  switch (status) {
+  switch (normalizeCodeOutcomeStatus(status)) {
     case 'WON':
       return 'text-emerald-700 dark:text-emerald-400';
     case 'LOST':
       return 'text-rose-700 dark:text-rose-400';
-    case 'VOID':
-      return 'text-slate-600 dark:text-slate-400';
-    case 'PARTIALLY SETTLED':
-      return 'text-sky-700 dark:text-sky-400';
-    case 'RESULT UNCONFIRMED':
-    case 'POSTPONED':
-    case 'ABANDONED':
-      return 'text-amber-700 dark:text-amber-400';
     case 'PENDING':
     default:
       return 'text-amber-700 dark:text-amber-300';

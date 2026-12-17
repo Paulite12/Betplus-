@@ -1,9 +1,16 @@
 import crypto from 'node:crypto';
 import type {
   AnalyzedPrediction,
+  BoundSelectionApproval,
+  CandidateEvaluationRecord,
+  EligibilityDisposition,
+  EligibilityReasonCode,
+  OddsSnapshotRecord,
   PredictionStatus,
   SlipCategory,
+  SportyBetApprovalStatus,
   SportyBetAvailabilityStatus,
+  SportyBetSelectionApproval,
   SportyBetSlip,
   SportyBetSlipSelection,
 } from '../../src/types/prediction';
@@ -12,18 +19,15 @@ export { teamSimilarity } from '../logic/teamIdentity';
 import {
   formatLagosDisplayDate,
   getLagosDateKey,
-  getLagosTimeMinutes,
-  isFixtureAlreadyStarted,
+  minNormalizedConfidenceTier,
   normalizeConfidenceTier,
   normalizeTeamName,
   parseTimeToMinutes,
+  recalculateConfidenceTierFromProbability,
   resolveSelectionSide,
+  type NormalizedConfidenceTier,
 } from '../logic/marketMath';
-import {
-  getEffectiveSportValidationStatus,
-  isDeskPublicationAllowedForStatus,
-  isMarketSupportedForSport,
-} from '../engine/modelCoverageMatrix';
+import { ACTIVE_POLICY_VERSION, evaluateEligibility } from '../engine/eligibilityService';
 
 export interface SportyBetRawOutcome {
   id: string;
@@ -576,8 +580,19 @@ export function calculateAccumulatorProbability(
   };
 }
 
+function getEffectiveRecalculatedTier(pred: AnalyzedPrediction): NormalizedConfidenceTier {
+  const recalculated = recalculateConfidenceTierFromProbability(pred.estimatedProbability);
+  if (!recalculated) return 'REJECTED';
+  const stored = normalizeConfidenceTier(pred.confidence);
+  if (stored === 'HIGH RISK' || stored === 'SOURCE ONLY' || stored === 'REJECTED') {
+    return stored;
+  }
+  return minNormalizedConfidenceTier(stored, recalculated);
+}
+
 function toSlipSelection(m: MatchedCandidate, reasonOverride?: string): SportyBetSlipSelection {
   const p = m.prediction;
+  const effectiveTier = getEffectiveRecalculatedTier(p);
   return {
     predictionId: p.id,
     sport: p.sport,
@@ -588,7 +603,7 @@ function toSlipSelection(m: MatchedCandidate, reasonOverride?: string): SportyBe
     startTime: p.startTime,
     market: p.market,
     ourSelection: p.ourSelection,
-    confidence: p.confidence,
+    confidence: effectiveTier,
     estimatedProbability: p.estimatedProbability,
     sourceOdds: p.odds,
     sportybetEventId: m.sportybetEventId,
@@ -608,96 +623,119 @@ function toSlipSelection(m: MatchedCandidate, reasonOverride?: string): SportyBe
   };
 }
 
-export function isSportyBetEligible(pred: AnalyzedPrediction): boolean {
-  if (pred.decision !== 'PUBLISHED') return false;
-  if (pred.methodology && /Not Yet Validated|Unvalidated/i.test(pred.methodology)) {
-    return false;
-  }
-  if (pred.decisionReason && /not model-qualified|SOURCE-ONLY|Not Yet Validated/i.test(pred.decisionReason)) {
-    return false;
-  }
-  const validationStatus = getEffectiveSportValidationStatus(
-    pred.sport,
-    pred.competition,
-    pred.externalSignalsUsed?.join(' ')
-  );
-  if (!isDeskPublicationAllowedForStatus(validationStatus)) {
-    return false;
-  }
-  if (!isMarketSupportedForSport(pred.sport, pred.market)) {
-    return false;
-  }
-  const tier = normalizeConfidenceTier(pred.confidence);
-  return tier === 'VERY STRONG' || tier === 'STRONG' || tier === 'MODERATE';
+export interface ValidateSportyBetSelectionParams {
+  prediction: AnalyzedPrediction | null | undefined;
+  liveOdds?: number | null;
+  availabilityStatus?: SportyBetAvailabilityStatus | null;
+  oddsSnapshot?: OddsSnapshotRecord | null;
+  oddsSnapshotId?: string | null;
+  approvalStatus?: SportyBetApprovalStatus | null;
+  boundApproval?: BoundSelectionApproval | null;
+  requireLiveOdds?: boolean;
+  requireUserApproval?: boolean;
+  requireFutureKickoff?: boolean;
+  policyVersion?: string;
+  now?: Date;
+}
+
+export interface SportyBetValidationResult {
+  ok: boolean;
+  tier: NormalizedConfidenceTier;
+  liveEv: number | null;
+  reason: string;
+  disposition?: EligibilityDisposition;
+  reasonCodes?: EligibilityReasonCode[];
+  pRaw?: number | null;
+  pCons?: number | null;
+  evCons?: number | null;
+}
+
+/**
+ * Single authoritative SportyBet Desk & slip eligibility validator.
+ * Delegates strictly to Stage 4 fail-closed evaluateEligibility() with zero negative-EV tolerance.
+ */
+export function validateSportyBetSlipSelection(
+  params: ValidateSportyBetSelectionParams
+): SportyBetValidationResult {
+  const res = evaluateEligibility({
+    prediction: params.prediction,
+    liveOdds: params.liveOdds,
+    availabilityStatus: params.availabilityStatus,
+    oddsSnapshot: params.oddsSnapshot,
+    oddsSnapshotId: params.oddsSnapshotId,
+    approvalStatus: params.approvalStatus,
+    boundApproval: params.boundApproval,
+    requireLiveOdds: params.requireLiveOdds,
+    requireUserApproval: params.requireUserApproval,
+    requireFutureKickoff: params.requireFutureKickoff,
+    policyVersion: params.policyVersion ?? ACTIVE_POLICY_VERSION,
+    now: params.now,
+  });
+
+  return {
+    ok: res.ok,
+    tier: res.tier,
+    liveEv: res.liveEv,
+    reason: res.reason,
+    disposition: res.disposition,
+    reasonCodes: res.reasonCodes,
+    pRaw: res.pRaw,
+    pCons: res.pCons,
+    evCons: res.evCons,
+  };
+}
+
+export function isSportyBetEligible(pred: AnalyzedPrediction, now: Date = new Date()): boolean {
+  return validateSportyBetSlipSelection({
+    prediction: pred,
+    requireLiveOdds: false,
+    requireUserApproval: false,
+    requireFutureKickoff: true,
+    now,
+  }).ok;
 }
 
 export function evaluateLiveSportyBetSelection(
   pred: AnalyzedPrediction,
-  liveOdds: number
+  liveOdds: number,
+  options?: {
+    availabilityStatus?: SportyBetAvailabilityStatus | null;
+    approvalStatus?: SportyBetApprovalStatus | null;
+    requireUserApproval?: boolean;
+    requireFutureKickoff?: boolean;
+    now?: Date;
+  }
 ): {
   ok: boolean;
-  tier: 'VERY STRONG' | 'STRONG' | 'MODERATE' | 'HIGH RISK' | 'SOURCE ONLY' | 'REJECTED';
+  tier: NormalizedConfidenceTier;
   liveEv: number;
   reason: string;
 } {
-  const tier = normalizeConfidenceTier(pred.confidence);
-  if (!isSportyBetEligible(pred)) {
-    return {
-      ok: false,
-      tier,
-      liveEv: 0,
-      reason: `Decision "${pred.decision}" (${tier}) is excluded from SportyBet slips.`,
-    };
-  }
-  if (!Number.isFinite(liveOdds) || liveOdds < 1.05) {
-    return {
-      ok: false,
-      tier,
-      liveEv: -1,
-      reason: `Live SportyBet odds (${liveOdds}) are below minimum acceptable 1.05 threshold.`,
-    };
-  }
-  const liveEv = Number((pred.estimatedProbability * liveOdds - 1).toFixed(4));
-  if (tier === 'VERY STRONG') {
-    const ok = liveEv >= -0.035;
-    return {
-      ok,
-      tier,
-      liveEv,
-      reason: ok
-        ? `VERY STRONG passed live EV re-check (${(liveEv * 100).toFixed(1)}% at ${liveOdds.toFixed(2)}).`
-        : `VERY STRONG failed live EV re-check (${(liveEv * 100).toFixed(1)}% < -3.5% at SportyBet ${liveOdds.toFixed(2)}).`,
-    };
-  }
-  if (tier === 'STRONG') {
-    const ok = liveEv >= -0.045;
-    return {
-      ok,
-      tier,
-      liveEv,
-      reason: ok
-        ? `STRONG passed live EV re-check (${(liveEv * 100).toFixed(1)}% at ${liveOdds.toFixed(2)}).`
-        : `STRONG failed live EV re-check (${(liveEv * 100).toFixed(1)}% < -4.5% at SportyBet ${liveOdds.toFixed(2)}).`,
-    };
-  }
-  // MODERATE picks enter slips ONLY when justified by positive EV at live SportyBet odds & >= 56% probability without source conflicts
-  const ok =
-    pred.estimatedProbability >= 0.56 &&
-    liveEv >= 0.0 &&
-    pred.sourceAgreement !== 'DISAGREE_SOURCES' &&
-    !pred.riskFactors.some((r) => /conflict/i.test(r));
+  const result = validateSportyBetSlipSelection({
+    prediction: pred,
+    liveOdds,
+    availabilityStatus:
+      options?.availabilityStatus !== undefined
+        ? options.availabilityStatus
+        : Number.isFinite(liveOdds) && liveOdds >= 1.05
+          ? 'VERIFIED'
+          : 'UNVERIFIED',
+    approvalStatus: options?.approvalStatus,
+    requireLiveOdds: true,
+    requireUserApproval: options?.requireUserApproval ?? false,
+    requireFutureKickoff: options?.requireFutureKickoff ?? true,
+    now: options?.now,
+  });
   return {
-    ok,
-    tier,
-    liveEv,
-    reason: ok
-      ? `Justified MODERATE passed live positive-EV check (+${(liveEv * 100).toFixed(1)}% at ${liveOdds.toFixed(2)}).`
-      : `MODERATE excluded at live SportyBet odds (${liveOdds.toFixed(2)}, EV ${(liveEv * 100).toFixed(1)}% — requires >=56% prob, non-negative live EV, and zero conflicts).`,
+    ok: result.ok,
+    tier: result.tier,
+    liveEv: result.liveEv ?? -1,
+    reason: result.reason,
   };
 }
 
 function tierPriority(pred: AnalyzedPrediction): number {
-  const tier = normalizeConfidenceTier(pred.confidence);
+  const tier = getEffectiveRecalculatedTier(pred);
   if (tier === 'VERY STRONG') return 3;
   if (tier === 'STRONG') return 2;
   if (tier === 'MODERATE') return 1;
@@ -706,7 +744,7 @@ function tierPriority(pred: AnalyzedPrediction): number {
 
 function scoreMatchedCandidate(m: MatchedCandidate): number {
   const p = m.prediction;
-  const tier = normalizeConfidenceTier(p.confidence);
+  const tier = getEffectiveRecalculatedTier(p);
   const sbImplied = 1 / m.sportybetOdds;
   const sbEv = p.estimatedProbability * m.sportybetOdds - 1;
   const tierBonus =
@@ -747,7 +785,10 @@ function summarizeTierComposition(legs: SportyBetSlipSelection[]): string {
   let st = 0;
   let mod = 0;
   for (const l of legs) {
-    const t = normalizeConfidenceTier(l.confidence);
+    const recalculated = recalculateConfidenceTierFromProbability(l.estimatedProbability);
+    const t = recalculated
+      ? minNormalizedConfidenceTier(normalizeConfidenceTier(l.confidence), recalculated)
+      : 'REJECTED';
     if (t === 'VERY STRONG') vs++;
     else if (t === 'STRONG') st++;
     else if (t === 'MODERATE') mod++;
@@ -1080,6 +1121,7 @@ export function buildAllFiveSlips(params: {
   nextVersions?: Partial<Record<SlipCategory, number>>;
   onlyCategory?: SlipCategory;
   approvedPredictionIds?: Set<string>;
+  now?: Date;
 }): SportyBetSlip[] {
   const {
     dateKey,
@@ -1088,32 +1130,39 @@ export function buildAllFiveSlips(params: {
     nextVersions = {},
     onlyCategory,
     approvedPredictionIds,
+    now = new Date(),
   } = params;
-  const nowIso = new Date().toISOString();
-  const nowDateKey = getLagosDateKey();
-  const nowMinutesLagos = getLagosTimeMinutes();
+  const nowIso = now.toISOString();
 
   const liveQualified = matchedCandidates.filter(
     (m) =>
-      (m.availabilityStatus === 'VERIFIED' || m.availabilityStatus === 'ODDS_CHANGED') &&
-      evaluateLiveSportyBetSelection(m.prediction, m.sportybetOdds).ok &&
-      m.prediction.status === 'PENDING' &&
-      !isFixtureAlreadyStarted(
-        m.prediction.dateKey,
-        m.prediction.startTime,
-        nowDateKey,
-        nowMinutesLagos,
-        0
-      )
+      validateSportyBetSlipSelection({
+        prediction: m.prediction,
+        liveOdds: m.sportybetOdds,
+        availabilityStatus: m.availabilityStatus,
+        requireLiveOdds: true,
+        requireUserApproval: false,
+        requireFutureKickoff: true,
+        now,
+      }).ok
   );
 
-  const qualified = approvedPredictionIds
-    ? liveQualified.filter((m) => approvedPredictionIds.has(m.prediction.id))
-    : liveQualified;
-
-  const awaitingUserApproval = Boolean(
-    approvedPredictionIds && liveQualified.length > 0 && qualified.length === 0
+  // Fail closed: explicit user approval is ALWAYS mandatory to enter any SportyBet slip.
+  const qualified = liveQualified.filter(
+    (m) =>
+      validateSportyBetSlipSelection({
+        prediction: m.prediction,
+        liveOdds: m.sportybetOdds,
+        availabilityStatus: m.availabilityStatus,
+        approvalStatus: approvedPredictionIds?.has(m.prediction.id) ? 'APPROVED' : 'PENDING',
+        requireLiveOdds: true,
+        requireUserApproval: true,
+        requireFutureKickoff: true,
+        now,
+      }).ok
   );
+
+  const awaitingUserApproval = liveQualified.length > 0 && qualified.length === 0;
 
   const built: SportyBetSlip[] = [];
   const want = (cat: SlipCategory) => !onlyCategory || onlyCategory === cat;
@@ -1178,9 +1227,15 @@ export function revalidateSlipAtLiveOdds(
       prediction: AnalyzedPrediction;
       mapped: ReturnType<typeof mapPredictionToSportyBetMarket>;
     }
-  >
+  >,
+  options?: {
+    approvals?: Map<string, SportyBetSelectionApproval>;
+    approvedPredictionIds?: Set<string>;
+    now?: Date;
+  }
 ): {
   updatedSelections: SportyBetSlipSelection[];
+  rejectedPredictionIds: string[];
   combinedOdds: number;
   changed: boolean;
   allValid: boolean;
@@ -1189,46 +1244,106 @@ export function revalidateSlipAtLiveOdds(
   let changed = false;
   let allValid = true;
   const issues: string[] = [];
+  const updatedSelections: SportyBetSlipSelection[] = [];
+  const rejectedPredictionIds: string[] = [];
+  const now = options?.now ?? new Date();
 
-  const updatedSelections = slip.selections.map((sel) => {
+  const resolveApprovalStatus = (predictionId: string): SportyBetApprovalStatus | null => {
+    if (options?.approvals) {
+      return options.approvals.get(predictionId)?.approvalStatus ?? 'PENDING';
+    }
+    if (options?.approvedPredictionIds) {
+      return options.approvedPredictionIds.has(predictionId) ? 'APPROVED' : 'PENDING';
+    }
+    return null;
+  };
+
+  for (const sel of slip.selections) {
     const check = liveChecksByPredId.get(sel.predictionId);
-    if (!check) return sel;
+    if (!check) {
+      allValid = false;
+      changed = true;
+      rejectedPredictionIds.push(sel.predictionId);
+      issues.push(`${sel.fixture}: Live SportyBet verification is missing; selection rejected.`);
+      continue;
+    }
 
     const { prediction, mapped } = check;
+    const approvalStatus = resolveApprovalStatus(sel.predictionId);
+    const validation = validateSportyBetSlipSelection({
+      prediction,
+      liveOdds: mapped.odds,
+      availabilityStatus: mapped.status,
+      approvalStatus,
+      requireLiveOdds: true,
+      requireUserApproval: true,
+      requireFutureKickoff: true,
+      now,
+    });
+
+    if (!validation.ok || !mapped.odds || !mapped.marketId || !mapped.outcomeId) {
+      allValid = false;
+      changed = true;
+      rejectedPredictionIds.push(sel.predictionId);
+      const reasonDetail =
+        mapped.status !== 'VERIFIED' && mapped.status !== 'ODDS_CHANGED'
+          ? mapped.notes
+          : validation.reason;
+      issues.push(`${sel.fixture}: ${reasonDetail}`);
+      continue;
+    }
+
+    const mappedSpecifier = mapped.specifier ?? '';
+    const existingSpecifier = sel.sportybetSpecifier ?? '';
     if (
-      (mapped.status !== 'VERIFIED' && mapped.status !== 'ODDS_CHANGED') ||
-      !mapped.odds ||
-      mapped.odds <= 1
+      (sel.sportybetMarketId && mapped.marketId !== sel.sportybetMarketId) ||
+      (sel.sportybetOutcomeId && mapped.outcomeId !== sel.sportybetOutcomeId) ||
+      (sel.sportybetMarketId && mappedSpecifier !== existingSpecifier)
     ) {
       allValid = false;
-      issues.push(`${sel.fixture}: ${mapped.notes}`);
-      return sel;
+      changed = true;
+      rejectedPredictionIds.push(sel.predictionId);
+      issues.push(
+        `${sel.fixture}: SportyBet market/outcome identity changed (${sel.sportybetMarketId}:${existingSpecifier}:${sel.sportybetOutcomeId} -> ${mapped.marketId}:${mappedSpecifier}:${mapped.outcomeId}); selection rejected.`
+      );
+      continue;
     }
 
-    const evCheck = evaluateLiveSportyBetSelection(prediction, mapped.odds);
-    if (!evCheck.ok) {
-      allValid = false;
-      issues.push(`${sel.fixture}: ${evCheck.reason}`);
-    }
-
-    if (mapped.odds !== sel.sportybetOdds) {
+    const tierChanged = normalizeConfidenceTier(sel.confidence) !== validation.tier;
+    if (mapped.odds !== sel.sportybetOdds || tierChanged) {
       changed = true;
       const delta =
         sel.sourceOdds && sel.sourceOdds > 1
           ? Number((((mapped.odds - sel.sourceOdds) / sel.sourceOdds) * 100).toFixed(1))
           : null;
-      return {
+      updatedSelections.push({
         ...sel,
+        confidence: validation.tier,
         sportybetOdds: mapped.odds,
         oddsDeltaPercent: delta,
-      };
+      });
+    } else {
+      updatedSelections.push(sel);
     }
-
-    return sel;
-  });
+  }
 
   const combinedOdds = calcCombinedOdds(updatedSelections);
-  return { updatedSelections, combinedOdds, changed, allValid, issues };
+  return {
+    updatedSelections,
+    rejectedPredictionIds,
+    combinedOdds,
+    changed,
+    allValid,
+    issues,
+  };
+}
+
+export function normalizeCodeOutcomeStatus(
+  status: PredictionStatus | string | null | undefined
+): 'WON' | 'LOST' | 'PENDING' {
+  if (status === 'WON') return 'WON';
+  if (status === 'LOST') return 'LOST';
+  return 'PENDING';
 }
 
 export function settleSlipFromPredictions(
@@ -1236,7 +1351,7 @@ export function settleSlipFromPredictions(
   predictionMap: Map<string, AnalyzedPrediction>
 ): {
   updatedSelections: SportyBetSlipSelection[];
-  settlementStatus: PredictionStatus;
+  settlementStatus: 'WON' | 'LOST' | 'PENDING';
   effectiveSettledOdds: number | null;
   settledLegCount: number;
   pendingLegCount: number;
@@ -1269,7 +1384,7 @@ export function settleSlipFromPredictions(
   const settledLegCount = updatedSelections.filter((s) => !isUnresolved(s.legStatus)).length;
   const pendingLegCount = updatedSelections.length - settledLegCount;
 
-  // If ANY selection loses, the entire accumulator is LOST immediately (even if other legs remain pending or won)
+  // If ANY selection loses, the entire accumulator/code is LOST immediately (even if other legs remain pending or won)
   if (updatedSelections.some((s) => s.legStatus === 'LOST')) {
     return {
       updatedSelections,
@@ -1280,21 +1395,11 @@ export function settleSlipFromPredictions(
     };
   }
 
-  // If some legs are resolved (WON or VOID) and at least one leg is still PENDING / UNCONFIRMED
+  // If any leg is still unresolved (PENDING / RESULT UNCONFIRMED), the code remains strictly PENDING
   if (pendingLegCount > 0) {
-    if (settledLegCount > 0) {
-      return {
-        updatedSelections,
-        settlementStatus: 'PARTIALLY SETTLED',
-        effectiveSettledOdds: null,
-        settledLegCount,
-        pendingLegCount,
-      };
-    }
-    const allUnconfirmed = updatedSelections.every((s) => s.legStatus === 'RESULT UNCONFIRMED');
     return {
       updatedSelections,
-      settlementStatus: allUnconfirmed ? 'RESULT UNCONFIRMED' : 'PENDING',
+      settlementStatus: 'PENDING',
       effectiveSettledOdds: null,
       settledLegCount,
       pendingLegCount,
@@ -1303,10 +1408,10 @@ export function settleSlipFromPredictions(
 
   const nonVoid = updatedSelections.filter((s) => !isVoidLike(s.legStatus));
   if (nonVoid.length === 0) {
-    const first = updatedSelections[0].legStatus;
+    // Only WON, LOST, or PENDING may be assigned to codes; all-voided legs stay PENDING (no false WON/LOST)
     return {
       updatedSelections,
-      settlementStatus: first === 'POSTPONED' || first === 'ABANDONED' ? first : 'VOID',
+      settlementStatus: 'PENDING',
       effectiveSettledOdds: 1.0,
       settledLegCount,
       pendingLegCount: 0,

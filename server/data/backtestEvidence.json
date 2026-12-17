@@ -1,0 +1,1040 @@
+{
+  "generatedAt": "2026-12-17T09:09:05.945Z",
+  "modelVersion": "v2.4.0-durable-multi-sport",
+  "methodology": "Strictly chronological walk-forward out-of-sample evaluation (burn-in >= 4/5 prior games; team statistics updated strictly post-match).",
+  "datasetsUsed": [
+    "https://www.football-data.co.uk/mmz4281/2425/E0.csv",
+    "https://www.football-data.co.uk/mmz4281/2425/D1.csv",
+    "https://www.football-data.co.uk/mmz4281/2425/I1.csv",
+    "https://www.football-data.co.uk/mmz4281/2425/SP1.csv",
+    "https://www.football-data.co.uk/mmz4281/2425/F1.csv",
+    "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
+    "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard"
+  ],
+  "rows": [
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Both Teams To Score",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.24975,
+      "logLoss": 0.69328,
+      "ece": 0.04476,
+      "baselineBrier": 0.24827,
+      "skillVsBaseline": -0.00596,
+      "validationStatus": "TESTED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "Negative/zero out-of-sample Brier skill (-0.0060 <= 0 vs expanding base-rate baseline).",
+      "calibrationBins": [
+        {
+          "binLabel": "20-30%",
+          "count": 8,
+          "avgPred": 0.2775,
+          "empiricalRate": 0.625
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 103,
+          "avgPred": 0.3658,
+          "empiricalRate": 0.4466
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 371,
+          "avgPred": 0.4566,
+          "empiricalRate": 0.5121
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 631,
+          "avgPred": 0.5522,
+          "empiricalRate": 0.5674
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 339,
+          "avgPred": 0.6391,
+          "empiricalRate": 0.587
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 60,
+          "avgPred": 0.7294,
+          "empiricalRate": 0.5833
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Correct Score",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.10582,
+      "logLoss": 0.36607,
+      "ece": 0.01197,
+      "baselineBrier": 0.10786,
+      "skillVsBaseline": 0.01891,
+      "validationStatus": "TESTED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "Exact Correct Score 0..9x0..9 full-cell calibration held at TESTED (excluded from Desk ticketing).",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 424,
+          "avgPred": 0.0816,
+          "empiricalRate": 0.0778
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 1088,
+          "avgPred": 0.1227,
+          "empiricalRate": 0.1379
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Double Chance",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.19828,
+      "logLoss": 0.58157,
+      "ece": 0.0268,
+      "baselineBrier": 0.22352,
+      "skillVsBaseline": 0.11292,
+      "validationStatus": "PRODUCTION_READY",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "calibrationBins": [
+        {
+          "binLabel": "10-20%",
+          "count": 4,
+          "avgPred": 0.1699,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 17,
+          "avgPred": 0.2604,
+          "empiricalRate": 0.1765
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 46,
+          "avgPred": 0.3497,
+          "empiricalRate": 0.2609
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 107,
+          "avgPred": 0.4576,
+          "empiricalRate": 0.4299
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 227,
+          "avgPred": 0.5542,
+          "empiricalRate": 0.5639
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 313,
+          "avgPred": 0.6506,
+          "empiricalRate": 0.5974
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 391,
+          "avgPred": 0.7488,
+          "empiricalRate": 0.7442
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 318,
+          "avgPred": 0.8468,
+          "empiricalRate": 0.8145
+        },
+        {
+          "binLabel": "90-100%",
+          "count": 89,
+          "avgPred": 0.9264,
+          "empiricalRate": 0.9213
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Draw No Bet",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1143,
+      "brierScore": 0.20473,
+      "logLoss": 0.59526,
+      "ece": 0.02885,
+      "baselineBrier": 0.24787,
+      "skillVsBaseline": 0.17404,
+      "validationStatus": "PRODUCTION_READY",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 7,
+          "avgPred": 0.0698,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 40,
+          "avgPred": 0.1573,
+          "empiricalRate": 0.1
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 62,
+          "avgPred": 0.2571,
+          "empiricalRate": 0.2581
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 124,
+          "avgPred": 0.3565,
+          "empiricalRate": 0.3387
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 154,
+          "avgPred": 0.4521,
+          "empiricalRate": 0.4026
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 182,
+          "avgPred": 0.5513,
+          "empiricalRate": 0.5165
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 191,
+          "avgPred": 0.6501,
+          "empiricalRate": 0.644
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 177,
+          "avgPred": 0.7483,
+          "empiricalRate": 0.7006
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 157,
+          "avgPred": 0.8466,
+          "empiricalRate": 0.8344
+        },
+        {
+          "binLabel": "90-100%",
+          "count": 49,
+          "avgPred": 0.9273,
+          "empiricalRate": 0.8776
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Handicap",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.21742,
+      "logLoss": 0.62329,
+      "ece": 0.02418,
+      "baselineBrier": 0.24491,
+      "skillVsBaseline": 0.11225,
+      "validationStatus": "PRODUCTION_READY",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 15,
+          "avgPred": 0.0751,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 83,
+          "avgPred": 0.1565,
+          "empiricalRate": 0.1446
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 225,
+          "avgPred": 0.2557,
+          "empiricalRate": 0.2444
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 308,
+          "avgPred": 0.3503,
+          "empiricalRate": 0.3442
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 316,
+          "avgPred": 0.4489,
+          "empiricalRate": 0.4051
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 258,
+          "avgPred": 0.5463,
+          "empiricalRate": 0.5388
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 180,
+          "avgPred": 0.6469,
+          "empiricalRate": 0.5833
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 101,
+          "avgPred": 0.7416,
+          "empiricalRate": 0.7327
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 24,
+          "avgPred": 0.8348,
+          "empiricalRate": 0.7917
+        },
+        {
+          "binLabel": "90-100%",
+          "count": 2,
+          "avgPred": 0.9069,
+          "empiricalRate": 0.5
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Match Result (1X2)",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.2174,
+      "logLoss": 0.62322,
+      "ece": 0.02418,
+      "baselineBrier": 0.24491,
+      "skillVsBaseline": 0.11233,
+      "validationStatus": "PRODUCTION_READY",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 15,
+          "avgPred": 0.0742,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 85,
+          "avgPred": 0.1575,
+          "empiricalRate": 0.1412
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 223,
+          "avgPred": 0.2562,
+          "empiricalRate": 0.2466
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 308,
+          "avgPred": 0.3503,
+          "empiricalRate": 0.3442
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 314,
+          "avgPred": 0.4486,
+          "empiricalRate": 0.4076
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 261,
+          "avgPred": 0.5462,
+          "empiricalRate": 0.5364
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 179,
+          "avgPred": 0.6472,
+          "empiricalRate": 0.581
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 101,
+          "avgPred": 0.7416,
+          "empiricalRate": 0.7327
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 25,
+          "avgPred": 0.8371,
+          "empiricalRate": 0.8
+        },
+        {
+          "binLabel": "90-100%",
+          "count": 1,
+          "avgPred": 0.9041,
+          "empiricalRate": 0
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Result & Total Goals",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.20131,
+      "logLoss": 0.58594,
+      "ece": 0.03797,
+      "baselineBrier": 0.21958,
+      "skillVsBaseline": 0.0832,
+      "validationStatus": "PRODUCTION_READY",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 45,
+          "avgPred": 0.0733,
+          "empiricalRate": 0.0444
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 209,
+          "avgPred": 0.1586,
+          "empiricalRate": 0.134
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 354,
+          "avgPred": 0.2524,
+          "empiricalRate": 0.2288
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 347,
+          "avgPred": 0.3497,
+          "empiricalRate": 0.3372
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 243,
+          "avgPred": 0.449,
+          "empiricalRate": 0.4403
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 172,
+          "avgPred": 0.5477,
+          "empiricalRate": 0.4302
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 98,
+          "avgPred": 0.6418,
+          "empiricalRate": 0.5204
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 39,
+          "avgPred": 0.74,
+          "empiricalRate": 0.641
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 5,
+          "avgPred": 0.8363,
+          "empiricalRate": 0.8
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Team Total",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.22749,
+      "logLoss": 0.64582,
+      "ece": 0.04308,
+      "baselineBrier": 0.24524,
+      "skillVsBaseline": 0.07238,
+      "validationStatus": "PRODUCTION_READY",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 4,
+          "avgPred": 0.0944,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 55,
+          "avgPred": 0.1636,
+          "empiricalRate": 0.1455
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 172,
+          "avgPred": 0.2566,
+          "empiricalRate": 0.2151
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 324,
+          "avgPred": 0.3534,
+          "empiricalRate": 0.3241
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 372,
+          "avgPred": 0.4481,
+          "empiricalRate": 0.457
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 265,
+          "avgPred": 0.5496,
+          "empiricalRate": 0.4906
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 200,
+          "avgPred": 0.6471,
+          "empiricalRate": 0.57
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 90,
+          "avgPred": 0.7433,
+          "empiricalRate": 0.6111
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 30,
+          "avgPred": 0.8276,
+          "empiricalRate": 0.8
+        }
+      ]
+    },
+    {
+      "sport": "Football",
+      "competitionGroup": "Premier League & Top European Leagues",
+      "marketFamily": "Total Goals O/U",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "football-data.co.uk (2024/25 E0/D1/I1/SP1/F1)",
+      "sampleSize": 1512,
+      "brierScore": 0.24713,
+      "logLoss": 0.68887,
+      "ece": 0.04103,
+      "baselineBrier": 0.24994,
+      "skillVsBaseline": 0.01124,
+      "validationStatus": "VALIDATED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.377Z",
+      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "calibrationBins": [
+        {
+          "binLabel": "10-20%",
+          "count": 3,
+          "avgPred": 0.1839,
+          "empiricalRate": 1
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 36,
+          "avgPred": 0.2616,
+          "empiricalRate": 0.3611
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 155,
+          "avgPred": 0.3587,
+          "empiricalRate": 0.4581
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 345,
+          "avgPred": 0.4553,
+          "empiricalRate": 0.4319
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 489,
+          "avgPred": 0.5527,
+          "empiricalRate": 0.544
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 330,
+          "avgPred": 0.644,
+          "empiricalRate": 0.6212
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 136,
+          "avgPred": 0.7348,
+          "empiricalRate": 0.6029
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 18,
+          "avgPred": 0.8215,
+          "empiricalRate": 0.6667
+        }
+      ]
+    },
+    {
+      "sport": "Basketball",
+      "competitionGroup": "USA: NBA",
+      "marketFamily": "Handicap",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
+      "sampleSize": 1086,
+      "brierScore": 0.2167,
+      "logLoss": 0.62295,
+      "ece": 0.05372,
+      "baselineBrier": 0.25046,
+      "skillVsBaseline": 0.13479,
+      "validationStatus": "VALIDATED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.707Z",
+      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "calibrationBins": [
+        {
+          "binLabel": "10-20%",
+          "count": 15,
+          "avgPred": 0.1749,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 103,
+          "avgPred": 0.2608,
+          "empiricalRate": 0.1942
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 251,
+          "avgPred": 0.3542,
+          "empiricalRate": 0.3108
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 303,
+          "avgPred": 0.4528,
+          "empiricalRate": 0.4554
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 264,
+          "avgPred": 0.5452,
+          "empiricalRate": 0.6098
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 121,
+          "avgPred": 0.6406,
+          "empiricalRate": 0.7521
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 28,
+          "avgPred": 0.7359,
+          "empiricalRate": 0.9643
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 1,
+          "avgPred": 0.8111,
+          "empiricalRate": 1
+        }
+      ]
+    },
+    {
+      "sport": "Basketball",
+      "competitionGroup": "USA: NBA",
+      "marketFamily": "Match Winner (incl. OT)",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
+      "sampleSize": 1086,
+      "brierScore": 0.21624,
+      "logLoss": 0.62205,
+      "ece": 0.04992,
+      "baselineBrier": 0.2486,
+      "skillVsBaseline": 0.13017,
+      "validationStatus": "VALIDATED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.707Z",
+      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "calibrationBins": [
+        {
+          "binLabel": "20-30%",
+          "count": 17,
+          "avgPred": 0.2626,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 93,
+          "avgPred": 0.3594,
+          "empiricalRate": 0.2043
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 214,
+          "avgPred": 0.4537,
+          "empiricalRate": 0.4019
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 302,
+          "avgPred": 0.5517,
+          "empiricalRate": 0.5298
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 303,
+          "avgPred": 0.6467,
+          "empiricalRate": 0.67
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 133,
+          "avgPred": 0.7408,
+          "empiricalRate": 0.797
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 24,
+          "avgPred": 0.8283,
+          "empiricalRate": 0.9583
+        }
+      ]
+    },
+    {
+      "sport": "Basketball",
+      "competitionGroup": "USA: NBA",
+      "marketFamily": "Total Points O/U",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
+      "sampleSize": 1086,
+      "brierScore": 0.21567,
+      "logLoss": 0.62002,
+      "ece": 0.0529,
+      "baselineBrier": 0.23271,
+      "skillVsBaseline": 0.07322,
+      "validationStatus": "VALIDATED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.707Z",
+      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "calibrationBins": [
+        {
+          "binLabel": "30-40%",
+          "count": 1,
+          "avgPred": 0.3955,
+          "empiricalRate": 0
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 32,
+          "avgPred": 0.459,
+          "empiricalRate": 0.3125
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 167,
+          "avgPred": 0.5586,
+          "empiricalRate": 0.4311
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 454,
+          "avgPred": 0.6523,
+          "empiricalRate": 0.6013
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 364,
+          "avgPred": 0.7444,
+          "empiricalRate": 0.7473
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 68,
+          "avgPred": 0.8254,
+          "empiricalRate": 0.9265
+        }
+      ]
+    },
+    {
+      "sport": "Ice Hockey",
+      "competitionGroup": "USA: NHL",
+      "marketFamily": "Handicap",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard",
+      "sampleSize": 1064,
+      "brierScore": 0.23174,
+      "logLoss": 0.66062,
+      "ece": 0.0759,
+      "baselineBrier": 0.23087,
+      "skillVsBaseline": -0.00377,
+      "validationStatus": "TESTED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.779Z",
+      "missingEvidenceSummary": "Negative/zero out-of-sample Brier skill (-0.0038 <= 0 vs expanding base-rate baseline).",
+      "calibrationBins": [
+        {
+          "binLabel": "0-10%",
+          "count": 6,
+          "avgPred": 0.0916,
+          "empiricalRate": 0.1667
+        },
+        {
+          "binLabel": "10-20%",
+          "count": 208,
+          "avgPred": 0.1593,
+          "empiricalRate": 0.2981
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 444,
+          "avgPred": 0.2503,
+          "empiricalRate": 0.3086
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 259,
+          "avgPred": 0.3472,
+          "empiricalRate": 0.4402
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 128,
+          "avgPred": 0.4425,
+          "empiricalRate": 0.4453
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 18,
+          "avgPred": 0.5287,
+          "empiricalRate": 0.5556
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 1,
+          "avgPred": 0.6811,
+          "empiricalRate": 0
+        }
+      ]
+    },
+    {
+      "sport": "Ice Hockey",
+      "competitionGroup": "USA: NHL",
+      "marketFamily": "Match Result (1X2)",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard",
+      "sampleSize": 1064,
+      "brierScore": 0.24754,
+      "logLoss": 0.68975,
+      "ece": 0.04516,
+      "baselineBrier": 0.25001,
+      "skillVsBaseline": 0.00988,
+      "validationStatus": "VALIDATED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.779Z",
+      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "calibrationBins": [
+        {
+          "binLabel": "10-20%",
+          "count": 9,
+          "avgPred": 0.1836,
+          "empiricalRate": 0.5556
+        },
+        {
+          "binLabel": "20-30%",
+          "count": 140,
+          "avgPred": 0.2594,
+          "empiricalRate": 0.3929
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 319,
+          "avgPred": 0.3555,
+          "empiricalRate": 0.3981
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 327,
+          "avgPred": 0.4455,
+          "empiricalRate": 0.4557
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 199,
+          "avgPred": 0.5448,
+          "empiricalRate": 0.5729
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 67,
+          "avgPred": 0.6311,
+          "empiricalRate": 0.597
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 3,
+          "avgPred": 0.7423,
+          "empiricalRate": 0.3333
+        }
+      ]
+    },
+    {
+      "sport": "Ice Hockey",
+      "competitionGroup": "USA: NHL",
+      "marketFamily": "Match Winner (incl. OT)",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard",
+      "sampleSize": 1064,
+      "brierScore": 0.24254,
+      "logLoss": 0.67816,
+      "ece": 0.03036,
+      "baselineBrier": 0.24788,
+      "skillVsBaseline": 0.02154,
+      "validationStatus": "VALIDATED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.779Z",
+      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "calibrationBins": [
+        {
+          "binLabel": "20-30%",
+          "count": 14,
+          "avgPred": 0.2742,
+          "empiricalRate": 0.5
+        },
+        {
+          "binLabel": "30-40%",
+          "count": 124,
+          "avgPred": 0.3565,
+          "empiricalRate": 0.5081
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 281,
+          "avgPred": 0.4579,
+          "empiricalRate": 0.4804
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 326,
+          "avgPred": 0.5484,
+          "empiricalRate": 0.5552
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 233,
+          "avgPred": 0.6457,
+          "empiricalRate": 0.6481
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 84,
+          "avgPred": 0.7318,
+          "empiricalRate": 0.7381
+        },
+        {
+          "binLabel": "80-90%",
+          "count": 2,
+          "avgPred": 0.8427,
+          "empiricalRate": 0.5
+        }
+      ]
+    },
+    {
+      "sport": "Ice Hockey",
+      "competitionGroup": "USA: NHL",
+      "marketFamily": "Total Goals O/U",
+      "modelVersion": "v2.4.0-durable-multi-sport",
+      "datasetSource": "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard",
+      "sampleSize": 1064,
+      "brierScore": 0.25204,
+      "logLoss": 0.69757,
+      "ece": 0.04641,
+      "baselineBrier": 0.24997,
+      "skillVsBaseline": -0.00828,
+      "validationStatus": "TESTED",
+      "settlementConfirmed": true,
+      "evaluatedAt": "2026-12-17T09:09:05.779Z",
+      "missingEvidenceSummary": "Negative/zero out-of-sample Brier skill (-0.0083 <= 0 vs expanding base-rate baseline).",
+      "calibrationBins": [
+        {
+          "binLabel": "30-40%",
+          "count": 1,
+          "avgPred": 0.3957,
+          "empiricalRate": 1
+        },
+        {
+          "binLabel": "40-50%",
+          "count": 136,
+          "avgPred": 0.4721,
+          "empiricalRate": 0.5074
+        },
+        {
+          "binLabel": "50-60%",
+          "count": 590,
+          "avgPred": 0.551,
+          "empiricalRate": 0.5254
+        },
+        {
+          "binLabel": "60-70%",
+          "count": 325,
+          "avgPred": 0.638,
+          "empiricalRate": 0.56
+        },
+        {
+          "binLabel": "70-80%",
+          "count": 12,
+          "avgPred": 0.7136,
+          "empiricalRate": 0.4167
+        }
+      ]
+    }
+  ]
+}

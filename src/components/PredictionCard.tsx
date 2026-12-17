@@ -221,7 +221,10 @@ export function PredictionCard({
           {prediction.sourceAttributions.map((attr, idx) => (
             <span key={`${attr.sourceId}-${attr.sectionUrl}-${idx}`} className="text-slate-700 dark:text-slate-300">
               {idx > 0 && <span className="mr-2 text-slate-300 dark:text-slate-700">·</span>}
-              <span className="font-medium">{attr.sourceName}</span> ({attr.originalMarket}: {attr.originalSelection}
+              <span className="font-medium">
+                {attr.sourceName}
+                {attr.sourceId === 'victorspredict' ? ' (Retired Source)' : ''}
+              </span> ({attr.originalMarket}: {attr.originalSelection}
               {attr.odds ? ` @ ${attr.odds.toFixed(2)}` : ''})
             </span>
           ))}

@@ -1,0 +1,540 @@
+{
+  "capturedAt": "2026-12-16T08:37:18.676Z",
+  "note": "Read-only polite structure audit of approved Stage 3 sources.",
+  "sources": {
+    "everydaywinningtips": {
+      "name": "Everyday Winning Tips",
+      "baseUrl": "https://www.everydaywinningtips.com.ng",
+      "reachable": true,
+      "httpStatus": 200,
+      "error": null,
+      "headers": {
+        "content-type": "text/html; charset=UTF-8",
+        "date": "Wed, 16 Dec 2026 08:37:22 GMT",
+        "server": "cloudflare"
+      },
+      "robotsTxt": {
+        "status": 200,
+        "ok": true,
+        "error": null,
+        "preview": "User-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\n\nSitemap: https://www.everydaywinningtips.com.ng/sitemap_index.xml"
+      },
+      "sitemaps": [
+        {
+          "url": "https://www.everydaywinningtips.com.ng/sitemap.xml",
+          "status": 200,
+          "ok": true,
+          "locCount": 2,
+          "sampleLocs": [
+            "https://www.everydaywinningtips.com.ng/post-sitemap.xml",
+            "https://www.everydaywinningtips.com.ng/page-sitemap.xml"
+          ]
+        },
+        {
+          "url": "https://www.everydaywinningtips.com.ng/sitemap_index.xml",
+          "status": 200,
+          "ok": true,
+          "locCount": 2,
+          "sampleLocs": [
+            "https://www.everydaywinningtips.com.ng/post-sitemap.xml",
+            "https://www.everydaywinningtips.com.ng/page-sitemap.xml"
+          ]
+        }
+      ],
+      "homeAnalysis": {
+        "title": "Everyday Winning Tips —Free Football Prediction & Daily Tips",
+        "navCount": 33,
+        "navSample": [
+          {
+            "text": "Everyday Winning Tips - Free Football Predictions & Daily Be",
+            "url": "https://www.everydaywinningtips.com.ng/"
+          },
+          {
+            "text": "Home",
+            "url": "https://www.everydaywinningtips.com.ng/"
+          },
+          {
+            "text": "Contact Us",
+            "url": "https://www.everydaywinningtips.com.ng/contact-us/"
+          },
+          {
+            "text": "Daily 30 Odds",
+            "url": "https://www.everydaywinningtips.com.ng/30-odds-accumulator-bet-tips-today/"
+          },
+          {
+            "text": "Daily 4 Odds Tips",
+            "url": "https://www.everydaywinningtips.com.ng/daily-sure-4-odds-today/"
+          },
+          {
+            "text": "Free 3 Odds",
+            "url": "https://www.everydaywinningtips.com.ng/sure-3-odds-daily-free/"
+          },
+          {
+            "text": "2+ Sure Odd",
+            "url": "https://www.everydaywinningtips.com.ng/daily-2-sure-odds/"
+          },
+          {
+            "text": "Over 2.5 Tips",
+            "url": "https://www.everydaywinningtips.com.ng/over-2-5-goals-tips/"
+          },
+          {
+            "text": "Sport News",
+            "url": "https://www.everydaywinningtips.com.ng/category/news/"
+          },
+          {
+            "text": "About Us",
+            "url": "https://www.everydaywinningtips.com.ng/about-us/"
+          },
+          {
+            "text": "⚽ Football",
+            "url": "https://www.everydaywinningtips.com.ng/"
+          },
+          {
+            "text": "🏀 Basketball",
+            "url": "https://www.everydaywinningtips.com.ng/free-basketball-tips-today-with-banker-safer-picks/"
+          },
+          {
+            "text": "🎾 Tennis",
+            "url": "https://www.everydaywinningtips.com.ng/daily-table-tennis-prediction/"
+          },
+          {
+            "text": "🏒 Hockey",
+            "url": "https://www.everydaywinningtips.com.ng/free-ice-hockey-prediction/"
+          },
+          {
+            "text": "Mega 30 Odds",
+            "url": "https://www.everydaywinningtips.com.ng/30-odds-accumulator-bet-tips-today/"
+          },
+          {
+            "text": "Daily 2 Odds",
+            "url": "https://www.everydaywinningtips.com.ng/daily-2-sure-odds/"
+          },
+          {
+            "text": "3 Odds Today",
+            "url": "https://www.everydaywinningtips.com.ng/sure-3-odds-daily-free/"
+          },
+          {
+            "text": "Free 4 Odds",
+            "url": "https://www.everydaywinningtips.com.ng/daily-sure-4-odds-today/"
+          },
+          {
+            "text": "Home Win",
+            "url": "https://www.everydaywinningtips.com.ng/free-sure-straight-win/"
+          },
+          {
+            "text": "Over 0.5",
+            "url": "https://www.everydaywinningtips.com.ng/free-over-0-5-goals/"
+          },
+          {
+            "text": "Double Chance",
+            "url": "https://www.everydaywinningtips.com.ng/free-double-chance/"
+          },
+          {
+            "text": "Over 1.5 Goal",
+            "url": "https://www.everydaywinningtips.com.ng/free-over-1-5-goals/"
+          },
+          {
+            "text": "Over 2.5 Goal",
+            "url": "https://www.everydaywinningtips.com.ng/over-2-5-goals-tips/"
+          },
+          {
+            "text": "GG/BTTS",
+            "url": "https://www.everydaywinningtips.com.ng/gg-prediction/"
+          },
+          {
+            "text": "Draw",
+            "url": "https://www.everydaywinningtips.com.ng/free-draw-x-tips-today/"
+          },
+          {
+            "text": "Single Match",
+            "url": "https://www.everydaywinningtips.com.ng/strong-single-bet-prediction/"
+          },
+          {
+            "text": "Free Correct Score",
+            "url": "https://www.everydaywinningtips.com.ng/100-sure-correct-score-prediction/"
+          },
+          {
+            "text": "Daily Multibet Ticket",
+            "url": "https://www.everydaywinningtips.com.ng/multibet-soccer-prediction/"
+          },
+          {
+            "text": "About Us",
+            "url": "https://www.everydaywinningtips.com.ng/about-us/"
+          },
+          {
+            "text": "Contact Us",
+            "url": "https://www.everydaywinningtips.com.ng/contact-us/"
+          }
+        ],
+        "sportsMenuItems": [
+          "Everyday Winning Tips - Free Football Predictions & Daily Betting Tips -> https://www.everydaywinningtips.com.ng/",
+          "⚽ Football -> https://www.everydaywinningtips.com.ng/",
+          "🏀 Basketball -> https://www.everydaywinningtips.com.ng/free-basketball-tips-today-with-banker-safer-picks/",
+          "🎾 Tennis -> https://www.everydaywinningtips.com.ng/daily-table-tennis-prediction/",
+          "🏒 Hockey -> https://www.everydaywinningtips.com.ng/free-ice-hockey-prediction/",
+          "Daily Multibet Ticket -> https://www.everydaywinningtips.com.ng/multibet-soccer-prediction/"
+        ],
+        "categoryUrls": [
+          "https://www.everydaywinningtips.com.ng/category/news/",
+          "https://www.everydaywinningtips.com.ng/category/casino-game-guide/"
+        ],
+        "competitionUrls": [],
+        "datePatterns": [
+          "Daily 30 Odds -> https://www.everydaywinningtips.com.ng/30-odds-accumulator-bet-tips-today/",
+          "Daily 4 Odds Tips -> https://www.everydaywinningtips.com.ng/daily-sure-4-odds-today/",
+          "🏀 Basketball -> https://www.everydaywinningtips.com.ng/free-basketball-tips-today-with-banker-safer-picks/",
+          "Mega 30 Odds -> https://www.everydaywinningtips.com.ng/30-odds-accumulator-bet-tips-today/",
+          "3 Odds Today -> https://www.everydaywinningtips.com.ng/sure-3-odds-daily-free/",
+          "Free 4 Odds -> https://www.everydaywinningtips.com.ng/daily-sure-4-odds-today/",
+          "Draw -> https://www.everydaywinningtips.com.ng/free-draw-x-tips-today/",
+          "accumulator tips -> https://www.everydaywinningtips.com.ng/30-odds-accumulator-bet-tips-today/",
+          "sure 30 odds accumulator; -> https://www.everydaywinningtips.com.ng/30-odds-accumulator-bet-tips-today/",
+          "(link) -> https://www.everydaywinningtips.com.ng/top-10-biggest-odds-to-win-today-sure-wins-prediction/",
+          "Top 10 biggest odds to win today sure wins prediction -> https://www.everydaywinningtips.com.ng/top-10-biggest-odds-to-win-today-sure-wins-prediction/",
+          "(link) -> https://www.everydaywinningtips.com.ng/todays-top-predictions-and-sure-wins/",
+          "Todays Top Predictions And Sure Wins -> https://www.everydaywinningtips.com.ng/todays-top-predictions-and-sure-wins/",
+          "attr:2026-12-15",
+          "attr:2026-12-16",
+          "attr:2026-12-17",
+          "attr:2026-12-18"
+        ],
+        "paginationLinks": [],
+        "detailLinkSample": [],
+        "vipLinks": [],
+        "timezoneEvidence": [],
+        "markupCounts": {
+          "article.fp-prediction-card": 11,
+          "article.fpx-card": 11,
+          "[data-fpx-time]": 11,
+          "[data-fpx-odds]": 11,
+          "[data-fpx-date]": 11,
+          "time[datetime]": 11
+        },
+        "passwordInputs": 0
+      },
+      "sampledPages": [
+        {
+          "url": "https://www.everydaywinningtips.com.ng/free-basketball-tips-today-with-banker-safer-picks/",
+          "status": 200,
+          "ok": true,
+          "title": "Free Basketball Tips Today with Banker Safer Picks – Everyday Winning Tips",
+          "markupCounts": {
+            "article.fp-prediction-card": 11,
+            "article.fpx-card": 11,
+            "[data-fpx-time]": 11,
+            "[data-fpx-odds]": 11,
+            "[data-fpx-date]": 11,
+            "time[datetime]": 11
+          }
+        },
+        {
+          "url": "https://www.everydaywinningtips.com.ng/daily-table-tennis-prediction/",
+          "status": 200,
+          "ok": true,
+          "title": "Daily Table Tennis Prediction – Everyday Winning Tips",
+          "markupCounts": {
+            "article.fp-prediction-card": 5,
+            "article.fpx-card": 5,
+            "[data-fpx-time]": 5,
+            "[data-fpx-odds]": 5,
+            "[data-fpx-date]": 5,
+            "time[datetime]": 5
+          }
+        },
+        {
+          "url": "https://www.everydaywinningtips.com.ng/free-ice-hockey-prediction/",
+          "status": 200,
+          "ok": true,
+          "title": "Free Ice Hockey Prediction Today and Tomorrow For Your Picks",
+          "markupCounts": {
+            "article.fp-prediction-card": 11,
+            "article.fpx-card": 11,
+            "[data-fpx-time]": 11,
+            "[data-fpx-odds]": 11,
+            "[data-fpx-date]": 11,
+            "time[datetime]": 11
+          }
+        },
+        {
+          "url": "https://www.everydaywinningtips.com.ng/multibet-soccer-prediction/",
+          "status": 200,
+          "ok": true,
+          "title": "Multibet Soccer Prediction – 100 Daily Ticket Prediction",
+          "markupCounts": {
+            "article.fp-prediction-card": 1,
+            "article.fpx-card": 1,
+            "[data-fpx-time]": 1,
+            "[data-fpx-odds]": 1,
+            "[data-fpx-date]": 1,
+            "time[datetime]": 1
+          }
+        }
+      ]
+    },
+    "bet360prediction": {
+      "name": "Bet360 Prediction",
+      "baseUrl": "https://bet360prediction.com",
+      "reachable": true,
+      "httpStatus": 200,
+      "error": null,
+      "headers": {
+        "content-type": "text/html; charset=UTF-8",
+        "date": "Wed, 16 Dec 2026 08:37:29 GMT",
+        "server": "cloudflare"
+      },
+      "robotsTxt": {
+        "status": 200,
+        "ok": true,
+        "error": null,
+        "preview": "User-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\n\nSitemap: https://bet360prediction.com/sitemap_index.xml\n"
+      },
+      "sitemaps": [
+        {
+          "url": "https://bet360prediction.com/sitemap.xml",
+          "status": 200,
+          "ok": true,
+          "locCount": 0,
+          "sampleLocs": []
+        },
+        {
+          "url": "https://bet360prediction.com/sitemap_index.xml",
+          "status": 200,
+          "ok": true,
+          "locCount": 3,
+          "sampleLocs": [
+            "https://bet360prediction.com/post-sitemap.xml",
+            "https://bet360prediction.com/page-sitemap.xml",
+            "https://bet360prediction.com/category-sitemap.xml"
+          ]
+        }
+      ],
+      "homeAnalysis": {
+        "title": "Free Accurate Football Predictions | Bet360Prediction",
+        "navCount": 52,
+        "navSample": [
+          {
+            "text": "Publisher - Free Football Predictions & Daily Winning Tips",
+            "url": "https://bet360prediction.com/"
+          },
+          {
+            "text": "HOME",
+            "url": "https://bet360prediction.com/"
+          },
+          {
+            "text": "BANKER BET",
+            "url": "https://bet360prediction.com/"
+          },
+          {
+            "text": "Sure Home Win",
+            "url": "https://bet360prediction.com/home-win/"
+          },
+          {
+            "text": "Sure Away Win",
+            "url": "https://bet360prediction.com/away-win/"
+          },
+          {
+            "text": "Over 0.5 Goals",
+            "url": "https://bet360prediction.com/over-0-5-goals/"
+          },
+          {
+            "text": "Over 1.5 Goals",
+            "url": "https://bet360prediction.com/over-1-5-goals/"
+          },
+          {
+            "text": "Over 2.5 Goals",
+            "url": "https://bet360prediction.com/over-2-5-goals/"
+          },
+          {
+            "text": "GG Predictions",
+            "url": "https://bet360prediction.com/gg-predictions/"
+          },
+          {
+            "text": "Free Sure 2 Odds",
+            "url": "https://bet360prediction.com/free-sure-2-odds/"
+          },
+          {
+            "text": "Free Sure 3 Odds",
+            "url": "https://bet360prediction.com/free-sure-3-odds/"
+          },
+          {
+            "text": "Sure 50 Odds",
+            "url": "https://bet360prediction.com/sure-50-odds-daily/"
+          },
+          {
+            "text": "CONTACT US",
+            "url": "https://bet360prediction.com/contact-us/"
+          },
+          {
+            "text": "Draw",
+            "url": "https://bet360prediction.com/draws/"
+          },
+          {
+            "text": "FREE DOUBLE CHANCE",
+            "url": "https://bet360prediction.com/free-double-chance/"
+          },
+          {
+            "text": "Register",
+            "url": "https://bet360prediction.com/registration/"
+          },
+          {
+            "text": "Login",
+            "url": "https://bet360prediction.com/login/"
+          },
+          {
+            "text": "⚽ Football",
+            "url": "https://bet360prediction.com/"
+          },
+          {
+            "text": "🏀 Basketball",
+            "url": "https://bet360prediction.com/free-basketball-predictions/"
+          },
+          {
+            "text": "🎾 Tennis",
+            "url": "https://bet360prediction.com/free-tennis-predictions/"
+          },
+          {
+            "text": "Today Free Tips",
+            "url": "https://bet360prediction.com/"
+          },
+          {
+            "text": "Home Win",
+            "url": "https://bet360prediction.com/home-win/"
+          },
+          {
+            "text": "Away Win",
+            "url": "https://bet360prediction.com/away-win/"
+          },
+          {
+            "text": "Draw Tips",
+            "url": "https://bet360prediction.com/draws/"
+          },
+          {
+            "text": "Sure 3 Odds",
+            "url": "https://bet360prediction.com/free-sure-3-odds/"
+          },
+          {
+            "text": "Sure 2 Odds",
+            "url": "https://bet360prediction.com/free-sure-2-odds/"
+          },
+          {
+            "text": "GG/BTTS",
+            "url": "https://bet360prediction.com/gg-predictions/"
+          },
+          {
+            "text": "Over 1.5",
+            "url": "https://bet360prediction.com/over-1-5-goals/"
+          },
+          {
+            "text": "Over 2.5",
+            "url": "https://bet360prediction.com/over-2-5-goals/"
+          },
+          {
+            "text": "Double Chance",
+            "url": "https://bet360prediction.com/free-double-chance/"
+          }
+        ],
+        "sportsMenuItems": [
+          "Publisher - Free Football Predictions & Daily Winning Tips -> https://bet360prediction.com/",
+          "⚽ Football -> https://bet360prediction.com/",
+          "🏀 Basketball -> https://bet360prediction.com/free-basketball-predictions/",
+          "🎾 Tennis -> https://bet360prediction.com/free-tennis-predictions/"
+        ],
+        "categoryUrls": [
+          "https://bet360prediction.com/category/betting-tips/",
+          "https://bet360prediction.com/category/blog-post/",
+          "https://bet360prediction.com/category/sport-news/",
+          "https://bet360prediction.com/category/casino-tips/",
+          "https://bet360prediction.com/category/expert-tips-and-analysis/"
+        ],
+        "competitionUrls": [
+          "https://bet360prediction.com/premier-league-predictions/",
+          "https://bet360prediction.com/la-liga-predictions/",
+          "https://bet360prediction.com/bundesliga-predictions/"
+        ],
+        "datePatterns": [
+          "Today Free Tips -> https://bet360prediction.com/",
+          "today’s world cup match predictions -> https://bet360prediction.com/match-predictions/",
+          "Free football predictions daily -> https://bet360prediction.com/free-football-predictions-today/",
+          "top football -> https://bet360prediction.com/top-10-biggest-odds-to-win-today/",
+          "accurate football predictions today -> https://bet360prediction.com/",
+          "free football predictions -> https://bet360prediction.com/free-football-predictions-today/",
+          "(link) -> https://bet360prediction.com/sure-winning-odds-today/",
+          "Sure Winning Odds Today -> https://bet360prediction.com/sure-winning-odds-today/",
+          "(link) -> https://bet360prediction.com/football-tips-for-bettors-today/",
+          "Football Tips for Bettors Today -> https://bet360prediction.com/football-tips-for-bettors-today/",
+          "Today's Accurate Football Predictions -> https://bet360prediction.com/todays-accurate-football-predictions/",
+          "Tomorrow's Free Football Predictions -> https://bet360prediction.com/tomorrows-free-football-predictions/",
+          "tab:yesterday",
+          "tab:today",
+          "tab:tomorrow"
+        ],
+        "paginationLinks": [],
+        "detailLinkSample": [
+          "https://bet360prediction.com/category/betting-tips/",
+          "https://bet360prediction.com/category/casino-tips/",
+          "https://bet360prediction.com/category/expert-tips-and-analysis/"
+        ],
+        "vipLinks": [
+          "Register -> https://bet360prediction.com/registration/",
+          "Login -> https://bet360prediction.com/login/",
+          "JOIN OUR VIP -> https://bet360prediction.com/vip-packages-and/",
+          "VIP PACKAGES -> https://bet360prediction.com/vip-packages-and/"
+        ],
+        "timezoneEvidence": [
+          "Nigeria"
+        ],
+        "markupCounts": {
+          ".fp-card.fp-rw2": 24,
+          ".rw2-time": 24,
+          ".rw2-odds-label": 24,
+          ".rw2-donut-text": 72
+        },
+        "passwordInputs": 0
+      },
+      "sampledPages": [
+        {
+          "url": "https://bet360prediction.com/free-basketball-predictions/",
+          "status": 200,
+          "ok": true,
+          "title": "Free Basketball Predictions Today - Bet 360 Prediction",
+          "markupCounts": {
+            ".fp-card.fp-rw2": 30,
+            ".rw2-time": 30,
+            ".rw2-odds-label": 30,
+            ".rw2-donut-text": 90
+          }
+        },
+        {
+          "url": "https://bet360prediction.com/free-tennis-predictions/",
+          "status": 200,
+          "ok": true,
+          "title": "Free Tennis Predictions for Today - Bet 360 Prediction",
+          "markupCounts": {
+            ".fp-card.fp-rw2": 30,
+            ".rw2-time": 30,
+            ".rw2-odds-label": 30,
+            ".rw2-donut-text": 90
+          }
+        },
+        {
+          "url": "https://bet360prediction.com/category/betting-tips/",
+          "status": 200,
+          "ok": true,
+          "title": "Betting Tips - Bet 360 Prediction",
+          "markupCounts": {
+            "time[datetime]": 11
+          }
+        },
+        {
+          "url": "https://bet360prediction.com/category/blog-post/",
+          "status": 200,
+          "ok": true,
+          "title": "Blog Post - Bet 360 Prediction",
+          "markupCounts": {
+            "time[datetime]": 11
+          }
+        }
+      ]
+    }
+  }
+}

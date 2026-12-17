@@ -3,22 +3,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { getAdminAuthFailure } from './server/adminAuth';
+import {
+  canBypassMissingAdminPasscode,
+  getAdminAuthFailure,
+  sanitizePublicBackgroundJob,
+} from './server/adminAuth';
 import type {
   ProviderStatus,
   SlipCategory,
   SourceId,
-  SportyBetApprovalStatus,
   SportyBetDeskResponse,
   SystemStatusResponse,
 } from './src/types/prediction';
 import {
   ACTIVE_MODEL_VERSION,
   batchSetSportyBetApprovals,
+  batchUpsertBoundSelectionApprovals,
   getActiveSportyBetSlipsByDate,
+  getActiveStage4TicketsByDate,
   getAnalyzedPredictionsByDate,
+  getBoundSelectionApprovalsByDate,
+  getCandidateEvaluationsByDate,
   getDailyReport,
   getLastSuccessfulScanTime,
+  getLatestOddsSnapshotsByDate,
+  getMarketRegistryRows,
+  getModelValidationRegistryRows,
   getModelVersions,
   getPerformanceSummary,
   getRawPredictionsByDate,
@@ -35,9 +45,18 @@ import {
   initDatabase,
   listArchiveDates,
   setSportyBetSelectionApproval,
+  upsertBoundSelectionApproval,
 } from './server/db';
+import { listPredictionSources } from './server/collectors/sourceRegistry';
+import {
+  getStage3CoverageByDate,
+  toPublicSourceRegistryDto,
+} from './server/collectors/stage3Coverage';
+import { ACTIVE_POLICY_VERSION } from './server/engine/eligibilityService';
+import { MARKET_REGISTRY } from './server/engine/marketRegistry';
 import { MODEL_COVERAGE_MATRIX } from './server/engine/modelCoverageMatrix';
 import { serializeDiagnosticsToCsv } from './server/engine/scanDiagnostics';
+import { getAllValidationEvidenceRows } from './server/engine/validationRegistry';
 import {
   enqueueBackgroundJob,
   getActiveBackgroundJob,
@@ -61,16 +80,24 @@ import {
   updateSchedulerConfig,
 } from './server/scheduler';
 import {
+  approveStage4Ticket,
+  buildBoundApprovalsFromCleanItems,
+  buildStage4TicketsForDate,
+  evaluateCandidatesForDateStage4,
+  generateCodeForStage4Ticket,
   getSportyBetMaxSelectionsCap,
+  getStage4TicketExplanation,
   refreshActiveSlipsOdds,
   retrySlipBookingCodeGeneration,
   setSportyBetMaxSelectionsCap,
+  validateSportyBetApprovalItems,
+  verifyAllSportyBetHistoryCodes,
   verifyExistingOrManualBookingCode,
 } from './server/sportybet/deskService';
-import { evaluateLiveSportyBetSelection } from './server/sportybet/slipBuilder';
+import type { Stage4RiskProfile, Stage4TargetTier } from './src/types/prediction';
 
 const PORT = Number(process.env.PORT) || 3000;
-const VALID_SOURCES: SourceId[] = ['everydaywinningtips', 'victorspredict', 'bet360prediction'];
+const VALID_SOURCES: SourceId[] = ['everydaywinningtips', 'bet360prediction'];
 const VALID_SLIP_CATEGORIES: SlipCategory[] = [
   'BEST_SELECTIONS',
   'TWO_ODDS',
@@ -78,7 +105,6 @@ const VALID_SLIP_CATEGORIES: SlipCategory[] = [
   'TEN_ODDS',
   'MAXIMUM_ODDS',
 ];
-const VALID_APPROVAL_STATUSES: SportyBetApprovalStatus[] = ['PENDING', 'APPROVED', 'REJECTED'];
 
 function getProviderStatuses(): ProviderStatus[] {
   const hasGemini = Boolean(
@@ -132,12 +158,23 @@ function getProviderStatuses(): ProviderStatus[] {
   ];
 }
 
-function requireAdminIfConfigured(req: Request, res: Response, next: NextFunction): void {
-  const failure = getAdminAuthFailure(
-    process.env.ADMIN_PASSCODE,
-    req.header('x-admin-passcode'),
-    process.env.NODE_ENV === 'production'
+function isAdminPasscodeRequired(): boolean {
+  return (
+    Boolean(process.env.ADMIN_PASSCODE?.trim()) ||
+    !canBypassMissingAdminPasscode({
+      nodeEnv: process.env.NODE_ENV,
+      allowDevBypass: process.env.ALLOW_UNCONFIGURED_DEV_ADMIN,
+    })
   );
+}
+
+function requireAdminIfConfigured(req: Request, res: Response, next: NextFunction): void {
+  const failure = getAdminAuthFailure({
+    configuredPasscode: process.env.ADMIN_PASSCODE,
+    providedPasscode: req.header('x-admin-passcode'),
+    nodeEnv: process.env.NODE_ENV,
+    allowDevBypass: process.env.ALLOW_UNCONFIGURED_DEV_ADMIN,
+  });
   if (failure === 'NOT_CONFIGURED') {
     res.status(503).json({ error: 'Admin access is disabled until ADMIN_PASSCODE is configured.' });
     return;
@@ -168,7 +205,7 @@ function asyncHandler(
       console.error(`[api] ${req.method} ${req.path} error:`, err);
       if (!res.headersSent) {
         res.status(500).json({
-          error: err instanceof Error ? err.message : 'Internal server error.',
+          error: 'Internal server error.',
         });
       }
     });
@@ -218,7 +255,7 @@ async function startServer() {
           activeModelVersion: ACTIVE_MODEL_VERSION,
           providers: getProviderStatuses(),
           sportybetMaxSelections: 12,
-          adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+          adminPasscodeRequired: isAdminPasscodeRequired(),
         };
         res.json(response);
         return;
@@ -256,13 +293,13 @@ async function startServer() {
         resultsCheckIntervalMinutes: Number(resultsIntervalRaw) || 30,
         isPipelineRunning: pipelineRunning,
         databaseConfigured: true,
-        activeJob,
-        recentJobs,
+        activeJob: activeJob ? sanitizePublicBackgroundJob(activeJob) : null,
+        recentJobs: recentJobs.map(sanitizePublicBackgroundJob),
         lastSuccessfulScan,
         activeModelVersion: ACTIVE_MODEL_VERSION,
         providers: getProviderStatuses(),
         sportybetMaxSelections,
-        adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+        adminPasscodeRequired: isAdminPasscodeRequired(),
       };
       res.json(response);
     })
@@ -276,6 +313,30 @@ async function startServer() {
   });
 
   app.get(
+    '/api/sources/registry',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const records = await listPredictionSources();
+      res.json({
+        sources: toPublicSourceRegistryDto(records),
+      });
+    })
+  );
+
+  app.get(
+    '/api/sources/coverage',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = typeof req.query.dateKey === 'string' ? req.query.dateKey.trim() : 'today';
+      const dateKey = rawParam === 'today' || !rawParam ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey format. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+      const coverage = await getStage3CoverageByDate(dateKey);
+      res.json(coverage);
+    })
+  );
+
+  app.get(
     '/api/jobs',
     requireDatabaseConfigured,
     asyncHandler(async (_req: Request, res: Response) => {
@@ -284,7 +345,10 @@ async function startServer() {
         getActiveBackgroundJob(),
         listRecentBackgroundJobs(30),
       ]);
-      res.json({ activeJob, jobs });
+      res.json({
+        activeJob: activeJob ? sanitizePublicBackgroundJob(activeJob) : null,
+        jobs: jobs.map(sanitizePublicBackgroundJob),
+      });
     })
   );
 
@@ -299,7 +363,7 @@ async function startServer() {
         res.status(404).json({ error: 'Background job not found.' });
         return;
       }
-      res.json({ job });
+      res.json({ job: sanitizePublicBackgroundJob(job) });
     })
   );
 
@@ -497,7 +561,7 @@ async function startServer() {
         scanLogs: await getRecentScanLogs(50),
         resultLogs: await getRecentResultLogs(60),
         modelVersions: await getModelVersions(),
-        adminPasscodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+        adminPasscodeRequired: isAdminPasscodeRequired(),
       });
     })
   );
@@ -520,7 +584,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `A daily scan job for ${dateKey} is already queued/running (${job.currentStage}, ${job.progressPercent}%).`
           : `Queued durable daily prediction scan job for ${dateKey}.`,
@@ -546,7 +610,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `Scheduled scan job for ${dateKey} already active.`
           : `Queued scheduled 07:00 WAT daily scan job for ${dateKey}.`,
@@ -577,7 +641,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `Retry job for ${sourceId} is already queued/running.`
           : `Queued durable retry scan for ${sourceId}.`,
@@ -608,7 +672,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `Results verification job for ${targetDate} is already running.`
           : `Queued results verification job for ${targetDate}.`,
@@ -660,6 +724,10 @@ async function startServer() {
           verifications: [],
           unavailableVerifications: [],
           approvals: {},
+          boundApprovals: {},
+          candidateEvaluations: [],
+          stage4Tickets: [],
+          activePolicyVersion: ACTIVE_POLICY_VERSION,
           summary: {
             totalChecked: 0,
             verifiedCount: 0,
@@ -675,11 +743,23 @@ async function startServer() {
         return;
       }
 
-      const [slips, versionHistory, verifications, approvalsMap, maxSelectionsCap] = await Promise.all([
+      const [
+        slips,
+        versionHistory,
+        verifications,
+        approvalsMap,
+        boundApprovalsMap,
+        candidateEvaluations,
+        stage4Tickets,
+        maxSelectionsCap,
+      ] = await Promise.all([
         getActiveSportyBetSlipsByDate(dateKey),
         getSportyBetSlipHistoryByDate(dateKey),
         getSportyBetVerificationsByDate(dateKey),
         getSportyBetApprovalsByDate(dateKey),
+        getBoundSelectionApprovalsByDate(dateKey),
+        getCandidateEvaluationsByDate(dateKey),
+        getActiveStage4TicketsByDate(dateKey),
         getSportyBetMaxSelectionsCap(),
       ]);
 
@@ -712,6 +792,10 @@ async function startServer() {
         verifications,
         unavailableVerifications,
         approvals: Object.fromEntries(approvalsMap.entries()),
+        boundApprovals: Object.fromEntries(boundApprovalsMap.entries()),
+        candidateEvaluations,
+        stage4Tickets,
+        activePolicyVersion: ACTIVE_POLICY_VERSION,
         summary: {
           totalChecked: verifications.length,
           verifiedCount,
@@ -760,6 +844,28 @@ async function startServer() {
     })
   );
 
+  app.post(
+    '/api/sportybet/history/verify',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : undefined;
+      if (dateKey && !isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const verification = await verifyAllSportyBetHistoryCodes({
+        dateKey,
+        triggerResultsCheck: req.body?.triggerResultsCheck !== false,
+      });
+      const history = await getSportyBetAllTimeHistory();
+      res.json({
+        ...verification,
+        history,
+      });
+    })
+  );
+
   app.get(
     '/api/sportybet/logs',
     requireAdminIfConfigured,
@@ -800,7 +906,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `SportyBet candidate verification for ${dateKey} is already in progress.`
           : `Queued live SportyBet candidate verification for ${dateKey}. Review and approve selections before building slips.`,
@@ -835,69 +941,52 @@ async function startServer() {
             ]
           : [];
 
-      if (rawItems.length === 0) {
-        res.status(400).json({ error: 'Provide predictionId + approvalStatus or items array.' });
+      const [predictions, verifications, snapshotMap] = await Promise.all([
+        getAnalyzedPredictionsByDate(dateKey),
+        getSportyBetVerificationsByDate(dateKey),
+        getLatestOddsSnapshotsByDate(dateKey),
+      ]);
+      const predMap = new Map(predictions.map((p) => [p.id, p]));
+      const verifMap = new Map(verifications.map((v) => [v.predictionId, v]));
+
+      const validation = validateSportyBetApprovalItems({
+        dateKey,
+        rawItems,
+        predMap,
+        verifMap,
+        snapshotMap,
+      });
+      if (!validation.ok) {
+        res.status(validation.statusCode).json({ error: validation.error });
         return;
       }
+      const { cleanItems } = validation;
 
-      const predictions = await getAnalyzedPredictionsByDate(dateKey);
-      const predMap = new Map(predictions.map((p) => [p.id, p]));
-      const verifMap = new Map(
-        (await getSportyBetVerificationsByDate(dateKey)).map((v) => [v.predictionId, v])
-      );
-
-      const cleanItems: Array<{
-        predictionId: string;
-        approvalStatus: SportyBetApprovalStatus;
-        note?: string | null;
-      }> = [];
-
-      for (const item of rawItems) {
-        const predictionId = String(item.predictionId || '').trim();
-        const approvalStatus = String(item.approvalStatus || '').trim() as SportyBetApprovalStatus;
-        if (!predictionId || !VALID_APPROVAL_STATUSES.includes(approvalStatus)) {
-          res.status(400).json({ error: 'Invalid predictionId or approvalStatus.' });
-          return;
-        }
-        const pred = predMap.get(predictionId);
-        if (!pred) {
-          res.status(404).json({ error: `Prediction ${predictionId} not found for ${dateKey}.` });
-          return;
-        }
-        if (approvalStatus === 'APPROVED') {
-          const verif = verifMap.get(predictionId);
-          if (
-            verif &&
-            verif.sportybetOdds !== null &&
-            !evaluateLiveSportyBetSelection(pred, verif.sportybetOdds).ok
-          ) {
-            res.status(400).json({
-              error: `Cannot approve ${pred.fixture}: fails live-price EV / tier eligibility check (${evaluateLiveSportyBetSelection(pred, verif.sportybetOdds).reason}).`,
-            });
-            return;
-          }
-          if (pred.decision !== 'PUBLISHED') {
-            res.status(400).json({
-              error: `Cannot approve ${pred.fixture}: decision "${pred.decision}" (${pred.confidence}) is excluded from SportyBet slips.`,
-            });
-            return;
-          }
-        }
-        cleanItems.push({
-          predictionId,
-          approvalStatus,
-          note: item.note ? String(item.note) : null,
-        });
-      }
+      const boundItems = buildBoundApprovalsFromCleanItems({
+        dateKey,
+        cleanItems,
+        predMap,
+        snapshotMap,
+      });
 
       if (cleanItems.length === 1) {
-        await setSportyBetSelectionApproval({ dateKey, ...cleanItems[0] });
+        await Promise.all([
+          setSportyBetSelectionApproval({ dateKey, ...cleanItems[0] }),
+          upsertBoundSelectionApproval(boundItems[0]),
+        ]);
       } else {
-        await batchSetSportyBetApprovals({ dateKey, items: cleanItems });
+        await Promise.all([
+          batchSetSportyBetApprovals({ dateKey, items: cleanItems }),
+          batchUpsertBoundSelectionApprovals(boundItems),
+        ]);
       }
 
-      const approvalsMap = await getSportyBetApprovalsByDate(dateKey);
+      const [approvalsMap, boundApprovalsMap] = await Promise.all([
+        getSportyBetApprovalsByDate(dateKey),
+        getBoundSelectionApprovalsByDate(dateKey),
+      ]);
       const approvals = Object.fromEntries(approvalsMap.entries());
+      const boundApprovals = Object.fromEntries(boundApprovalsMap.entries());
       const approvedCount = Array.from(approvalsMap.values()).filter(
         (a) => a.approvalStatus === 'APPROVED'
       ).length;
@@ -905,8 +994,10 @@ async function startServer() {
         ok: true,
         dateKey,
         approvals,
+        boundApprovals,
         approvedCount,
-        message: `Updated approval status for ${cleanItems.length} selection(s) (${approvedCount} approved for slip generation).`,
+        activePolicyVersion: ACTIVE_POLICY_VERSION,
+        message: `Updated snapshot-bound approval for ${cleanItems.length} selection(s) under ${ACTIVE_POLICY_VERSION} (${approvedCount} approved).`,
       });
     })
   );
@@ -957,7 +1048,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `Slip generation job for ${rawDate} is already queued/running.`
           : `Queued live-price re-check & slip generation job for ${rawDate}.`,
@@ -1007,7 +1098,7 @@ async function startServer() {
         ok: true,
         queued: true,
         deduplicated,
-        job,
+        job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `Slip regeneration for ${category} is already running.`
           : `Queued live-price re-check & regeneration for ${category}.`,
@@ -1076,6 +1167,154 @@ async function startServer() {
     })
   );
 
+  // ============================================================
+  // STAGE 4 MULTI-SPORT TICKET ENGINE & REGISTRY ENDPOINTS
+  // ============================================================
+
+  app.post(
+    '/api/sportybet/evaluate',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const result = await evaluateCandidatesForDateStage4(dateKey);
+      res.status(result.ok ? 200 : 400).json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/build',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const onlyRiskProfiles = Array.isArray(req.body?.riskProfiles)
+        ? (req.body.riskProfiles as Stage4RiskProfile[])
+        : undefined;
+      const onlyTargetTiers = Array.isArray(req.body?.targetTiers)
+        ? (req.body.targetTiers as Stage4TargetTier[])
+        : undefined;
+      const requireUserApproval = req.body?.requireUserApproval === true;
+      const refreshFromSportyBet = req.body?.refreshFromSportyBet === true;
+
+      const result = await buildStage4TicketsForDate({
+        dateKey,
+        onlyRiskProfiles,
+        onlyTargetTiers,
+        requireUserApproval,
+        refreshFromSportyBet,
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/approve-ticket',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const ticketId = String(req.body?.ticketId || '').trim();
+      const approvalStatus = req.body?.approvalStatus;
+      if (!ticketId) {
+        res.status(400).json({ error: 'ticketId is required.' });
+        return;
+      }
+      if (approvalStatus !== 'APPROVED' && approvalStatus !== 'REJECTED' && approvalStatus !== 'PENDING') {
+        res.status(400).json({ error: 'approvalStatus must be APPROVED, REJECTED, or PENDING.' });
+        return;
+      }
+      const result = await approveStage4Ticket({
+        ticketId,
+        approvalStatus,
+        note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      });
+      res.status(result.ok ? 200 : result.ticket ? 400 : 404).json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/generate-code',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const ticketId = String(req.body?.ticketId || '').trim();
+      if (!ticketId) {
+        res.status(400).json({ error: 'ticketId is required.' });
+        return;
+      }
+      const result = await generateCodeForStage4Ticket({ ticketId });
+      res.status(result.ok ? 200 : result.ticket ? 400 : 404).json(result);
+    })
+  );
+
+  app.get(
+    '/api/sportybet/explain/:ticketId',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const ticketId = Array.isArray(req.params.ticketId) ? req.params.ticketId[0] : req.params.ticketId;
+      if (!ticketId?.trim()) {
+        res.status(400).json({ error: 'ticketId is required.' });
+        return;
+      }
+      const explanation = await getStage4TicketExplanation(ticketId.trim());
+      if (!explanation.ok || !explanation.ticket) {
+        res.status(404).json({ error: 'Stage 4 ticket not found.' });
+        return;
+      }
+      res.json(explanation);
+    })
+  );
+
+  app.get(
+    '/api/models/validation-registry',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (isPostgresConfigured()) {
+        const dbRows = await getModelValidationRegistryRows();
+        if (dbRows.length > 0) {
+          res.json({
+            modelVersion: ACTIVE_MODEL_VERSION,
+            policyVersion: ACTIVE_POLICY_VERSION,
+            rows: dbRows,
+          });
+          return;
+        }
+      }
+      res.json({
+        modelVersion: ACTIVE_MODEL_VERSION,
+        policyVersion: ACTIVE_POLICY_VERSION,
+        rows: getAllValidationEvidenceRows(),
+      });
+    })
+  );
+
+  app.get(
+    '/api/models/market-registry',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (isPostgresConfigured()) {
+        const dbRows = await getMarketRegistryRows();
+        if (dbRows.length > 0) {
+          res.json({
+            policyVersion: ACTIVE_POLICY_VERSION,
+            rows: dbRows,
+          });
+          return;
+        }
+      }
+      res.json({
+        policyVersion: ACTIVE_POLICY_VERSION,
+        rows: MARKET_REGISTRY,
+      });
+    })
+  );
+
   // Vite dev middleware vs production dist serving
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -1097,21 +1336,23 @@ async function startServer() {
     });
   }
 
-  if (isPostgresConfigured()) {
-    try {
-      await initDatabase();
-      await startSchedulers();
-      await ensureTodayDataOnStartup();
-    } catch (err) {
-      console.error('[server] Database startup warning (serving HTTP without background jobs):', err);
-    }
-  } else {
-    console.warn('[server] SUPABASE_DB_URL / DATABASE_URL not set; serving web UI with read-only unconfigured DB notice.');
-  }
-
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[server] BetPulse AI running on http://0.0.0.0:${PORT}`);
   });
+
+  if (isPostgresConfigured()) {
+    void (async () => {
+      try {
+        await initDatabase();
+        await startSchedulers();
+        await ensureTodayDataOnStartup();
+      } catch (err) {
+        console.error('[server] Database startup warning (serving HTTP without background jobs):', err);
+      }
+    })();
+  } else {
+    console.warn('[server] SUPABASE_DB_URL / DATABASE_URL not set; serving web UI with read-only unconfigured DB notice.');
+  }
 }
 
 startServer().catch((err) => {

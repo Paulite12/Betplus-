@@ -122,9 +122,9 @@ function makeReport(overrides: Partial<DailyReport> = {}): DailyReport {
         sections: [],
       },
       {
-        sourceId: 'victorspredict',
-        sourceName: 'VictorsPredict',
-        baseUrl: 'https://www.victorspredict.com/',
+        sourceId: 'bet360prediction',
+        sourceName: 'Bet360 Prediction',
+        baseUrl: 'https://bet360prediction.com/',
         reachable: false,
         robotsAllowed: true,
         scanStatus: 'FAILED',

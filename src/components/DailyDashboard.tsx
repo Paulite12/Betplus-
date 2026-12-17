@@ -17,6 +17,7 @@ import {
 } from '../utils/formatters';
 import { PredictionCard } from './PredictionCard';
 import { ScanDiagnosticsPanel } from './ScanDiagnosticsPanel';
+import { SourceCoveragePanel } from './SourceCoveragePanel';
 
 interface DailyDashboardProps {
   status: SystemStatusResponse;
@@ -37,7 +38,6 @@ type DashboardSubTab = 'today' | 'by-sport' | 'by-source' | 'audit' | 'diagnosti
 const SOURCE_OPTIONS: Array<{ id: SourceId | 'ALL'; label: string }> = [
   { id: 'ALL', label: 'All Sources' },
   { id: 'everydaywinningtips', label: 'Everyday Winning Tips' },
-  { id: 'victorspredict', label: 'VictorsPredict' },
   { id: 'bet360prediction', label: 'Bet360 Prediction' },
 ];
 
@@ -199,7 +199,7 @@ export function DailyDashboard({
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400">Websites Scanned</div>
             <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
-              {report.totalWebsitesScanned} / 3
+              {report.totalWebsitesScanned} / 2
             </div>
           </div>
           <div>
@@ -415,8 +415,8 @@ export function DailyDashboard({
           </h2>
           <p className="mx-auto mt-1.5 max-w-xl text-sm text-slate-600 dark:text-slate-400">
             {runningPipeline
-              ? 'Collecting fixtures from Everyday Winning Tips, VictorsPredict, and Bet360 Prediction, running quantitative calibration, and verifying SportyBet Nigeria markets. Results will appear automatically.'
-              : 'The automated scheduler runs every morning at 07:00 Africa/Lagos time across Everyday Winning Tips, VictorsPredict, and Bet360 Prediction. You can also trigger a live scan immediately.'}
+              ? 'Collecting fixtures from Everyday Winning Tips and Bet360 Prediction, running quantitative calibration, and verifying SportyBet Nigeria markets. Results will appear automatically.'
+              : 'The automated scheduler runs every morning at 07:00 Africa/Lagos time across Everyday Winning Tips and Bet360 Prediction. You can also trigger a live scan immediately.'}
           </p>
           <button
             type="button"
@@ -501,7 +501,7 @@ export function DailyDashboard({
       {/* SUBTAB 3: Predictions by Source */}
       {!loading && report.status !== 'NOT_RUN' && subTab === 'by-source' && (
         <div className="space-y-6">
-          {(['everydaywinningtips', 'victorspredict', 'bet360prediction'] as SourceId[]).map((sid) => {
+          {(['everydaywinningtips', 'bet360prediction'] as SourceId[]).map((sid) => {
             const label = SOURCE_OPTIONS.find((s) => s.id === sid)?.label || sid;
             const items = publishedList.filter((p) => p.sourceIds.includes(sid));
             const rawCount = rawPredictions.filter((r) => r.sourceId === sid).length;
@@ -537,6 +537,7 @@ export function DailyDashboard({
       {/* SUBTAB 4: Daily Source Audit */}
       {!loading && report.status !== 'NOT_RUN' && subTab === 'audit' && (
         <div className="space-y-4">
+          <SourceCoveragePanel dateKey={report.dateKey || status.lagosDateKey} />
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -681,8 +682,8 @@ export function DailyDashboard({
       {!loading && report.status !== 'NOT_RUN' && subTab === 'candidates' && (
         <div className="space-y-3">
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
-            Showing <strong>{filteredCandidates.length}</strong> deduplicated candidates originating from the three
-            websites, including <strong>{independentOverrideCount}</strong> independent source disagreements,{' '}
+            Showing <strong>{filteredCandidates.length}</strong> deduplicated candidates originating from the two
+            approved websites, including <strong>{independentOverrideCount}</strong> independent source disagreements,{' '}
             <strong>{report.totalRisky}</strong> high risk selections,{' '}
             <strong>{report.totalSourceOnly ?? predictions.filter((p) => p.decision === 'SOURCE_ONLY').length}</strong> source-only (unmodelled), and{' '}
             <strong>{report.totalRejected}</strong> rejected candidates (all excluded from SportyBet Desk).

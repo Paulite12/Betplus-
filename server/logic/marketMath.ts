@@ -9,8 +9,18 @@ import type {
   ConfidenceLevel,
   DecisionStatus,
   PredictionStatus,
+  SettlementSupportStatus,
   ValueClassification,
 } from '../../src/types/prediction';
+import {
+  classifySportAndCompetition,
+  type SportClassificationInput,
+  type SportClassificationResult,
+} from './sportClassification';
+import { normalizeMarketStructured } from './marketNormalization';
+import { getNext0700LagosRun, parseClockTime } from './timeWindow';
+
+export { classifySportAndCompetition, type SportClassificationInput, type SportClassificationResult };
 
 const LAGOS_TZ = 'Africa/Lagos';
 
@@ -76,13 +86,9 @@ export function formatLagosDisplayDate(dateKey: string): string {
 }
 
 export function parseTimeToMinutes(timeStr: string | null | undefined): number | null {
-  if (!timeStr) return null;
-  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})/);
-  if (!match) return null;
-  const hh = Number(match[1]);
-  const mm = Number(match[2]);
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
-  return hh * 60 + mm;
+  const parsed = parseClockTime(timeStr);
+  if (!parsed) return null;
+  return parsed.hour * 60 + parsed.minute;
 }
 
 export function isFixtureAlreadyStarted(
@@ -99,14 +105,37 @@ export function isFixtureAlreadyStarted(
   return nowMinutesLagos > startMin + graceMinutes;
 }
 
+export function hasKnownFutureKickoff(
+  fixtureDateKey: string | null | undefined,
+  startTime: string | null | undefined,
+  now: Date = new Date()
+): { valid: boolean; reason?: string } {
+  if (!fixtureDateKey || !isValidDateKey(fixtureDateKey)) {
+    return { valid: false, reason: 'Fixture dateKey is missing or invalid.' };
+  }
+  const startMin = parseTimeToMinutes(startTime);
+  if (startMin === null) {
+    return { valid: false, reason: 'Fixture kickoff time is unknown or invalid.' };
+  }
+  const nowDateKey = getLagosDateKey(now);
+  if (fixtureDateKey < nowDateKey) {
+    return { valid: false, reason: `Fixture date ${fixtureDateKey} is in the past.` };
+  }
+  if (fixtureDateKey > nowDateKey) {
+    return { valid: true };
+  }
+  const nowMinutesLagos = getLagosTimeMinutes(now);
+  if (nowMinutesLagos >= startMin) {
+    return {
+      valid: false,
+      reason: `Fixture kickoff (${startTime} WAT) is no longer in the future.`,
+    };
+  }
+  return { valid: true };
+}
+
 export function getNext7AmLagosIso(now: Date = new Date()): string {
-  const currentKey = getLagosDateKey(now);
-  const currentMin = getLagosTimeMinutes(now);
-  const [y, m, d] = currentKey.split('-').map(Number);
-  // Africa/Lagos is UTC+1 year-round (no DST)
-  const targetDayOffset = currentMin >= 7 * 60 ? 1 : 0;
-  const targetUtc = new Date(Date.UTC(y, m - 1, d + targetDayOffset, 6, 0, 0));
-  return targetUtc.toISOString();
+  return getNext0700LagosRun(now).toISOString();
 }
 
 export function normalizeTeamName(name: string): string {
@@ -160,34 +189,19 @@ export function canonicalFixtureKey(
 export function normalizeSport(
   sportHint: string | undefined,
   sectionName: string,
-  league: string
+  league: string,
+  extra?: { homeTeam?: string; awayTeam?: string; fixture?: string; rawMarket?: string; rawSelection?: string }
 ): string {
-  const combined = `${sportHint || ''} ${sectionName} ${league}`.toLowerCase();
-
-  if (/\b(table tennis|tt cup|setka cup|wtt)\b/.test(combined)) return 'Table Tennis';
-  if (/\b(field hockey|fih pro league|euro hockey league)\b/.test(combined)) return 'Field Hockey';
-  if (/\b(ice hockey|nhl|khl|shl|ahl|liiga|del)\b/.test(combined) || /\bhockey\b/.test(combined)) return 'Ice Hockey';
-  if (/\b(volleyball|cev|plusliga|superlega)\b/.test(combined)) return 'Volleyball';
-  if (/\b(handball|ehf|ihf|handball-?bundesliga)\b/.test(combined)) return 'Handball';
-  if (/\b(baseball|mlb|npb|kbo)\b/.test(combined)) return 'Baseball';
-  if (/\b(rugby|six nations|super rugby|premiership rugby|top 14|united rugby championship|\burc\b)\b/.test(combined)) return 'Rugby';
-  if (/\b(esports?|dota\s*2?|cs2|cs:go|counter[- ]strike|league of legends|\blol\b|\blck\b|\blpl\b|\blec\b|valorant|\bvct\b)\b/.test(combined)) return 'Esports';
-  if (/\b(tennis|atp|wta|itf|challenger men|challenger women|wimbledon|roland garros|us open|australian open)\b/.test(combined)) return 'Tennis';
-
-  // NCAA alone is ambiguous; do not silently classify American football as basketball.
-  if (/\bncaa\s+(?:men'?s?\s+)?basketball\b/.test(combined) || /\b(basketball|nba|euroleague|nkl|acb|wnba|ncb)\b/.test(combined)) {
-    return 'Basketball';
-  }
-  if (
-    /\bncaa\s+(?:american\s+)?football\b/.test(combined) ||
-    /\b(football|soccer|epl|premier league|championship|league one|league two|la liga|laliga|laliga\s*2|segunda division|serie a|serie b|bundesliga|2\.?\s*bundesliga|3\.?\s*liga|ligue 1|ligue 2|eredivisie|primeira liga|liga portugal|mls|major league soccer|uefa champions league|europa league|conference league|fa cup|copa del rey|copa america|world cup|afcon|africa cup of nations|jupiler|pro league|superliga|super league|super lig|division profesional|primera [abc]|primera division|liga pro|ekstraklasa|allsvenskan|eliteserien|friendly international|international friendlies|welsh cup|premiership|brasileirao|liga mx|npfl|goals|btts|double chance|correct score)\b/.test(
-      combined
-    )
-  ) {
-    return 'Football';
-  }
-
-  return 'Unknown';
+  return classifySportAndCompetition({
+    sportHint,
+    sectionName,
+    league,
+    homeTeam: extra?.homeTeam,
+    awayTeam: extra?.awayTeam,
+    fixture: extra?.fixture,
+    rawMarket: extra?.rawMarket,
+    rawSelection: extra?.rawSelection,
+  }).sport;
 }
 
 
@@ -200,298 +214,17 @@ export function isPeriodMarket(market: string, selection: string = ''): boolean 
   return PERIOD_RE.test(text) || /\bht\s*\/\s*ft\b|half\s*time/.test(text) || /^\s*(1st|2nd|3rd|4th)\s/.test(market.toLowerCase());
 }
 
-function formatPeriodLabel(text: string): string | null {
-  const f5Match = text.match(/\b(first\s*5\s*innings|f5)\b/i);
-  if (f5Match) return 'First 5 Innings';
-  const ordMatch = text.match(
-    /\b(1st|first|2nd|second|3rd|third|4th|fourth)\s*(half|quarter|period|set|map|innings?)\b/i
-  );
-  if (ordMatch) {
-    const ordLow = ordMatch[1].toLowerCase();
-    const ord =
-      ordLow === '1st' || ordLow === 'first'
-        ? '1st'
-        : ordLow === '2nd' || ordLow === 'second'
-          ? '2nd'
-          : ordLow === '3rd' || ordLow === 'third'
-            ? '3rd'
-            : '4th';
-    const unitRaw = ordMatch[2].toLowerCase();
-    const unit = unitRaw.startsWith('inning')
-      ? 'Inning'
-      : unitRaw[0].toUpperCase() + unitRaw.slice(1);
-    return `${ord} ${unit}`;
-  }
-  const numSubMatch = text.match(/\b(map|set)\s*(\d+)\b/i);
-  if (numSubMatch) {
-    const u = numSubMatch[1][0].toUpperCase() + numSubMatch[1].slice(1).toLowerCase();
-    return `${u} ${numSubMatch[2]}`;
-  }
-  return null;
-}
-
 export function normalizeMarketAndSelection(
   rawSelection: string,
   sectionName: string,
   homeTeam: string,
   awayTeam: string
 ): { market: string; normalizedSelection: string } {
-  const s = rawSelection.trim();
-  const low = s.toLowerCase();
-  const hLow = homeTeam.toLowerCase().trim();
-  const aLow = awayTeam.toLowerCase().trim();
-
-  // Period/quarter/innings/single-set/single-map markets must never fall through to full-match models or mappings.
-  const sectionLow = sectionName.toLowerCase();
-  const isFullMatchSetOrMapBetting = /\b(to win a set|win a set|set betting|to win a map|win a map|map betting)\b/i.test(
-    `${sectionLow} ${low}`
-  );
-  const periodLabel = isFullMatchSetOrMapBetting
-    ? null
-    : formatPeriodLabel(sectionLow) ?? formatPeriodLabel(low);
-  if (periodLabel) {
-    const periodOu = low.match(/\b(over|under)\s*(\d+(?:\.\d+)?)(?:\s*(sets?|maps?|runs?|games?|points?|goals?))?/i);
-    if (periodOu) {
-      const side = periodOu[1][0].toUpperCase() + periodOu[1].slice(1).toLowerCase();
-      const line = periodOu[2];
-      const uRaw = (periodOu[3] || '').toLowerCase();
-      const unit = uRaw.startsWith('run') || /run|inning|f5/i.test(`${sectionLow} ${low}`)
-        ? 'Runs'
-        : uRaw.startsWith('point') || /point|quarter|basketball/i.test(`${sectionLow} ${low}`)
-          ? 'Points'
-          : uRaw.startsWith('game')
-            ? 'Games'
-            : 'Goals';
-      return {
-        market: `${periodLabel} ${side} ${line} ${unit}`,
-        normalizedSelection: `${side} ${line} ${unit}`,
-      };
-    }
-    if (/1x2|result|winner|match odds/i.test(`${sectionLow} ${low}`)) {
-      return { market: `${periodLabel} 1X2`, normalizedSelection: s };
-    }
-    return { market: `${periodLabel} Market`, normalizedSelection: s };
-  }
-
-  // Correct Score e.g. "2-1", "2:1", "Correct Score (1-3)", "Correct Score 2-0"
-  const exactScoreMatch = s.match(/^\s*(?:correct\s*score\s*)?\(?\s*(\d{1,2})\s*[-:]\s*(\d{1,2})\s*\)?\s*$/i);
-  const embeddedScoreMatch =
-    low.includes('correct score') || sectionLow.includes('correct score')
-      ? s.match(/(\d{1,2})\s*[-:]\s*(\d{1,2})/)
-      : null;
-  const csMatch = exactScoreMatch ?? embeddedScoreMatch;
-  if (csMatch) {
-    return {
-      market: 'Correct Score',
-      normalizedSelection: `${csMatch[1]}-${csMatch[2]}`,
-    };
-  }
-
-  // Combo: Home/Away + Over/Under
-  if ((low.includes('and over') || low.includes('& over') || low.includes('and under'))) {
-    const line = low.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-    if (line) {
-      const ou = `${line[1][0].toUpperCase()}${line[1].slice(1).toLowerCase()} ${line[2]}`;
-      const stripLine = low.replace(/(over|under)\s*\d+(?:\.\d+)?/gi, ' ');
-      if (aLow && low.includes(aLow)) {
-        return { market: 'Result & Total Goals', normalizedSelection: `${awayTeam} Win & ${ou}` };
-      }
-      if (hLow && low.includes(hLow)) {
-        return { market: 'Result & Total Goals', normalizedSelection: `${homeTeam} Win & ${ou}` };
-      }
-      if (/\b1\b/.test(stripLine) || stripLine.includes('home')) {
-        return { market: 'Result & Total Goals', normalizedSelection: `${homeTeam} Win & ${ou}` };
-      }
-      if (/\b2\b/.test(stripLine) || stripLine.includes('away')) {
-        return { market: 'Result & Total Goals', normalizedSelection: `${awayTeam} Win & ${ou}` };
-      }
-    }
-  }
-
-  // Handicap / Spread / Run Line / Puck Line e.g. "Mazeikiai +13.5 Handicap" or "Home -1.5"
-  const hcapMatch = s.match(/([+-]\d+(?:\.\d+)?)\s*(?:handicap|ah|spread|run\s*line|puck\s*line|sets?|maps?)?/i);
-  if (
-    /\b(handicap|run\s*line|puck\s*line)\b/i.test(low) ||
-    (hcapMatch && (low.includes('+') || low.includes('-')) && !low.includes('over') && !low.includes('under'))
-  ) {
-    const val = hcapMatch?.[1] ?? '';
-    if (low.includes(aLow) || low.includes('away')) {
-      return { market: 'Handicap', normalizedSelection: `${awayTeam} ${val}`.trim() };
-    }
-    if (low.includes(hLow) || low.includes('home')) {
-      return { market: 'Handicap', normalizedSelection: `${homeTeam} ${val}`.trim() };
-    }
-    return { market: 'Handicap', normalizedSelection: s };
-  }
-
-  // Team Over/Under e.g. "Burgan to Score Over 1.5 Goals"
-  const teamOverMatch = low.match(/(?:to score|team)\s*(over|under)\s*(\d+(?:\.\d+)?)/i);
-  if (teamOverMatch) {
-    const ou = `${teamOverMatch[1][0].toUpperCase()}${teamOverMatch[1].slice(1)} ${teamOverMatch[2]}`;
-    if (low.includes(aLow)) {
-      return { market: 'Team Total', normalizedSelection: `${awayTeam} ${ou}` };
-    }
-    return { market: 'Team Total', normalizedSelection: `${homeTeam} ${ou}` };
-  }
-
-  // Both Teams to Score
-  if (
-    low === 'gg' ||
-    low === 'btts' ||
-    low === 'btts yes' ||
-    low === 'both teams to score' ||
-    low.includes('both teams to score - yes') ||
-    low.includes('yes (gg)')
-  ) {
-    return { market: 'Both Teams To Score', normalizedSelection: 'BTTS Yes (GG)' };
-  }
-  if (low === 'ng' || low === 'btts no' || low.includes('no goal') || low.includes('both teams to score - no')) {
-    return { market: 'Both Teams To Score', normalizedSelection: 'BTTS No (NG)' };
-  }
-
-  // Period / Prop markets that must NOT be misclassified as Full-Time Match Winner
-  if (low.includes('win either half')) {
-    return { market: 'Win Either Half', normalizedSelection: s };
-  }
-  if (low.includes('win both halves')) {
-    return { market: 'Win Both Halves', normalizedSelection: s };
-  }
-  if (low.includes('win to nil')) {
-    return { market: 'Win to Nil', normalizedSelection: s };
-  }
-  if (low.includes('clean sheet')) {
-    return { market: 'Clean Sheet', normalizedSelection: s };
-  }
-  if (/\b(win a set|win 1st set|win 2nd set|1st set|2nd set|set betting)\b/i.test(low)) {
-    return { market: 'Set Betting', normalizedSelection: s };
-  }
-  if (/\b(win a map|win 1 map|win 1st map|map betting)\b/i.test(low)) {
-    return { market: 'Map Betting', normalizedSelection: s };
-  }
-  if (low.includes('draw no bet') || /\bdnb\b/i.test(low)) {
-    if (aLow && low.includes(aLow)) {
-      return { market: 'Draw No Bet', normalizedSelection: `${awayTeam} DNB` };
-    }
-    if (hLow && low.includes(hLow)) {
-      return { market: 'Draw No Bet', normalizedSelection: `${homeTeam} DNB` };
-    }
-    return { market: 'Draw No Bet', normalizedSelection: s };
-  }
-  if (/\b(1st half|first half|2nd half|second half|half time|ht\/ft)\b/i.test(low)) {
-    return { market: 'Half Time Market', normalizedSelection: s };
-  }
-
-  // Double Chance (supports codes, generic phrases, and exact team names e.g. "Lyon or Marseille")
-  if (low === '1x' || low === 'home or draw' || (hLow && low === `${hLow} or draw`) || low === '1 or x') {
-    return { market: 'Double Chance', normalizedSelection: `1X (${homeTeam} or Draw)` };
-  }
-  if (low === 'x2' || low === '2x' || low === 'away or draw' || (aLow && low === `${aLow} or draw`) || low === 'draw or away') {
-    return { market: 'Double Chance', normalizedSelection: `X2 (Draw or ${awayTeam})` };
-  }
-  if (
-    low === '12' ||
-    low === 'home or away' ||
-    low === '1 or 2' ||
-    (hLow && aLow && (low === `${hLow} or ${aLow}` || low === `${aLow} or ${hLow}`))
-  ) {
-    return { market: 'Double Chance', normalizedSelection: `12 (${homeTeam} or ${awayTeam})` };
-  }
-  if (low.includes(' or ') && !low.includes('over') && !low.includes('under')) {
-    const parts = low.split(/\s+or\s+/).map((p) => p.trim()).filter(Boolean);
-    if (parts.length === 2) {
-      const [p1, p2] = parts;
-      if (p1 === 'draw' || p2 === 'draw') {
-        const teamPart = p1 === 'draw' ? p2 : p1;
-        const simH = teamSimilarity(teamPart, homeTeam);
-        const simA = teamSimilarity(teamPart, awayTeam);
-        if (simH >= TEAM_MATCH_THRESHOLD && simH > simA) {
-          return { market: 'Double Chance', normalizedSelection: `1X (${homeTeam} or Draw)` };
-        }
-        if (simA >= TEAM_MATCH_THRESHOLD && simA > simH) {
-          return { market: 'Double Chance', normalizedSelection: `X2 (Draw or ${awayTeam})` };
-        }
-      } else {
-        const directMatch =
-          teamSimilarity(p1, homeTeam) >= TEAM_MATCH_THRESHOLD &&
-          teamSimilarity(p2, awayTeam) >= TEAM_MATCH_THRESHOLD;
-        const swappedMatch =
-          teamSimilarity(p1, awayTeam) >= TEAM_MATCH_THRESHOLD &&
-          teamSimilarity(p2, homeTeam) >= TEAM_MATCH_THRESHOLD;
-        if (directMatch || swappedMatch) {
-          return { market: 'Double Chance', normalizedSelection: `12 (${homeTeam} or ${awayTeam})` };
-        }
-      }
-    }
-  }
-
-  // Over / Under Totals (preserve Sets, Maps, Runs, Games, Points, or Goals unit)
-  const ouMatch = low.match(/\b(over|under)\s*(\d+(?:\.\d+)?)(?:\s*(sets?|maps?|runs?|games?|points?|goals?))?\b/);
-  if (ouMatch) {
-    const side = ouMatch[1] === 'over' ? 'Over' : 'Under';
-    const line = ouMatch[2];
-    const unitRaw = (ouMatch[3] || '').toLowerCase();
-    const unit = unitRaw.startsWith('set')
-      ? 'Sets'
-      : unitRaw.startsWith('map')
-        ? 'Maps'
-        : unitRaw.startsWith('run')
-          ? 'Runs'
-          : unitRaw.startsWith('game')
-            ? 'Games'
-            : unitRaw.startsWith('point') || low.includes('point')
-              ? 'Points'
-              : unitRaw.startsWith('goal')
-                ? 'Goals'
-                : /\b(basketball|nba|wnba|ncaa|rugby)\b/.test(sectionLow)
-                  ? 'Points'
-                  : /\b(baseball|mlb)\b/.test(sectionLow)
-                    ? 'Runs'
-                    : 'Goals';
-    return {
-      market: `${side} ${line} ${unit}`,
-      normalizedSelection: `${side} ${line} ${unit}`,
-    };
-  }
-
-  // Draw
-  if (low === 'x' || low === 'draw' || low === 'tie') {
-    return { market: 'Match Result (1X2)', normalizedSelection: 'Draw (X)' };
-  }
-
-  // Home / Away Win
-  if (
-    low === '1' ||
-    low === 'home' ||
-    low === 'home win' ||
-    low === `${hLow} to win` ||
-    low === `${hLow} win` ||
-    (hLow && low === hLow)
-  ) {
-    return { market: 'Match Winner', normalizedSelection: `${homeTeam} Win (1)` };
-  }
-
-  if (
-    low === '2' ||
-    low === 'away' ||
-    low === 'away win' ||
-    low === `${aLow} to win` ||
-    low === `${aLow} win` ||
-    (aLow && low === aLow)
-  ) {
-    return { market: 'Match Winner', normalizedSelection: `${awayTeam} Win (2)` };
-  }
-
-  // Generic Team Win matching
-  if (low.includes('to win')) {
-    return { market: 'Match Winner', normalizedSelection: s };
-  }
-
-  const cleanFallback = sectionName
-    .replace(/^\/+|\/+$/g, '')
-    .replace(/[-_]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return { market: cleanFallback || 'General Market', normalizedSelection: s };
+  const res = normalizeMarketStructured(rawSelection, sectionName, homeTeam, awayTeam);
+  return {
+    market: res.market,
+    normalizedSelection: res.normalizedSelection,
+  };
 }
 
 export function calculateImpliedProbability(decimalOdds: number | null): number | null {
@@ -531,9 +264,17 @@ export function classifyValue(
   return 'LOW_VALUE';
 }
 
+export type NormalizedConfidenceTier =
+  | 'VERY STRONG'
+  | 'STRONG'
+  | 'MODERATE'
+  | 'HIGH RISK'
+  | 'SOURCE ONLY'
+  | 'REJECTED';
+
 export function normalizeConfidenceTier(
   conf: ConfidenceLevel
-): 'VERY STRONG' | 'STRONG' | 'MODERATE' | 'HIGH RISK' | 'SOURCE ONLY' | 'REJECTED' {
+): NormalizedConfidenceTier {
   switch (conf) {
     case 'VERY STRONG':
     case 'VERY HIGH CONFIDENCE':
@@ -554,6 +295,39 @@ export function normalizeConfidenceTier(
     default:
       return 'REJECTED';
   }
+}
+
+export function recalculateConfidenceTierFromProbability(
+  estimatedProbability: number
+): 'VERY STRONG' | 'STRONG' | 'MODERATE' | 'HIGH RISK' | 'REJECTED' | null {
+  if (
+    !Number.isFinite(estimatedProbability) ||
+    estimatedProbability < 0.05 ||
+    estimatedProbability > 0.95
+  ) {
+    return null;
+  }
+  if (estimatedProbability >= 0.78) return 'VERY STRONG';
+  if (estimatedProbability >= 0.66) return 'STRONG';
+  if (estimatedProbability >= 0.56) return 'MODERATE';
+  if (estimatedProbability >= 0.44) return 'HIGH RISK';
+  return 'REJECTED';
+}
+
+const TIER_RANK: Record<NormalizedConfidenceTier, number> = {
+  'REJECTED': 0,
+  'SOURCE ONLY': 1,
+  'HIGH RISK': 2,
+  'MODERATE': 3,
+  'STRONG': 4,
+  'VERY STRONG': 5,
+};
+
+export function minNormalizedConfidenceTier(
+  a: NormalizedConfidenceTier,
+  b: NormalizedConfidenceTier
+): NormalizedConfidenceTier {
+  return TIER_RANK[a] <= TIER_RANK[b] ? a : b;
 }
 
 export function classifyConfidenceAndDecision(params: {
@@ -644,14 +418,137 @@ export function classifyConfidenceAndDecision(params: {
   return { confidence: 'HIGH RISK', decision: 'RISKY' };
 }
 
-export type ScoreUnit = 'goals' | 'points' | 'sets' | 'games';
+export type ScoreUnit = 'goals' | 'points' | 'runs' | 'sets' | 'games' | 'maps';
 export type ScoreScope = 'REGULATION' | 'FINAL_INCL_OVERTIME';
 
 // Sports whose standard main markets are settled on regulation time only (extra time / overtime /
-// shoot-outs are excluded). For these, a score that includes overtime cannot settle a normal market.
-const REGULATION_TIME_SPORTS = new Set(['football', 'ice hockey', 'handball', 'field hockey', 'futsal']);
-// Sports scored in sets / games rather than goals / points.
-const SET_SCORED_SPORTS = new Set(['tennis', 'table tennis', 'volleyball', 'badminton']);
+// shoot-outs are excluded). For these, a score that includes overtime cannot settle a regulation market.
+const REGULATION_TIME_SPORTS = new Set(['football', 'ice hockey', 'handball', 'field hockey', 'futsal', 'rugby']);
+// Sports scored in sets / games / maps rather than goals / points.
+const SET_SCORED_SPORTS = new Set(['tennis', 'table tennis', 'volleyball', 'badminton', 'esports']);
+
+export function auditMarketSettlementSupport(
+  sport: string,
+  market: string,
+  selection: string = ''
+): { status: SettlementSupportStatus; reason: string } {
+  const sLow = sport.trim().toLowerCase();
+  const mLow = market.trim().toLowerCase();
+
+  if (isPeriodMarket(market, selection)) {
+    return {
+      status: 'UNCONFIRMED',
+      reason: `Period/half/quarter/set-specific market "${market}" lacks automated period-level feed settlement.`,
+    };
+  }
+
+  if (/[+-]\d+(?:\.0|\.25|\.75)\b/.test(selection) || (mLow.includes('handicap') && /\b[+-]\d+\b/.test(selection) && !/\.\d/.test(selection))) {
+    return {
+      status: 'UNCONFIRMED',
+      reason: 'Whole-number or quarter-line handicap conventions vary by bookmaker and are not auto-settled.',
+    };
+  }
+
+  if (sLow === 'football') {
+    if (
+      mLow === 'correct score' ||
+      mLow === 'match winner' ||
+      mLow === 'match result (1x2)' ||
+      mLow === 'double chance' ||
+      mLow === 'draw no bet' ||
+      mLow === 'both teams to score' ||
+      mLow === 'handicap' ||
+      mLow === 'team total' ||
+      /^(over|under)\s+\d+(?:\.5)\s+goals$/i.test(mLow)
+    ) {
+      return {
+        status: 'SUPPORTED',
+        reason: 'Full-time 90-minute football score settlement verified via Football-Data / API-Sports / ESPN.',
+      };
+    }
+    return { status: 'UNCONFIRMED', reason: `Football market "${market}" lacks automated score verification.` };
+  }
+
+  if (sLow === 'basketball') {
+    if (
+      mLow === 'match winner' ||
+      mLow === 'match winner (incl. ot)' ||
+      mLow === 'handicap' ||
+      mLow === 'team total' ||
+      /^(over|under)\s+\d+(?:\.5)\s+points$/i.test(mLow)
+    ) {
+      return {
+        status: 'SUPPORTED',
+        reason: 'Final basketball score (incl. OT) supported via ESPN / API-Sports for covered leagues.',
+      };
+    }
+    return { status: 'UNCONFIRMED', reason: `Basketball market "${market}" lacks full automated settlement.` };
+  }
+
+  if (sLow === 'ice hockey') {
+    if (mLow === 'match winner (incl. ot)' || mLow === 'moneyline') {
+      return {
+        status: 'PARTIAL',
+        reason: 'OT/shootout-inclusive Ice Hockey Moneyline depends on providers clearly tagging regulation vs OT/SO scope.',
+      };
+    }
+    if (mLow === 'match winner') {
+      return {
+        status: 'PARTIAL',
+        reason: 'Ambiguous "Match Winner" (2-way ML vs regulation) stays UNCONFIRMED if game went to OT/SO without explicit scope.',
+      };
+    }
+    if (
+      mLow === 'match result (1x2)' ||
+      mLow === 'double chance' ||
+      mLow === 'draw no bet' ||
+      mLow === 'handicap' ||
+      mLow === 'team total' ||
+      /^(over|under)\s+\d+(?:\.5)\s+goals$/i.test(mLow)
+    ) {
+      return {
+        status: 'PARTIAL',
+        reason: 'Regulation 60-minute score required; if a game goes to OT/SO and feed only exposes final incl. OT, settlement stays UNCONFIRMED.',
+      };
+    }
+    return { status: 'UNCONFIRMED', reason: `Ice Hockey market "${market}" lacks settlement support.` };
+  }
+
+  if (sLow === 'tennis' || sLow === 'table tennis' || sLow === 'volleyball') {
+    if (mLow === 'match winner' || mLow === 'set betting' || /^(over|under)\s+\d+(?:\.5)\s+sets$/i.test(mLow) || mLow === 'handicap') {
+      return {
+        status: 'PARTIAL',
+        reason: `${sport} set-score settlement supported when unambiguous; retirements, walkovers, and game/point totals remain UNCONFIRMED without granular logs.`,
+      };
+    }
+    return {
+      status: 'UNCONFIRMED',
+      reason: `${sport} market "${market}" requires point-by-point or game-level score feeds not reliably available.`,
+    };
+  }
+
+  if (sLow === 'baseball') {
+    if (mLow === 'match winner' || mLow === 'handicap' || mLow === 'team total' || /^(over|under)\s+\d+(?:\.5)\s+(runs|goals)$/i.test(mLow)) {
+      return {
+        status: 'PARTIAL',
+        reason: 'MLB run scores supported (extra innings included); same-day doubleheaders with ambiguous timestamps stay UNCONFIRMED.',
+      };
+    }
+    return { status: 'UNCONFIRMED', reason: `Baseball market "${market}" lacks settlement support.` };
+  }
+
+  if (sLow === 'handball' || sLow === 'rugby' || sLow === 'field hockey' || sLow === 'esports') {
+    return {
+      status: 'PARTIAL',
+      reason: `${sport} lacks consistently verified free final-score feeds across all competitions; ambiguous feeds stay UNCONFIRMED.`,
+    };
+  }
+
+  return {
+    status: 'UNCONFIRMED',
+    reason: `No verified automated settlement pipeline exists for ${sport} (${market}).`,
+  };
+}
 
 function stripMarketSelectionNoise(sel: string): string {
   return sel
@@ -705,10 +602,11 @@ export function resolveSelectionSide(sel: string, homeTeam: string, awayTeam: st
 
 /**
  * Settles one market from a verified score. It never guesses:
- *  - retired / postponed / abandoned fixtures are not assigned an outcome;
+ *  - retired / walkover / postponed / abandoned fixtures are not guessed;
  *  - period (half / period / quarter) markets need period scores and stay UNCONFIRMED;
- *  - set/game-scored sports only settle markets that match the supplied score unit;
- *  - regulation-time sports refuse scores that include extra time / overtime / penalties;
+ *  - set/game/map/runs-scored sports only settle markets that match the supplied score unit;
+ *  - regulation-time sports refuse scores that include extra time / overtime / shootout
+ *    (except explicitly OT-inclusive markets like Basketball or explicit Ice Hockey OT Moneyline);
  *  - ambiguous handicap conventions (whole or quarter lines) stay UNCONFIRMED.
  */
 export function settlePredictionMarket(params: {
@@ -718,7 +616,7 @@ export function settlePredictionMarket(params: {
   awayTeam: string;
   homeScore: number | null;
   awayScore: number | null;
-  eventState?: 'FINISHED' | 'POSTPONED' | 'ABANDONED' | 'CANCELLED' | 'RETIRED' | 'UNCONFIRMED';
+  eventState?: 'FINISHED' | 'POSTPONED' | 'ABANDONED' | 'CANCELLED' | 'RETIRED' | 'WALKOVER' | 'UNCONFIRMED';
   sport?: string;
   scoreUnit?: ScoreUnit;
   scoreScope?: ScoreScope;
@@ -742,6 +640,12 @@ export function settlePredictionMarket(params: {
       notes: 'Retirement recorded. Settlement depends on the bookmaker retirement rules, so no outcome is assumed.',
     };
   }
+  if (eventState === 'WALKOVER') {
+    return {
+      status: 'RESULT UNCONFIRMED',
+      notes: 'Walkover recorded. Bookmaker walkover settlement rules vary (void vs advance), so no outcome is assumed.',
+    };
+  }
   if (
     eventState === 'UNCONFIRMED' ||
     homeScore === null ||
@@ -752,7 +656,16 @@ export function settlePredictionMarket(params: {
     return { status: 'RESULT UNCONFIRMED', notes: 'Verified final score could not be confirmed.' };
   }
 
-  const unit: ScoreUnit = params.scoreUnit ?? (SET_SCORED_SPORTS.has(sport) ? 'sets' : sport === 'basketball' ? 'points' : 'goals');
+  const defaultUnit: ScoreUnit = SET_SCORED_SPORTS.has(sport)
+    ? sport === 'esports'
+      ? 'maps'
+      : 'sets'
+    : sport === 'basketball' || sport === 'rugby' || sport === 'american football'
+      ? 'points'
+      : sport === 'baseball'
+        ? 'runs'
+        : 'goals';
+  const unit: ScoreUnit = params.scoreUnit ?? defaultUnit;
   const sel = selection.toLowerCase();
   const mkt = market.toLowerCase();
   const hLow = homeTeam.toLowerCase().trim();
@@ -764,24 +677,68 @@ export function settlePredictionMarket(params: {
     return unconfirmed(`Period market "${market}: ${selection}" requires half/period score verification that is not available.`);
   }
 
-  // Regulation-time sports: an extra-time / overtime inclusive score must not settle standard markets.
-  if (REGULATION_TIME_SPORTS.has(sport) && params.wentToOvertime && params.scoreScope !== 'REGULATION') {
-    return unconfirmed('Match went beyond regulation time and only an overtime-inclusive score is available; regulation-time markets are not settled from it.');
+  // Regulation-time sports vs explicitly OT-inclusive markets
+  const isExplicitHockeyOtWinner =
+    sport === 'ice hockey' &&
+    (mkt.includes('incl. ot') || mkt.includes('moneyline') || mkt.includes('including overtime'));
+  if (
+    REGULATION_TIME_SPORTS.has(sport) &&
+    params.wentToOvertime &&
+    params.scoreScope !== 'REGULATION' &&
+    !isExplicitHockeyOtWinner
+  ) {
+    return unconfirmed(
+      'Match went beyond regulation time and only an overtime-inclusive score is available; regulation-time markets are not settled from it.'
+    );
+  }
+  if (isExplicitHockeyOtWinner && params.wentToOvertime && params.scoreScope === 'REGULATION') {
+    return unconfirmed(
+      'OT-inclusive Ice Hockey Moneyline cannot be settled from regulation-only score when the match went to overtime/shootout.'
+    );
   }
 
   const total = homeScore + awayScore;
   const isWinnerMarket =
-    mkt === 'match winner' || mkt === 'match result (1x2)' || mkt === 'double chance' || mkt === 'draw no bet';
+    mkt === 'match winner' ||
+    mkt === 'match winner (incl. ot)' ||
+    mkt === 'match result (1x2)' ||
+    mkt === 'double chance' ||
+    mkt === 'draw no bet';
 
-  // Set/game-scored sports: the supplied unit must match what the market measures.
-  if (unit === 'sets') {
-    if (!(mkt === 'match winner')) {
-      return unconfirmed(`Provider supplied set scores (${homeScore}-${awayScore}); market "${market}" needs games/points totals, so it is not settled from sets.`);
+  // Set/game/map-scored sports: the supplied unit must match what the market measures.
+  if (unit === 'sets' || unit === 'maps') {
+    const unitNoun = unit === 'maps' ? 'maps' : 'sets';
+    const isSetWinnerOrSetMarket =
+      mkt === 'match winner' ||
+      mkt === 'set betting' ||
+      mkt === 'map betting' ||
+      mkt === 'handicap' ||
+      new RegExp(`^(over|under)\\s+\\d+(?:\\.\\d+)?\\s+${unitNoun}$`, 'i').test(mkt);
+    if (!isSetWinnerOrSetMarket || /\b(games|points)\b/i.test(mkt)) {
+      return unconfirmed(
+        `Provider supplied ${unitNoun} scores (${homeScore}-${awayScore}); market "${market}" needs games/points totals, so it is not settled from ${unitNoun}.`
+      );
+    }
+    if (mkt === 'set betting' || mkt === 'map betting') {
+      const exactSetMatch = sel.match(/(\d+)\s*[-:]\s*(\d+)/);
+      if (exactSetMatch) {
+        const expH = Number(exactSetMatch[1]);
+        const expA = Number(exactSetMatch[2]);
+        return {
+          status: homeScore === expH && awayScore === expA ? 'WON' : 'LOST',
+          notes: `Final ${unitNoun} score ${homeScore}-${awayScore} vs predicted ${expH}-${expA}.`,
+        };
+      }
+      return unconfirmed(`Set/Map betting "${selection}" requires exact set-score match.`);
     }
   } else if (unit === 'games') {
-    if (isWinnerMarket) {
-      return unconfirmed(`Provider supplied game totals (${homeScore}-${awayScore}); the match winner is decided by sets and is not inferred from games.`);
+    if (isWinnerMarket || mkt === 'set betting' || mkt.includes('sets')) {
+      return unconfirmed(
+        `Provider supplied game totals (${homeScore}-${awayScore}); match/set outcomes are decided by sets and cannot be inferred from games.`
+      );
     }
+  } else if (sport === 'baseball' && unit !== 'runs' && unit !== 'points') {
+    return unconfirmed(`Baseball market requires runs score unit; received incompatible unit "${unit}".`);
   }
 
   // 1. Correct Score
@@ -915,7 +872,16 @@ export function settlePredictionMarket(params: {
   }
 
   // 9. Match Winner / 1X2
-  if (mkt === 'match winner' || mkt === 'match result (1x2)' || sel === 'home win' || sel === 'away win' || sel === '1' || sel === '2' || /\((1|2)\)/.test(sel)) {
+  if (
+    mkt === 'match winner' ||
+    mkt === 'match winner (incl. ot)' ||
+    mkt === 'match result (1x2)' ||
+    sel === 'home win' ||
+    sel === 'away win' ||
+    sel === '1' ||
+    sel === '2' ||
+    /\((1|2)\)/.test(sel)
+  ) {
     const side = resolveSelectionSide(sel, hLow, aLow);
     if (side === 'home') {
       return { status: homeScore > awayScore ? 'WON' : 'LOST', notes: `Final score ${homeScore}-${awayScore} settled for ${homeTeam} Win.` };

@@ -1,12 +1,18 @@
 import type {
   AnalyzedPrediction,
   BookingCodeStatus,
+  BoundSelectionApproval,
+  CandidateEvaluationRecord,
   DailyReport,
+  MarketRegistryRow,
+  ModelValidationRegistryRow,
   ModelVersionInfo,
+  OddsSnapshotRecord,
   PerformanceBreakdownRow,
   PerformanceSummary,
   PredictionStatus,
   RawPrediction,
+  RejectedAlternativeRecord,
   ResultVerificationLog,
   ScanDiagnosticsReport,
   ScanLogEntry,
@@ -21,22 +27,35 @@ import type {
   SportyBetSlip,
   SportyBetSlipSelection,
   SportyBetVerificationRecord,
+  Stage4RiskProfile,
+  Stage4TargetTier,
+  Stage4Ticket,
+  Stage4TicketLeg,
 } from '../src/types/prediction';
 import {
   formatLagosDisplayDate,
   getLagosDateKey,
   getLagosTimeMinutes,
   isFixtureAlreadyStarted,
-  normalizeConfidenceTier,
 } from './logic/marketMath';
-import { SPORTYBET_CATEGORY_META, settleSlipFromPredictions } from './sportybet/slipBuilder';
+import { computePerformanceSummary } from './logic/performanceAnalytics';
+import {
+  SPORTYBET_CATEGORY_META,
+  normalizeCodeOutcomeStatus,
+  settleSlipFromPredictions,
+} from './sportybet/slipBuilder';
 import { isFinalPredictionStatus } from './engine/resultStatus';
 import { buildScanDiagnostics } from './engine/scanDiagnostics';
 import { ensureDurableJobsSchema } from './jobs/jobQueue';
+import { ensureStage3SchemaAndSeed } from './migrations/stage3Collection';
+import {
+  ACTIVE_POLICY_VERSION,
+  ensureStage4SchemaAndMigrate,
+} from './migrations/stage4BetBuilder';
 
 import { isPostgresConfigured, postgresDb as db } from './postgresDb';
-
-export const ACTIVE_MODEL_VERSION = 'v2.4.0-durable-multi-sport';
+import { ACTIVE_MODEL_VERSION } from './modelVersion';
+export { ACTIVE_MODEL_VERSION, ACTIVE_POLICY_VERSION };
 
 let dbInitPromise: Promise<void> | null = null;
 
@@ -45,6 +64,11 @@ export async function initDatabase(): Promise<void> {
   if (dbInitPromise) return dbInitPromise;
   dbInitPromise = (async () => {
     await ensureDurableJobsSchema();
+    await ensureStage3SchemaAndSeed();
+    await db.exec(
+      `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS model_evaluation_json TEXT`
+    ).catch(() => undefined);
+    await ensureStage4SchemaAndMigrate();
     const seedModelStmt = db.prepare(`
       INSERT OR IGNORE INTO model_versions (version, created_at, description, calibration_notes, parameters_json)
       VALUES (?, ?, ?, ?, ?)
@@ -167,6 +191,27 @@ export async function getLastSuccessfulScanTime(): Promise<string | null> {
   return row?.finished_at ?? null;
 }
 
+async function execChunkedInsert(
+  prefixSql: string,
+  rows: unknown[][],
+  suffixSql = ''
+): Promise<void> {
+  if (rows.length === 0) return;
+  const colCount = rows[0].length;
+  const chunkSize = Math.max(1, Math.min(200, Math.floor(60_000 / Math.max(1, colCount))));
+  const rowPlaceholder = `(${new Array(colCount).fill('?').join(', ')})`;
+
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const valuesSql = new Array(chunk.length).fill(rowPlaceholder).join(', ');
+    const flatParams: unknown[] = [];
+    for (const row of chunk) {
+      flatParams.push(...row);
+    }
+    await db.prepare(`${prefixSql} VALUES ${valuesSql} ${suffixSql}`).run(...flatParams);
+  }
+}
+
 export async function saveDailySnapshot(params: {
   report: DailyReport;
   rawPredictions: RawPrediction[];
@@ -218,82 +263,80 @@ export async function saveDailySnapshot(params: {
       JSON.stringify(report.regressionAlerts ?? [])
     );
 
-    const insertRaw = db.prepare(
-      `INSERT OR IGNORE INTO raw_predictions (
+    // Batch upsert raw_predictions (deduplicated by id to keep Postgres conflict statements deterministic)
+    const rawMap = new Map<string, RawPrediction>();
+    for (const raw of rawPredictions) {
+      if (!rawMap.has(raw.id)) rawMap.set(raw.id, raw);
+    }
+    const rawRows = Array.from(rawMap.values()).map((raw) => [
+      raw.id,
+      raw.dateKey,
+      raw.sourceId,
+      raw.sourceName,
+      raw.sectionUrl,
+      raw.sectionName,
+      raw.sport,
+      raw.competition,
+      raw.fixture,
+      raw.homeTeam,
+      raw.awayTeam,
+      raw.startTime,
+      raw.market,
+      raw.selection,
+      raw.odds,
+      raw.sourceConfidence,
+      raw.sourceWinProb,
+      JSON.stringify(raw.extraContext ?? {}),
+      raw.collectedAt,
+      raw.isDuplicate ? 1 : 0,
+      raw.duplicateOfId,
+    ]);
+    await execChunkedInsert(
+      `INSERT INTO raw_predictions (
         id, date_key, source_id, source_name, section_url, section_name,
         sport, competition, fixture, home_team, away_team, start_time,
         market, selection, odds, source_confidence, source_win_prob,
         extra_context_json, collected_at, is_duplicate, duplicate_of_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )`,
+      rawRows,
+      `ON CONFLICT(id) DO NOTHING`
     );
 
-    for (const raw of rawPredictions) {
-      await insertRaw.run(
-        raw.id,
-        raw.dateKey,
-        raw.sourceId,
-        raw.sourceName,
-        raw.sectionUrl,
-        raw.sectionName,
-        raw.sport,
-        raw.competition,
-        raw.fixture,
-        raw.homeTeam,
-        raw.awayTeam,
-        raw.startTime,
-        raw.market,
-        raw.selection,
-        raw.odds,
-        raw.sourceConfidence,
-        raw.sourceWinProb,
-        JSON.stringify(raw.extraContext ?? {}),
-        raw.collectedAt,
-        raw.isDuplicate ? 1 : 0,
-        raw.duplicateOfId
-      );
+    // Immutable history: load all existing predictions for this date in one query, then batch revisions & inserts.
+    const existingAll = (await db
+      .prepare(
+        `SELECT id, fixture_key, market, our_selection, model_version, status, start_time, revision
+         FROM analyzed_predictions
+         WHERE date_key = ?
+         ORDER BY revision DESC`
+      )
+      .all(report.dateKey)) as Array<{
+      id: string;
+      fixture_key: string;
+      market: string;
+      our_selection: string;
+      model_version: string;
+      status: string;
+      start_time: string;
+      revision: number;
+    }>;
+
+    const existingByKey = new Map<string, typeof existingAll>();
+    for (const row of existingAll) {
+      const key = `${row.fixture_key}::${row.market}::${row.our_selection}`;
+      const list = existingByKey.get(key) ?? [];
+      list.push(row);
+      existingByKey.set(key, list);
     }
-
-    // Immutable history: never overwrite existing predictions.
-    // New model versions create separate pre-kickoff revisions while keeping originals intact.
-    const findExistingStmt = db.prepare(
-      `SELECT id, model_version, status, start_time, revision FROM analyzed_predictions
-       WHERE date_key = ? AND fixture_key = ? AND market = ? AND our_selection = ?
-       ORDER BY revision DESC`
-    );
-    const markNonLatestStmt = db.prepare(
-      `UPDATE analyzed_predictions SET is_latest_revision = 0
-       WHERE date_key = ? AND fixture_key = ? AND market = ? AND our_selection = ?`
-    );
-    const insertAnalyzed = db.prepare(
-      `INSERT INTO analyzed_predictions (
-        id, date_key, fixture_key, sport, competition, fixture,
-        home_team, away_team, start_time, market, our_selection,
-        source_ids_json, source_names_json, source_attributions_json,
-        odds, implied_probability, estimated_probability, expected_value,
-        value_classification, confidence, decision, decision_reason,
-        supporting_evidence_json, risk_factors_json, analytical_explanation, main_risk_warning,
-        status, actual_score, settled_at, settlement_notes, model_version, created_at,
-        source_agreement, methodology, alternative_markets_json, external_signals_json,
-        revision, is_latest_revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
 
     const nowDateKey = getLagosDateKey();
     const nowMinutesLagos = getLagosTimeMinutes();
+    const idsToDemote: string[] = [];
+    const analyzedInsertMap = new Map<string, unknown[]>();
 
     for (const pred of analyzedPredictions) {
-      const existingRows = await findExistingStmt.all(
-        pred.dateKey,
-        pred.fixtureKey,
-        pred.market,
-        pred.ourSelection
-      ) as Array<{
-        id: string;
-        model_version: string;
-        status: string;
-        start_time: string;
-        revision: number;
-      }>;
+      const lookupKey = `${pred.fixtureKey}::${pred.market}::${pred.ourSelection}`;
+      const existingRows = existingByKey.get(lookupKey) ?? [];
 
       let targetId = pred.id;
       let targetRevision = 1;
@@ -313,10 +356,13 @@ export async function saveDailySnapshot(params: {
         }
         targetRevision = Number(latest.revision) + 1;
         targetId = `${pred.id}_r${targetRevision}`;
-        await markNonLatestStmt.run(pred.dateKey, pred.fixtureKey, pred.market, pred.ourSelection);
+        for (const r of existingRows) {
+          idsToDemote.push(r.id);
+        }
       }
 
-      await insertAnalyzed.run(
+      if (analyzedInsertMap.has(targetId)) continue;
+      analyzedInsertMap.set(targetId, [
         targetId,
         pred.dateKey,
         pred.fixtureKey,
@@ -353,10 +399,38 @@ export async function saveDailySnapshot(params: {
         pred.methodology ?? '',
         JSON.stringify(pred.alternativeMarketsEvaluated ?? []),
         JSON.stringify(pred.externalSignalsUsed ?? []),
+        pred.modelEvaluation ? JSON.stringify(pred.modelEvaluation) : null,
         targetRevision,
-        1
-      );
+        1,
+      ]);
     }
+
+    if (idsToDemote.length > 0) {
+      const demoteChunkSize = 500;
+      for (let i = 0; i < idsToDemote.length; i += demoteChunkSize) {
+        const chunk = idsToDemote.slice(i, i + demoteChunkSize);
+        const placeholders = new Array(chunk.length).fill('?').join(', ');
+        await db
+          .prepare(`UPDATE analyzed_predictions SET is_latest_revision = 0 WHERE id IN (${placeholders})`)
+          .run(...chunk);
+      }
+    }
+
+    await execChunkedInsert(
+      `INSERT INTO analyzed_predictions (
+        id, date_key, fixture_key, sport, competition, fixture,
+        home_team, away_team, start_time, market, our_selection,
+        source_ids_json, source_names_json, source_attributions_json,
+        odds, implied_probability, estimated_probability, expected_value,
+        value_classification, confidence, decision, decision_reason,
+        supporting_evidence_json, risk_factors_json, analytical_explanation, main_risk_warning,
+        status, actual_score, settled_at, settlement_notes, model_version, created_at,
+        source_agreement, methodology, alternative_markets_json, external_signals_json,
+        model_evaluation_json, revision, is_latest_revision
+      )`,
+      Array.from(analyzedInsertMap.values()),
+      `ON CONFLICT(id) DO NOTHING`
+    );
 
     const counts = await db
       .prepare(
@@ -494,6 +568,14 @@ function mapAnalyzedRow(r: Record<string, unknown>): AnalyzedPrediction {
     methodology: r.methodology ? String(r.methodology) : '',
     alternativeMarketsEvaluated: JSON.parse(String(r.alternative_markets_json || '[]')),
     externalSignalsUsed: JSON.parse(String(r.external_signals_json || '[]')),
+    modelEvaluation: (() => {
+      if (!r.model_evaluation_json) return undefined;
+      try {
+        return JSON.parse(String(r.model_evaluation_json));
+      } catch {
+        return undefined;
+      }
+    })(),
     revision: Number(r.revision ?? 1),
     isLatestRevision: Number(r.is_latest_revision ?? 1) === 1,
   };
@@ -630,123 +712,11 @@ export async function getModelVersions(): Promise<ModelVersionInfo[]> {
   }));
 }
 
-function buildBreakdown(
-  items: AnalyzedPrediction[],
-  keyExtractor: (item: AnalyzedPrediction) => string[]
-): PerformanceBreakdownRow[] {
-  const groups = new Map<string, AnalyzedPrediction[]>();
-  for (const item of items) {
-    for (const k of keyExtractor(item)) {
-      const list = groups.get(k) ?? [];
-      list.push(item);
-      groups.set(k, list);
-    }
-  }
-
-  const rows: PerformanceBreakdownRow[] = [];
-  for (const [key, list] of groups.entries()) {
-    const won = list.filter((x) => x.status === 'WON').length;
-    const lost = list.filter((x) => x.status === 'LOST').length;
-    const voided = list.filter((x) => x.status === 'VOID').length;
-    const pending = list.filter((x) => x.status === 'PENDING').length;
-    const unconfirmed = list.filter((x) => x.status === 'RESULT UNCONFIRMED').length;
-    const settledNonVoid = won + lost;
-    const winRate = settledNonVoid > 0 ? Number(((won / settledNonVoid) * 100).toFixed(1)) : null;
-
-    const probs = list.map((x) => x.estimatedProbability);
-    const avgEstimatedProb = probs.length
-      ? Number(((probs.reduce((a, b) => a + b, 0) / probs.length) * 100).toFixed(1))
-      : null;
-
-    const imp = list.map((x) => x.impliedProbability).filter((x): x is number => x !== null);
-    const avgImpliedProb = imp.length
-      ? Number(((imp.reduce((a, b) => a + b, 0) / imp.length) * 100).toFixed(1))
-      : null;
-
-    const settledWithOdds = list.filter(
-      (x) => (x.status === 'WON' || x.status === 'LOST') && x.odds && x.odds > 1
-    );
-    let roiPercent: number | null = null;
-    if (settledWithOdds.length > 0) {
-      const profit = settledWithOdds.reduce((acc, x) => {
-        return acc + (x.status === 'WON' ? (x.odds as number) - 1 : -1);
-      }, 0);
-      roiPercent = Number(((profit / settledWithOdds.length) * 100).toFixed(1));
-    }
-
-    rows.push({
-      key,
-      total: list.length,
-      won,
-      lost,
-      voided,
-      pending,
-      unconfirmed,
-      settledNonVoid,
-      winRate,
-      avgEstimatedProb,
-      avgImpliedProb,
-      roiPercent,
-    });
-  }
-
-  return rows.sort((a, b) => b.total - a.total);
-}
-
 export async function getPerformanceSummary(): Promise<PerformanceSummary> {
   const allRows = await db
     .prepare(`SELECT * FROM analyzed_predictions WHERE is_latest_revision = 1 ORDER BY date_key DESC`)
     .all() as Array<Record<string, unknown>>;
   const allItems = allRows.map(mapAnalyzedRow);
-  // Headline performance reflects only selections eligible for the user's approved shortlist.
-  // HIGH RISK (RISKY) and REJECTED candidates remain visible in tier/admin views but do not
-  // inflate or dilute the recommended-pick win rate and ROI.
-  const items = allItems.filter((x) => x.decision === 'PUBLISHED');
-
-  const won = items.filter((x) => x.status === 'WON').length;
-  const lost = items.filter((x) => x.status === 'LOST').length;
-  const voided = items.filter((x) => x.status === 'VOID').length;
-  const pending = items.filter((x) => x.status === 'PENDING').length;
-  const postponedOrAbandoned = items.filter(
-    (x) => x.status === 'POSTPONED' || x.status === 'ABANDONED'
-  ).length;
-  const unconfirmed = items.filter((x) => x.status === 'RESULT UNCONFIRMED').length;
-  const settledNonVoid = won + lost;
-  const winRate = settledNonVoid > 0 ? Number(((won / settledNonVoid) * 100).toFixed(1)) : null;
-
-  const settledWithOdds = items.filter(
-    (x) => (x.status === 'WON' || x.status === 'LOST') && x.odds && x.odds > 1
-  );
-  let roiPercent: number | null = null;
-  if (settledWithOdds.length > 0) {
-    const net = settledWithOdds.reduce(
-      (acc, x) => acc + (x.status === 'WON' ? (x.odds as number) - 1 : -1),
-      0
-    );
-    roiPercent = Number(((net / settledWithOdds.length) * 100).toFixed(1));
-  }
-
-  const avgEstimatedProbability = items.length
-    ? Number(((items.reduce((a, b) => a + b.estimatedProbability, 0) / items.length) * 100).toFixed(1))
-    : null;
-
-  const settledBinary = items.filter((x) => x.status === 'WON' || x.status === 'LOST');
-  let brierScore: number | null = null;
-  let logLoss: number | null = null;
-  if (settledBinary.length > 0) {
-    const sumSq = settledBinary.reduce((acc, x) => {
-      const outcome = x.status === 'WON' ? 1 : 0;
-      return acc + Math.pow(x.estimatedProbability - outcome, 2);
-    }, 0);
-    brierScore = Number((sumSq / settledBinary.length).toFixed(4));
-
-    const sumLogLoss = settledBinary.reduce((acc, x) => {
-      const outcome = x.status === 'WON' ? 1 : 0;
-      const p = Math.min(0.99, Math.max(0.01, x.estimatedProbability));
-      return acc - (outcome * Math.log(p) + (1 - outcome) * Math.log(1 - p));
-    }, 0);
-    logLoss = Number((sumLogLoss / settledBinary.length).toFixed(4));
-  }
 
   // Evaluate model versions across all revisions (preserving historical originals!)
   const allRevisionRows = await db
@@ -754,222 +724,7 @@ export async function getPerformanceSummary(): Promise<PerformanceSummary> {
     .all() as Array<Record<string, unknown>>;
   const allRevisionItems = allRevisionRows.map(mapAnalyzedRow);
 
-  const bySport = buildBreakdown(items, (x) => [x.sport]);
-  const byCompetition = buildBreakdown(items, (x) => [x.competition || 'General']);
-  const bySource = buildBreakdown(items, (x) => x.sourceNames);
-  const byMarket = buildBreakdown(items, (x) => [x.market]);
-  const tierOrder = ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'SOURCE ONLY', 'REJECTED'];
-  const byConfidence = buildBreakdown(allItems, (x) => [normalizeConfidenceTier(x.confidence)]).sort(
-    (a, b) => tierOrder.indexOf(a.key) - tierOrder.indexOf(b.key)
-  );
-  const byDate = buildBreakdown(items, (x) => [x.dateKey]).map((r) => ({
-    ...r,
-    displayDate: formatLagosDisplayDate(r.key),
-  }));
-  const byModelVersion = buildBreakdown(allRevisionItems, (x) => [x.modelVersion]);
-
-  const bucketDefs = [
-    { label: '< 45%', min: 0, max: 0.45 },
-    { label: '45% – 55%', min: 0.45, max: 0.55 },
-    { label: '55% – 65%', min: 0.55, max: 0.65 },
-    { label: '65% – 75%', min: 0.65, max: 0.75 },
-    { label: '75% – 85%', min: 0.75, max: 0.85 },
-    { label: '85%+', min: 0.85, max: 1.01 },
-  ];
-  const calibrationBuckets = bucketDefs.map((b) => {
-    const inBucket = items.filter(
-      (x) => x.estimatedProbability >= b.min && x.estimatedProbability < b.max
-    );
-    const settledInBucket = inBucket.filter((x) => x.status === 'WON' || x.status === 'LOST');
-    const wonInBucket = settledInBucket.filter((x) => x.status === 'WON').length;
-    const avgPred = inBucket.length
-      ? Number(((inBucket.reduce((s, x) => s + x.estimatedProbability, 0) / inBucket.length) * 100).toFixed(1))
-      : 0;
-    return {
-      bucketLabel: b.label,
-      count: inBucket.length,
-      avgPredictedProb: avgPred,
-      actualWinRate: settledInBucket.length > 0 ? Number(((wonInBucket / settledInBucket.length) * 100).toFixed(1)) : null,
-    };
-  });
-
-  const agreementSegments: Array<{ key: string; filter: (x: AnalyzedPrediction) => boolean }> = [
-    { key: 'BetPulse All Published', filter: () => true },
-    { key: 'Agreed With All Sources', filter: (x) => (x.sourceAgreement ?? 'AGREE_ALL') === 'AGREE_ALL' },
-    { key: 'Agreed With Partial Sources', filter: (x) => x.sourceAgreement === 'AGREE_PARTIAL' },
-    { key: 'BetPulse Downgraded / Disagreed', filter: (x) => x.sourceAgreement === 'DISAGREE_SOURCES' },
-  ];
-  if (items.some((x) => x.sourceAgreement === 'ALTERNATIVE_MARKET')) {
-    agreementSegments.splice(3, 0, {
-      key: 'Historical Alternative Market (Legacy)',
-      filter: (x) => x.sourceAgreement === 'ALTERNATIVE_MARKET',
-    });
-  }
-
-  const sourceComparison = agreementSegments.map((seg) => {
-    const sub = items.filter(seg.filter);
-    const w = sub.filter((x) => x.status === 'WON').length;
-    const l = sub.filter((x) => x.status === 'LOST').length;
-    const v = sub.filter((x) => x.status === 'VOID').length;
-    const p = sub.filter((x) => x.status === 'PENDING').length;
-    const snv = w + l;
-    const withOdds = sub.filter((x) => (x.status === 'WON' || x.status === 'LOST') && x.odds && x.odds > 1);
-    const roi = withOdds.length > 0
-      ? Number(((withOdds.reduce((acc, x) => acc + (x.status === 'WON' ? (x.odds as number) - 1 : -1), 0) / withOdds.length) * 100).toFixed(1))
-      : null;
-    return {
-      segment: seg.key,
-      sampleSize: sub.length,
-      won: w,
-      lost: l,
-      voided: v,
-      pending: p,
-      winRate: snv > 0 ? Number(((w / snv) * 100).toFixed(1)) : null,
-      avgEstimatedProb: sub.length > 0
-        ? Number(((sub.reduce((acc, x) => acc + x.estimatedProbability, 0) / sub.length) * 100).toFixed(1))
-        : null,
-      roiPercent: roi,
-    };
-  });
-
-  // BetPulse vs each origin website comparison
-  const sourceWebsites = ['Everyday Winning Tips', 'VictorsPredict', 'Bet360 Prediction'];
-  const betpulseVsSources = sourceWebsites.map((website) => {
-    const fromWebsite = allItems.filter((x) => x.sourceNames.includes(website));
-    const webSettled = fromWebsite.filter((x) => x.status === 'WON' || x.status === 'LOST');
-    const webWon = webSettled.filter((x) => x.status === 'WON').length;
-    const webWithOdds = webSettled.filter((x) => x.odds && x.odds > 1);
-    const websiteRoi =
-      webWithOdds.length > 0
-        ? Number(
-            (
-              (webWithOdds.reduce((acc, x) => acc + (x.status === 'WON' ? (x.odds as number) - 1 : -1), 0) /
-                webWithOdds.length) *
-              100
-            ).toFixed(1)
-          )
-        : null;
-
-    const selected = fromWebsite.filter((x) => x.decision === 'PUBLISHED');
-    const selSettled = selected.filter((x) => x.status === 'WON' || x.status === 'LOST');
-    const selWon = selSettled.filter((x) => x.status === 'WON').length;
-    const selWithOdds = selSettled.filter((x) => x.odds && x.odds > 1);
-    const betpulseRoi =
-      selWithOdds.length > 0
-        ? Number(
-            (
-              (selWithOdds.reduce((acc, x) => acc + (x.status === 'WON' ? (x.odds as number) - 1 : -1), 0) /
-                selWithOdds.length) *
-              100
-            ).toFixed(1)
-          )
-        : null;
-
-    return {
-      website,
-      websiteTotal: fromWebsite.length,
-      websiteSettled: webSettled.length,
-      websiteWinRate: webSettled.length > 0 ? Number(((webWon / webSettled.length) * 100).toFixed(1)) : null,
-      websiteRoiPercent: websiteRoi,
-      betpulseSelectedTotal: selected.length,
-      betpulseSelectedSettled: selSettled.length,
-      betpulseWinRate: selSettled.length > 0 ? Number(((selWon / selSettled.length) * 100).toFixed(1)) : null,
-      betpulseRoiPercent: betpulseRoi,
-      rejectedTotal: fromWebsite.filter((x) => x.decision === 'REJECTED').length,
-    };
-  });
-
-  const minimumSampleThreshold = 30;
-  const sampleSizeSufficient = settledNonVoid >= minimumSampleThreshold;
-  const qualifiedSports = bySport.filter((s) => s.settledNonVoid >= 5 && s.winRate !== null);
-  const strongestSport =
-    qualifiedSports.sort((a, b) => (b.winRate ?? 0) - (a.winRate ?? 0))[0]?.key ?? null;
-  const qualifiedMarkets = byMarket.filter((m) => m.settledNonVoid >= 5 && m.winRate !== null);
-  const weakestMarket =
-    qualifiedMarkets.sort((a, b) => (a.winRate ?? 100) - (b.winRate ?? 100))[0]?.key ?? null;
-
-  const settledAvgEst = settledBinary.length
-    ? (settledBinary.reduce((a, b) => a + b.estimatedProbability, 0) / settledBinary.length) * 100
-    : null;
-  const calibrationDelta =
-    winRate !== null && settledAvgEst !== null ? Number((winRate - settledAvgEst).toFixed(1)) : null;
-
-  const recommendations: string[] = [];
-  const vsRow = byConfidence.find((c) => c.key === 'VERY STRONG');
-  const stRow = byConfidence.find((c) => c.key === 'STRONG');
-  const modRow = byConfidence.find((c) => c.key === 'MODERATE');
-  if (vsRow && vsRow.settledNonVoid >= 5 && vsRow.winRate !== null) {
-    recommendations.push(
-      `VERY STRONG realized win rate: ${vsRow.winRate.toFixed(1)}% across ${vsRow.settledNonVoid} settled pick(s) (model avg ${
-        vsRow.avgEstimatedProb?.toFixed(1) ?? '—'
-      }%).`
-    );
-  }
-  if (stRow && stRow.settledNonVoid >= 5 && stRow.winRate !== null) {
-    recommendations.push(
-      `STRONG tier win rate: ${stRow.winRate.toFixed(1)}% across ${stRow.settledNonVoid} settled pick(s).`
-    );
-  }
-  if (modRow && modRow.settledNonVoid >= 5 && modRow.winRate !== null) {
-    recommendations.push(
-      `MODERATE tier win rate: ${modRow.winRate.toFixed(1)}% across ${modRow.settledNonVoid} settled pick(s).`
-    );
-  }
-
-  if (!sampleSizeSufficient) {
-    recommendations.push(
-      `Settled non-void sample is ${settledNonVoid}/${minimumSampleThreshold}. Long-term source & market weights remain in baseline observation mode until ${minimumSampleThreshold} settled outcomes are reached.`
-    );
-  } else {
-    if (calibrationDelta !== null && Math.abs(calibrationDelta) > 4) {
-      recommendations.push(
-        `Model probability calibration drift detected (${calibrationDelta > 0 ? '+' : ''}${calibrationDelta}% vs realized win rate). Next model revision should recalibrate confidence priors.`
-      );
-    }
-    if (strongestSport) {
-      recommendations.push(`Highest empirical win rate observed in ${strongestSport}.`);
-    }
-    if (weakestMarket) {
-      recommendations.push(`Underperforming market category identified: ${weakestMarket}. Increase evidence threshold before publishing.`);
-    }
-  }
-
-  return {
-    overall: {
-      totalPredictions: items.length,
-      won,
-      lost,
-      voided,
-      pending,
-      postponedOrAbandoned,
-      unconfirmed,
-      settledNonVoid,
-      winRate,
-      roiPercent,
-      avgEstimatedProbability,
-      brierScore,
-      logLoss,
-    },
-    bySport,
-    byCompetition,
-    bySource,
-    byMarket,
-    byConfidence,
-    byDate,
-    byModelVersion,
-    calibrationBuckets,
-    sourceComparison,
-    betpulseVsSources,
-    learningInsights: {
-      sampleSizeSufficient,
-      minimumSampleThreshold,
-      settledCount: settledNonVoid,
-      strongestSport,
-      weakestMarket,
-      calibrationDelta,
-      recommendations,
-    },
-  };
+  return computePerformanceSummary(allItems, allRevisionItems);
 }
 
 export async function getHistoricalCalibrationAdjustments(): Promise<Map<string, number>> {
@@ -1076,16 +831,51 @@ export async function saveSportyBetVerifications(
   dateKey: string,
   records: SportyBetVerificationRecord[]
 ): Promise<void> {
+  if (records.length === 0) return;
   await db.transaction(async () => {
-    const stmt = db.prepare(
+    const deduped = new Map<string, SportyBetVerificationRecord>();
+    for (const r of records) {
+      deduped.set(`${dateKey}::${r.predictionId}`, r);
+    }
+    const verifRows = Array.from(deduped.values()).map((r) => [
+      r.id,
+      dateKey,
+      r.predictionId,
+      r.fixture,
+      r.sport,
+      r.competition,
+      r.startTime,
+      r.market,
+      r.selection,
+      r.sourceOdds,
+      r.sportybetEventId,
+      r.sportybetHomeTeam,
+      r.sportybetAwayTeam,
+      r.sportybetStartTime,
+      r.sportybetMarketId,
+      r.sportybetMarketDesc,
+      r.sportybetSpecifier,
+      r.sportybetOutcomeId,
+      r.sportybetOutcomeDesc,
+      r.sportybetOdds,
+      r.oddsDeltaPercent,
+      r.matchConfidence ?? null,
+      r.matchDetails ?? null,
+      r.availabilityStatus,
+      r.notes,
+      r.verifiedAt,
+    ]);
+
+    await execChunkedInsert(
       `INSERT INTO sportybet_verifications (
         id, date_key, prediction_id, fixture, sport, competition, start_time, market, selection,
         source_odds, sportybet_event_id, sportybet_home_team, sportybet_away_team, sportybet_start_time,
         sportybet_market_id, sportybet_market_desc, sportybet_specifier, sportybet_outcome_id,
         sportybet_outcome_desc, sportybet_odds, odds_delta_percent, match_confidence, match_details,
         availability_status, notes, verified_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(date_key, prediction_id) DO UPDATE SET
+      )`,
+      verifRows,
+      `ON CONFLICT(date_key, prediction_id) DO UPDATE SET
         sportybet_event_id = excluded.sportybet_event_id,
         sportybet_home_team = excluded.sportybet_home_team,
         sportybet_away_team = excluded.sportybet_away_team,
@@ -1103,37 +893,6 @@ export async function saveSportyBetVerifications(
         notes = excluded.notes,
         verified_at = excluded.verified_at`
     );
-
-    for (const r of records) {
-      await stmt.run(
-        r.id,
-        dateKey,
-        r.predictionId,
-        r.fixture,
-        r.sport,
-        r.competition,
-        r.startTime,
-        r.market,
-        r.selection,
-        r.sourceOdds,
-        r.sportybetEventId,
-        r.sportybetHomeTeam,
-        r.sportybetAwayTeam,
-        r.sportybetStartTime,
-        r.sportybetMarketId,
-        r.sportybetMarketDesc,
-        r.sportybetSpecifier,
-        r.sportybetOutcomeId,
-        r.sportybetOutcomeDesc,
-        r.sportybetOdds,
-        r.oddsDeltaPercent,
-        r.matchConfidence ?? null,
-        r.matchDetails ?? null,
-        r.availabilityStatus,
-        r.notes,
-        r.verifiedAt
-      );
-    }
   });
   await checkpointWal();
 }
@@ -1432,7 +1191,12 @@ export async function syncSportyBetSlipsSettlement(targetDateKey?: string): Prom
       ? await db.prepare('SELECT * FROM sportybet_slips WHERE date_key = ?').all(targetDateKey)
       : await db
           .prepare(
-            "SELECT * FROM sportybet_slips WHERE settlement_status IN ('PENDING', 'PARTIALLY SETTLED', 'RESULT UNCONFIRMED') OR (settlement_status = 'LOST' AND pending_leg_count > 0)"
+            `SELECT * FROM sportybet_slips
+             WHERE (is_active = 1 OR (booking_code IS NOT NULL AND booking_code != ''))
+               AND (
+                 settlement_status NOT IN ('WON', 'LOST')
+                 OR (settlement_status = 'LOST' AND pending_leg_count > 0)
+               )`
           )
           .all()
   ) as Array<Record<string, unknown>>;
@@ -1461,14 +1225,13 @@ export async function syncSportyBetSlipsSettlement(targetDateKey?: string): Prom
 
   for (const slip of slips) {
     const res = settleSlipFromPredictions(slip, predMap);
+    const isSettledOutcome = res.settlementStatus === 'WON' || res.settlementStatus === 'LOST';
     const settledAt =
       slip.selections.length === 0
         ? null
-        : res.settlementStatus !== 'PENDING' &&
-            res.settlementStatus !== 'PARTIALLY SETTLED' &&
-            res.settlementStatus !== 'RESULT UNCONFIRMED'
+        : isSettledOutcome
           ? slip.settledAt ?? now
-          : slip.settledAt;
+          : null;
     await updateStmt.run(
       JSON.stringify(res.updatedSelections),
       res.settlementStatus,
@@ -1489,34 +1252,60 @@ export async function syncSportyBetSlipsSettlement(targetDateKey?: string): Prom
   return updated;
 }
 
-export async function getSportyBetAllTimeHistory(): Promise<SportyBetHistoryResponse> {
-  const rows = await db
-    .prepare('SELECT * FROM sportybet_slips WHERE is_active = 1 ORDER BY date_key DESC, created_at DESC')
-    .all() as Array<Record<string, unknown>>;
+export async function getSportyBetHistorySlipsForVerification(options?: {
+  dateKey?: string;
+}): Promise<SportyBetSlip[]> {
+  const rows = (
+    options?.dateKey
+      ? await db
+          .prepare(
+            `SELECT * FROM sportybet_slips
+             WHERE date_key = ?
+               AND (is_active = 1 OR (booking_code IS NOT NULL AND booking_code != ''))
+             ORDER BY date_key DESC, is_active DESC, version DESC, created_at DESC`
+          )
+          .all(options.dateKey)
+      : await db
+          .prepare(
+            `SELECT * FROM sportybet_slips
+             WHERE is_active = 1 OR (booking_code IS NOT NULL AND booking_code != '')
+             ORDER BY date_key DESC, is_active DESC, version DESC, created_at DESC`
+          )
+          .all()
+  ) as Array<Record<string, unknown>>;
 
-  const slips = rows
+  return rows
     .map(mapSlipRow)
     .filter((s) => s.selections.length > 0)
-    .sort((a, b) => {
-      if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
-      return (CATEGORY_ORDER[a.category] ?? 9) - (CATEGORY_ORDER[b.category] ?? 9);
-    });
+    .map((s) => ({
+      ...s,
+      settlementStatus: normalizeCodeOutcomeStatus(s.settlementStatus),
+    }));
+}
+
+export async function getSportyBetAllTimeHistory(): Promise<SportyBetHistoryResponse> {
+  const slips = (await getSportyBetHistorySlipsForVerification()).sort((a, b) => {
+    if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
+    const catDiff = (CATEGORY_ORDER[a.category] ?? 9) - (CATEGORY_ORDER[b.category] ?? 9);
+    if (catDiff !== 0) return catDiff;
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return b.version - a.version;
+  });
+
+  const won = slips.filter((s) => s.settlementStatus === 'WON').length;
+  const lost = slips.filter((s) => s.settlementStatus === 'LOST').length;
+  const pending = slips.filter((s) => s.settlementStatus === 'PENDING').length;
 
   return {
     slips,
     totals: {
       totalTickets: slips.length,
-      won: slips.filter((s) => s.settlementStatus === 'WON').length,
-      lost: slips.filter((s) => s.settlementStatus === 'LOST').length,
-      voided: slips.filter(
-        (s) =>
-          s.settlementStatus === 'VOID' ||
-          s.settlementStatus === 'POSTPONED' ||
-          s.settlementStatus === 'ABANDONED'
-      ).length,
-      partiallySettled: slips.filter((s) => s.settlementStatus === 'PARTIALLY SETTLED').length,
-      pending: slips.filter((s) => s.settlementStatus === 'PENDING').length,
-      unconfirmed: slips.filter((s) => s.settlementStatus === 'RESULT UNCONFIRMED').length,
+      won,
+      lost,
+      voided: 0,
+      partiallySettled: 0,
+      pending,
+      unconfirmed: 0,
     },
   };
 }
@@ -1525,7 +1314,13 @@ export async function getSportyBetPerformance(): Promise<SportyBetCategoryPerfor
   const rows = await db
     .prepare('SELECT * FROM sportybet_slips WHERE is_active = 1 ORDER BY date_key DESC')
     .all() as Array<Record<string, unknown>>;
-  const slips = rows.map(mapSlipRow);
+  const slips = rows.map((r) => {
+    const s = mapSlipRow(r);
+    return {
+      ...s,
+      settlementStatus: normalizeCodeOutcomeStatus(s.settlementStatus),
+    };
+  });
 
   const categories: SlipCategory[] = [
     'BEST_SELECTIONS',
@@ -1539,15 +1334,7 @@ export async function getSportyBetPerformance(): Promise<SportyBetCategoryPerfor
     const list = slips.filter((s) => s.category === cat && s.selections.length > 0);
     const won = list.filter((s) => s.settlementStatus === 'WON').length;
     const lost = list.filter((s) => s.settlementStatus === 'LOST').length;
-    const voided = list.filter(
-      (s) =>
-        s.settlementStatus === 'VOID' ||
-        s.settlementStatus === 'POSTPONED' ||
-        s.settlementStatus === 'ABANDONED'
-    ).length;
     const pending = list.filter((s) => s.settlementStatus === 'PENDING').length;
-    const partiallySettled = list.filter((s) => s.settlementStatus === 'PARTIALLY SETTLED').length;
-    const unconfirmed = list.filter((s) => s.settlementStatus === 'RESULT UNCONFIRMED').length;
     const settledNonVoid = won + lost;
     const winRate = settledNonVoid > 0 ? Number(((won / settledNonVoid) * 100).toFixed(1)) : null;
 
@@ -1577,10 +1364,10 @@ export async function getSportyBetPerformance(): Promise<SportyBetCategoryPerfor
       totalSlips: list.length,
       won,
       lost,
-      voided,
+      voided: 0,
       pending,
-      partiallySettled,
-      unconfirmed,
+      partiallySettled: 0,
+      unconfirmed: 0,
       winRate,
       avgCombinedOdds,
       avgEstProbability,
@@ -1655,3 +1442,686 @@ export async function getScanDiagnosticsByDate(
     includeRecordTraces: true,
   });
 }
+
+// ============================================================
+// STAGE 4 PERSISTENCE HELPERS (SNAPSHOTS, ELIGIBILITY, TICKETS, REGISTRIES)
+// ============================================================
+
+function mapOddsSnapshotRow(r: Record<string, unknown>): OddsSnapshotRecord {
+  return {
+    id: String(r.id),
+    dateKey: String(r.date_key),
+    predictionId: String(r.prediction_id),
+    sportybetEventId: String(r.sportybet_event_id),
+    sportybetMarketId: String(r.sportybet_market_id),
+    sportybetSpecifier: String(r.sportybet_specifier ?? ''),
+    sportybetOutcomeId: String(r.sportybet_outcome_id),
+    sportybetMarketDesc: String(r.sportybet_market_desc),
+    sportybetOutcomeDesc: String(r.sportybet_outcome_desc),
+    sportybetOdds: Number(r.sportybet_odds),
+    sourceOdds: r.source_odds !== null && r.source_odds !== undefined ? Number(r.source_odds) : null,
+    availabilityStatus: r.availability_status as SportyBetAvailabilityStatus,
+    fetchedAt: String(r.fetched_at),
+    expiresAt: String(r.expires_at),
+  };
+}
+
+export async function saveOddsSnapshots(snapshots: OddsSnapshotRecord[]): Promise<void> {
+  if (!isPostgresConfigured() || snapshots.length === 0) return;
+  await ensureStage4SchemaAndMigrate();
+  const rows = snapshots.map((s) => [
+    s.id,
+    s.dateKey,
+    s.predictionId,
+    s.sportybetEventId,
+    s.sportybetMarketId,
+    s.sportybetSpecifier ?? '',
+    s.sportybetOutcomeId,
+    s.sportybetMarketDesc,
+    s.sportybetOutcomeDesc,
+    s.sportybetOdds,
+    s.sourceOdds,
+    s.availabilityStatus,
+    s.fetchedAt,
+    s.expiresAt,
+    JSON.stringify({}),
+  ]);
+  await execChunkedInsert(
+    `INSERT INTO odds_snapshots (
+      id, date_key, prediction_id, sportybet_event_id, sportybet_market_id,
+      sportybet_specifier, sportybet_outcome_id, sportybet_market_desc,
+      sportybet_outcome_desc, sportybet_odds, source_odds, availability_status,
+      fetched_at, expires_at, payload_json
+    )`,
+    rows,
+    `ON CONFLICT (id) DO NOTHING`
+  );
+}
+
+export async function getLatestOddsSnapshotsByDate(
+  dateKey: string
+): Promise<Map<string, OddsSnapshotRecord>> {
+  const map = new Map<string, OddsSnapshotRecord>();
+  if (!isPostgresConfigured()) return map;
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM odds_snapshots
+       WHERE date_key = ?
+       ORDER BY fetched_at DESC`
+    )
+    .all(dateKey)) as Array<Record<string, unknown>>;
+  for (const r of rows) {
+    const pid = String(r.prediction_id);
+    if (!map.has(pid)) {
+      map.set(pid, mapOddsSnapshotRow(r));
+    }
+  }
+  return map;
+}
+
+export async function getLatestValidOddsSnapshotForPrediction(
+  predictionId: string,
+  nowIso: string = new Date().toISOString()
+): Promise<OddsSnapshotRecord | null> {
+  if (!isPostgresConfigured()) return null;
+  await ensureStage4SchemaAndMigrate();
+  const row = (await db
+    .prepare(
+      `SELECT * FROM odds_snapshots
+       WHERE prediction_id = ? AND expires_at >= ?
+       ORDER BY fetched_at DESC
+       LIMIT 1`
+    )
+    .get(predictionId, nowIso)) as Record<string, unknown> | undefined;
+  return row ? mapOddsSnapshotRow(row) : null;
+}
+
+export async function upsertBoundSelectionApproval(params: BoundSelectionApproval): Promise<BoundSelectionApproval> {
+  if (!isPostgresConfigured()) return params;
+  await ensureStage4SchemaAndMigrate();
+  const now = params.updatedAt || new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO bound_selection_approvals (
+        date_key, prediction_id, prediction_revision, odds_snapshot_id,
+        policy_version, approval_status, note, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (date_key, prediction_id) DO UPDATE SET
+        prediction_revision = excluded.prediction_revision,
+        odds_snapshot_id = excluded.odds_snapshot_id,
+        policy_version = excluded.policy_version,
+        approval_status = excluded.approval_status,
+        note = excluded.note,
+        updated_at = excluded.updated_at`
+    )
+    .run(
+      params.dateKey,
+      params.predictionId,
+      params.predictionRevision,
+      params.oddsSnapshotId ?? null,
+      params.policyVersion,
+      params.approvalStatus,
+      params.note ?? null,
+      now
+    );
+  return { ...params, updatedAt: now };
+}
+
+export async function batchUpsertBoundSelectionApprovals(
+  items: BoundSelectionApproval[]
+): Promise<BoundSelectionApproval[]> {
+  if (!isPostgresConfigured() || items.length === 0) return items;
+  await ensureStage4SchemaAndMigrate();
+  const out: BoundSelectionApproval[] = [];
+  await db.transaction(async () => {
+    const stmt = db.prepare(
+      `INSERT INTO bound_selection_approvals (
+        date_key, prediction_id, prediction_revision, odds_snapshot_id,
+        policy_version, approval_status, note, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (date_key, prediction_id) DO UPDATE SET
+        prediction_revision = excluded.prediction_revision,
+        odds_snapshot_id = excluded.odds_snapshot_id,
+        policy_version = excluded.policy_version,
+        approval_status = excluded.approval_status,
+        note = excluded.note,
+        updated_at = excluded.updated_at`
+    );
+    for (const item of items) {
+      const now = item.updatedAt || new Date().toISOString();
+      await stmt.run(
+        item.dateKey,
+        item.predictionId,
+        item.predictionRevision,
+        item.oddsSnapshotId ?? null,
+        item.policyVersion,
+        item.approvalStatus,
+        item.note ?? null,
+        now
+      );
+      out.push({ ...item, updatedAt: now });
+    }
+  });
+  return out;
+}
+
+export async function getBoundSelectionApprovalsByDate(
+  dateKey: string
+): Promise<Map<string, BoundSelectionApproval>> {
+  const map = new Map<string, BoundSelectionApproval>();
+  if (!isPostgresConfigured()) return map;
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(`SELECT * FROM bound_selection_approvals WHERE date_key = ?`)
+    .all(dateKey)) as Array<Record<string, unknown>>;
+  for (const r of rows) {
+    const pid = String(r.prediction_id);
+    map.set(pid, {
+      dateKey: String(r.date_key),
+      predictionId: pid,
+      predictionRevision: Number(r.prediction_revision ?? 1),
+      oddsSnapshotId: r.odds_snapshot_id ? String(r.odds_snapshot_id) : null,
+      policyVersion: String(r.policy_version ?? 'legacy-pre-stage4'),
+      approvalStatus: r.approval_status as SportyBetApprovalStatus,
+      note: r.note ? String(r.note) : null,
+      updatedAt: String(r.updated_at),
+    });
+  }
+  return map;
+}
+
+export async function saveCandidateEvaluations(
+  evaluations: CandidateEvaluationRecord[]
+): Promise<void> {
+  if (!isPostgresConfigured() || evaluations.length === 0) return;
+  await ensureStage4SchemaAndMigrate();
+  const deduped = new Map<string, CandidateEvaluationRecord>();
+  for (const e of evaluations) {
+    deduped.set(`${e.dateKey}|${e.predictionId}|${e.predictionRevision}|${e.policyVersion}`, e);
+  }
+  const rows = Array.from(deduped.values()).map((e) => [
+    e.id,
+    e.dateKey,
+    e.predictionId,
+    e.predictionRevision,
+    e.sport,
+    e.competition,
+    e.fixture,
+    e.marketFamily,
+    e.lineType,
+    e.selection,
+    e.pRaw,
+    e.pCons,
+    e.pPrior,
+    e.shrinkageWeight,
+    e.dataQualityScore,
+    e.modelReliability,
+    e.evRaw,
+    e.evCons,
+    e.validationStatus,
+    e.disposition,
+    JSON.stringify(e.reasonCodes),
+    e.explanation,
+    e.policyVersion,
+    e.oddsSnapshotId ?? null,
+    e.createdAt,
+  ]);
+
+  await execChunkedInsert(
+    `INSERT INTO candidate_evaluations (
+      id, date_key, prediction_id, prediction_revision, sport, competition,
+      fixture, market_family, line_type, selection, p_raw, p_cons, p_prior,
+      shrinkage_weight, data_quality_score, model_reliability, ev_raw, ev_cons,
+      validation_status, disposition, reason_codes_json, explanation,
+      policy_version, odds_snapshot_id, created_at
+    )`,
+    rows,
+    `ON CONFLICT (date_key, prediction_id, prediction_revision, policy_version) DO UPDATE SET
+      p_raw = excluded.p_raw,
+      p_cons = excluded.p_cons,
+      p_prior = excluded.p_prior,
+      shrinkage_weight = excluded.shrinkage_weight,
+      data_quality_score = excluded.data_quality_score,
+      model_reliability = excluded.model_reliability,
+      ev_raw = excluded.ev_raw,
+      ev_cons = excluded.ev_cons,
+      validation_status = excluded.validation_status,
+      disposition = excluded.disposition,
+      reason_codes_json = excluded.reason_codes_json,
+      explanation = excluded.explanation,
+      odds_snapshot_id = excluded.odds_snapshot_id,
+      created_at = excluded.created_at`
+  );
+}
+
+export async function getCandidateEvaluationsByDate(
+  dateKey: string
+): Promise<CandidateEvaluationRecord[]> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM candidate_evaluations
+       WHERE date_key = ?
+       ORDER BY created_at DESC, ev_cons DESC NULLS LAST`
+    )
+    .all(dateKey)) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    dateKey: String(r.date_key),
+    predictionId: String(r.prediction_id),
+    predictionRevision: Number(r.prediction_revision ?? 1),
+    sport: String(r.sport),
+    competition: String(r.competition),
+    fixture: String(r.fixture ?? ''),
+    marketFamily: String(r.market_family),
+    lineType: String(r.line_type),
+    selection: String(r.selection),
+    pRaw: r.p_raw !== null && r.p_raw !== undefined ? Number(r.p_raw) : null,
+    pCons: r.p_cons !== null && r.p_cons !== undefined ? Number(r.p_cons) : null,
+    pPrior: r.p_prior !== null && r.p_prior !== undefined ? Number(r.p_prior) : null,
+    shrinkageWeight:
+      r.shrinkage_weight !== null && r.shrinkage_weight !== undefined
+        ? Number(r.shrinkage_weight)
+        : null,
+    dataQualityScore: Number(r.data_quality_score ?? 0),
+    modelReliability: Number(r.model_reliability ?? 0),
+    evRaw: r.ev_raw !== null && r.ev_raw !== undefined ? Number(r.ev_raw) : null,
+    evCons: r.ev_cons !== null && r.ev_cons !== undefined ? Number(r.ev_cons) : null,
+    validationStatus: r.validation_status as CandidateEvaluationRecord['validationStatus'],
+    disposition: r.disposition as CandidateEvaluationRecord['disposition'],
+    reasonCodes: JSON.parse(String(r.reason_codes_json || '[]')),
+    explanation: String(r.explanation ?? ''),
+    policyVersion: String(r.policy_version),
+    oddsSnapshotId: r.odds_snapshot_id ? String(r.odds_snapshot_id) : null,
+    createdAt: String(r.created_at),
+  }));
+}
+
+export async function getNextStage4TicketVersionMap(
+  dateKey: string
+): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  if (!isPostgresConfigured()) return map;
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(
+      `SELECT risk_profile, target_tier, MAX(version) AS max_v
+       FROM betpulse_tickets WHERE date_key = ?
+       GROUP BY risk_profile, target_tier`
+    )
+    .all(dateKey)) as Array<{ risk_profile: string; target_tier: string; max_v: number }>;
+  for (const r of rows) {
+    map.set(`${r.risk_profile}::${r.target_tier}`, Number(r.max_v) + 1);
+  }
+  return map;
+}
+
+export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promise<void> {
+  if (!isPostgresConfigured() || tickets.length === 0) return;
+  await ensureStage4SchemaAndMigrate();
+  await db.transaction(async () => {
+    const deactivateStmt = db.prepare(
+      `UPDATE betpulse_tickets SET is_active = 0
+       WHERE date_key = ? AND risk_profile = ? AND target_tier = ?`
+    );
+    const insTicketStmt = db.prepare(
+      `INSERT INTO betpulse_tickets (
+        id, date_key, risk_profile, target_tier, version, is_active, status,
+        combined_odds, p_naive, p_joint, correlation_haircut, expected_value,
+        shortfall_reason, explanation, policy_version, model_version, booking_code,
+        share_url, booking_code_status, booking_code_verified_at, booking_code_error,
+        settlement_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insLegStmt = db.prepare(
+      `INSERT INTO betpulse_ticket_legs (
+        id, ticket_id, leg_order, prediction_id, prediction_revision,
+        sport, competition, fixture, start_time, market, selection,
+        p_raw, p_cons, odds, odds_snapshot_id, sportybet_event_id,
+        sportybet_market_id, sportybet_specifier, sportybet_outcome_id,
+        correlation_group, leg_explanation
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insRejStmt = db.prepare(
+      `INSERT INTO betpulse_rejected_alternatives (
+        id, ticket_id, prediction_id, fixture, sport, market, selection,
+        disposition, reason_codes_json, reason_text, score_delta
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const t of tickets) {
+      await deactivateStmt.run(t.dateKey, t.riskProfile, t.targetTier);
+      await insTicketStmt.run(
+        t.id,
+        t.dateKey,
+        t.riskProfile,
+        t.targetTier,
+        t.version,
+        t.isActive ? 1 : 0,
+        t.status,
+        t.combinedOdds,
+        t.pNaive,
+        t.pJoint,
+        t.correlationHaircut,
+        t.expectedValue,
+        t.shortfallReason,
+        t.explanation,
+        t.policyVersion,
+        t.modelVersion,
+        t.bookingCode,
+        t.shareUrl,
+        t.bookingCodeStatus,
+        t.bookingCodeVerifiedAt,
+        t.bookingCodeError,
+        t.settlementStatus,
+        t.createdAt,
+        t.updatedAt
+      );
+      for (const leg of t.legs) {
+        await insLegStmt.run(
+          leg.id,
+          t.id,
+          leg.legOrder,
+          leg.predictionId,
+          leg.predictionRevision,
+          leg.sport,
+          leg.competition,
+          leg.fixture,
+          leg.startTime,
+          leg.market,
+          leg.selection,
+          leg.pRaw,
+          leg.pCons,
+          leg.odds,
+          leg.oddsSnapshotId,
+          leg.sportybetEventId,
+          leg.sportybetMarketId,
+          leg.sportybetSpecifier ?? '',
+          leg.sportybetOutcomeId,
+          leg.correlationGroup,
+          leg.legExplanation
+        );
+      }
+      for (const rej of t.rejectedAlternatives) {
+        await insRejStmt.run(
+          rej.id,
+          t.id,
+          rej.predictionId,
+          rej.fixture,
+          rej.sport,
+          rej.market,
+          rej.selection,
+          rej.disposition,
+          JSON.stringify(rej.reasonCodes),
+          rej.reasonText,
+          rej.scoreDelta
+        );
+      }
+    }
+  });
+}
+
+async function hydrateStage4Tickets(
+  ticketRows: Array<Record<string, unknown>>
+): Promise<Stage4Ticket[]> {
+  if (ticketRows.length === 0) return [];
+  const ids = ticketRows.map((r) => String(r.id));
+  const placeholders = new Array(ids.length).fill('?').join(', ');
+
+  const [legRows, rejRows, appRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT * FROM betpulse_ticket_legs WHERE ticket_id IN (${placeholders}) ORDER BY leg_order ASC`
+      )
+      .all(...ids) as Promise<Array<Record<string, unknown>>>,
+    db
+      .prepare(`SELECT * FROM betpulse_rejected_alternatives WHERE ticket_id IN (${placeholders})`)
+      .all(...ids) as Promise<Array<Record<string, unknown>>>,
+    db
+      .prepare(`SELECT * FROM ticket_approvals WHERE ticket_id IN (${placeholders})`)
+      .all(...ids) as Promise<Array<Record<string, unknown>>>,
+  ]);
+
+  const legsByTicket = new Map<string, Stage4TicketLeg[]>();
+  for (const r of legRows) {
+    const tid = String(r.ticket_id);
+    const list = legsByTicket.get(tid) ?? [];
+    list.push({
+      id: String(r.id),
+      ticketId: tid,
+      legOrder: Number(r.leg_order),
+      predictionId: String(r.prediction_id),
+      predictionRevision: Number(r.prediction_revision ?? 1),
+      sport: String(r.sport),
+      competition: String(r.competition),
+      fixture: String(r.fixture),
+      startTime: String(r.start_time),
+      market: String(r.market),
+      selection: String(r.selection),
+      pRaw: Number(r.p_raw),
+      pCons: Number(r.p_cons),
+      odds: Number(r.odds),
+      oddsSnapshotId: String(r.odds_snapshot_id ?? ''),
+      sportybetEventId: String(r.sportybet_event_id),
+      sportybetMarketId: String(r.sportybet_market_id),
+      sportybetSpecifier: String(r.sportybet_specifier ?? ''),
+      sportybetOutcomeId: String(r.sportybet_outcome_id),
+      correlationGroup: String(r.correlation_group ?? ''),
+      legExplanation: String(r.leg_explanation ?? ''),
+    });
+    legsByTicket.set(tid, list);
+  }
+
+  const rejByTicket = new Map<string, RejectedAlternativeRecord[]>();
+  for (const r of rejRows) {
+    const tid = String(r.ticket_id);
+    const list = rejByTicket.get(tid) ?? [];
+    list.push({
+      id: String(r.id),
+      ticketId: tid,
+      predictionId: String(r.prediction_id),
+      fixture: String(r.fixture),
+      sport: String(r.sport),
+      market: String(r.market),
+      selection: String(r.selection),
+      disposition: r.disposition as RejectedAlternativeRecord['disposition'],
+      reasonCodes: JSON.parse(String(r.reason_codes_json || '[]')),
+      reasonText: String(r.reason_text ?? ''),
+      scoreDelta:
+        r.score_delta !== null && r.score_delta !== undefined ? Number(r.score_delta) : null,
+    });
+    rejByTicket.set(tid, list);
+  }
+
+  const appByTicket = new Map<string, { approvalStatus: SportyBetApprovalStatus; snapshotBundleHash: string }>();
+  for (const r of appRows) {
+    appByTicket.set(String(r.ticket_id), {
+      approvalStatus: r.approval_status as SportyBetApprovalStatus,
+      snapshotBundleHash: String(r.snapshot_bundle_hash ?? ''),
+    });
+  }
+
+  return ticketRows.map((r) => {
+    const id = String(r.id);
+    const app = appByTicket.get(id);
+    return {
+      id,
+      dateKey: String(r.date_key),
+      riskProfile: r.risk_profile as Stage4RiskProfile,
+      targetTier: r.target_tier as Stage4TargetTier,
+      version: Number(r.version ?? 1),
+      isActive: Number(r.is_active ?? 1) === 1,
+      status: r.status as Stage4Ticket['status'],
+      combinedOdds: Number(r.combined_odds ?? 0),
+      pNaive: Number(r.p_naive ?? 0),
+      pJoint: Number(r.p_joint ?? 0),
+      correlationHaircut: Number(r.correlation_haircut ?? 1),
+      expectedValue: Number(r.expected_value ?? 0),
+      shortfallReason: r.shortfall_reason ? String(r.shortfall_reason) : null,
+      explanation: String(r.explanation ?? ''),
+      policyVersion: String(r.policy_version),
+      modelVersion: String(r.model_version),
+      bookingCode: r.booking_code ? String(r.booking_code) : null,
+      shareUrl: r.share_url ? String(r.share_url) : null,
+      bookingCodeStatus: r.booking_code_status as BookingCodeStatus,
+      bookingCodeVerifiedAt: r.booking_code_verified_at ? String(r.booking_code_verified_at) : null,
+      bookingCodeError: r.booking_code_error ? String(r.booking_code_error) : null,
+      settlementStatus: r.settlement_status as PredictionStatus,
+      approvalStatus: app?.approvalStatus ?? 'PENDING',
+      snapshotBundleHash: app?.snapshotBundleHash,
+      legs: legsByTicket.get(id) ?? [],
+      rejectedAlternatives: rejByTicket.get(id) ?? [],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  });
+}
+
+export async function getActiveStage4TicketsByDate(dateKey: string): Promise<Stage4Ticket[]> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM betpulse_tickets
+       WHERE date_key = ? AND is_active = 1
+       ORDER BY risk_profile, target_tier`
+    )
+    .all(dateKey)) as Array<Record<string, unknown>>;
+  return hydrateStage4Tickets(rows);
+}
+
+export async function getStage4TicketById(ticketId: string): Promise<Stage4Ticket | null> {
+  if (!isPostgresConfigured()) return null;
+  await ensureStage4SchemaAndMigrate();
+  const row = (await db
+    .prepare(`SELECT * FROM betpulse_tickets WHERE id = ?`)
+    .get(ticketId)) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const hydrated = await hydrateStage4Tickets([row]);
+  return hydrated[0] ?? null;
+}
+
+export async function setStage4TicketApproval(params: {
+  ticketId: string;
+  approvalStatus: SportyBetApprovalStatus;
+  policyVersion: string;
+  snapshotBundleHash: string;
+  note?: string | null;
+}): Promise<void> {
+  if (!isPostgresConfigured()) return;
+  await ensureStage4SchemaAndMigrate();
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO ticket_approvals (
+        ticket_id, approval_status, policy_version, snapshot_bundle_hash, note, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (ticket_id) DO UPDATE SET
+        approval_status = excluded.approval_status,
+        policy_version = excluded.policy_version,
+        snapshot_bundle_hash = excluded.snapshot_bundle_hash,
+        note = excluded.note,
+        updated_at = excluded.updated_at`
+    )
+    .run(
+      params.ticketId,
+      params.approvalStatus,
+      params.policyVersion,
+      params.snapshotBundleHash,
+      params.note ?? null,
+      now
+    );
+}
+
+export async function updateStage4TicketBookingFields(params: {
+  id: string;
+  status?: Stage4Ticket['status'];
+  combinedOdds?: number;
+  bookingCode?: string | null;
+  shareUrl?: string | null;
+  bookingCodeStatus?: BookingCodeStatus;
+  bookingCodeVerifiedAt?: string | null;
+  bookingCodeError?: string | null;
+}): Promise<void> {
+  if (!isPostgresConfigured()) return;
+  await ensureStage4SchemaAndMigrate();
+  const existing = await getStage4TicketById(params.id);
+  if (!existing) return;
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE betpulse_tickets SET
+        status = ?,
+        combined_odds = ?,
+        booking_code = ?,
+        share_url = ?,
+        booking_code_status = ?,
+        booking_code_verified_at = ?,
+        booking_code_error = ?,
+        updated_at = ?
+       WHERE id = ?`
+    )
+    .run(
+      params.status ?? existing.status,
+      params.combinedOdds ?? existing.combinedOdds,
+      params.bookingCode !== undefined ? params.bookingCode : existing.bookingCode,
+      params.shareUrl !== undefined ? params.shareUrl : existing.shareUrl,
+      params.bookingCodeStatus ?? existing.bookingCodeStatus,
+      params.bookingCodeVerifiedAt !== undefined
+        ? params.bookingCodeVerifiedAt
+        : existing.bookingCodeVerifiedAt,
+      params.bookingCodeError !== undefined ? params.bookingCodeError : existing.bookingCodeError,
+      now,
+      params.id
+    );
+}
+
+export async function getModelValidationRegistryRows(): Promise<ModelValidationRegistryRow[]> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(`SELECT * FROM model_validation_registry ORDER BY sport, competition_group, market_family`)
+    .all()) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    sport: String(r.sport),
+    competitionGroup: String(r.competition_group),
+    marketFamily: String(r.market_family),
+    modelVersion: String(r.model_version),
+    status: r.status as ModelValidationRegistryRow['status'],
+    sampleSize: Number(r.sample_size ?? 0),
+    brierScore: r.brier_score !== null && r.brier_score !== undefined ? Number(r.brier_score) : null,
+    logLoss: r.log_loss !== null && r.log_loss !== undefined ? Number(r.log_loss) : null,
+    calibrationEce:
+      r.calibration_ece !== null && r.calibration_ece !== undefined ? Number(r.calibration_ece) : null,
+    skillVsBaseline:
+      r.skill_vs_baseline !== null && r.skill_vs_baseline !== undefined
+        ? Number(r.skill_vs_baseline)
+        : null,
+    settlementConfirmed: Number(r.settlement_confirmed ?? 0) === 1,
+    missingEvidenceSummary: String(r.missing_evidence_summary ?? ''),
+    updatedAt: String(r.updated_at),
+  }));
+}
+
+export async function getMarketRegistryRows(): Promise<MarketRegistryRow[]> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(`SELECT * FROM market_registry ORDER BY sport, canonical_market_family`)
+    .all()) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    sport: String(r.sport),
+    canonicalMarketFamily: String(r.canonical_market_family),
+    defaultLineType: String(r.default_line_type),
+    settlementRuleId: String(r.settlement_rule_id),
+    settlementConfirmed: Number(r.settlement_confirmed ?? 0) === 1,
+    sportybetMappingAvailable: Number(r.sportybet_mapping_available ?? 0) === 1,
+    notes: String(r.notes ?? ''),
+    updatedAt: String(r.updated_at),
+  }));
+}
+

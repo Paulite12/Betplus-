@@ -26,7 +26,7 @@ test('sport and market normalization preserve distinct markets', () => {
   assert.equal(normalizeSport(undefined, 'Free Basketball Tips', 'Lithuania: NKL'), 'Basketball');
   assert.equal(normalizeSport(undefined, 'Daily Table Tennis Prediction', 'TT Cup'), 'Table Tennis');
   assert.equal(normalizeSport(undefined, 'Free Ice Hockey Prediction', 'Russia: KHL'), 'Ice Hockey');
-  assert.equal(normalizeSport(undefined, 'NCAA Football', 'USA'), 'Football');
+  assert.equal(normalizeSport(undefined, 'NCAA Football', 'USA'), 'American Football');
   assert.equal(normalizeSport(undefined, 'NCAA', 'USA'), 'Unknown');
   assert.equal(normalizeSport(undefined, 'Daily Football Tips', 'England: Championship'), 'Football');
   assert.equal(normalizeSport(undefined, 'Home Wins', 'Spain: LaLiga'), 'Football');

@@ -477,18 +477,17 @@ export function buildScanDiagnostics(params: {
     // Stages 5-10 run on unique candidates (not already dropped as Stage 4 duplicates or Stages 1-3 errors)
     if (!isPrimaryDuplicateDrop) {
       const sportLow = raw.sport.toLowerCase();
-      const compContext = analyzed?.externalSignalsUsed?.join(' ') ?? '';
       const coverageSpec = getSportCoverageSpec(raw.sport);
       const validationStatus = getEffectiveSportValidationStatus(
         raw.sport,
         raw.competition,
-        compContext
+        undefined,
+        raw.market
       );
       const isDeskValidatedSport = isDeskPublicationAllowedForStatus(validationStatus);
       const isSupportedComp = isCompetitionSupportedForSport(
         raw.sport,
-        raw.competition,
-        compContext
+        raw.competition
       );
       const marketSupported = isMarketSupportedForSport(raw.sport, raw.market);
 
@@ -501,7 +500,10 @@ export function buildScanDiagnostics(params: {
           detail: `${raw.sport} is retained as source-only until an independent sport-specific model is connected.`,
         });
       } else if (sportLow === 'basketball' && !isPublishedEligible) {
-        if (!/\bnba\b/i.test(`${raw.competition} ${compContext}`) || /\bwnba\b/i.test(raw.competition)) {
+        const isValidatedNba =
+          /\bnba\b/i.test(raw.competition) &&
+          !/\b(wnba|g\s*-?\s*league|summer\s+league)\b/i.test(raw.competition);
+        if (!isValidatedNba) {
           if (isSupportedComp) {
             addReason({
               code: 'UNVALIDATED_SPORT_MODEL',
@@ -551,7 +553,16 @@ export function buildScanDiagnostics(params: {
           });
         }
       } else if (sportLow === 'football' && !isPublishedEligible) {
-        if (!marketSupported) {
+        if (raw.market.trim().toLowerCase() === 'correct score') {
+          addReason({
+            code: 'UNVALIDATED_SPORT_MODEL',
+            label: 'Football Correct Score model is TESTED (excluded from Desk)',
+            category: 'UNSUPPORTED_MARKET',
+            stage: 5,
+            detail:
+              'Correct Score computes verified Dixon-Coles 0..9x0..9 scoreline probabilities in TESTED status and remains excluded from SportyBet Desk.',
+          });
+        } else if (!marketSupported) {
           addReason({
             code: 'UNSUPPORTED_FOOTBALL_MARKET',
             label: `Unsupported football market (${raw.market})`,

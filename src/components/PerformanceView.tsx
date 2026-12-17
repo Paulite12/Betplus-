@@ -28,20 +28,40 @@ function BreakdownTable({
               <tr>
                 <th className="px-3 py-2 font-medium">Segment</th>
                 <th className="px-2 py-2 font-medium text-right">Total</th>
+                <th className="px-2 py-2 font-medium text-right">Settled</th>
                 <th className="px-2 py-2 font-medium text-right">Won</th>
                 <th className="px-2 py-2 font-medium text-right">Lost</th>
                 <th className="px-2 py-2 font-medium text-right">Void</th>
                 <th className="px-2 py-2 font-medium text-right">Pend</th>
                 <th className="px-2 py-2 font-medium text-right">Win %</th>
                 <th className="px-2 py-2 font-medium text-right">Est %</th>
+                <th className="px-2 py-2 font-medium text-right">Brier</th>
+                <th className="px-2 py-2 font-medium text-right">LogLoss</th>
                 <th className="px-3 py-2 font-medium text-right">ROI</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {rows.map((r) => (
                 <tr key={r.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">{r.key}</td>
+                  <td className="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">
+                    <div>{r.key}</div>
+                    {r.evaluationPeriod?.fromDate &&
+                      (r.evaluationPeriod.fromDate !== r.key ||
+                        r.evaluationPeriod.toDate !== r.key) && (
+                        <div className="text-[10px] font-normal text-slate-400">
+                          {r.evaluationPeriod.fromDate === r.evaluationPeriod.toDate
+                            ? r.evaluationPeriod.fromDate
+                            : `${r.evaluationPeriod.fromDate} → ${r.evaluationPeriod.toDate}`}
+                        </div>
+                      )}
+                  </td>
                   <td className="px-2 py-2 text-right font-mono tabular-nums">{r.total}</td>
+                  <td className="px-2 py-2 text-right font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
+                    <span>{r.settledNonVoid}</span>
+                    <span className="ml-1 text-[10px] text-slate-400">
+                      {r.sampleSizeSufficient ? 'ok' : '/30'}
+                    </span>
+                  </td>
                   <td className="px-2 py-2 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                     {r.won}
                   </td>
@@ -57,6 +77,12 @@ function BreakdownTable({
                   </td>
                   <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
                     {r.avgEstimatedProb !== null ? `${r.avgEstimatedProb.toFixed(1)}%` : '—'}
+                  </td>
+                  <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    {r.brierScore !== null && r.brierScore !== undefined ? r.brierScore.toFixed(4) : '—'}
+                  </td>
+                  <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    {r.logLoss !== null && r.logLoss !== undefined ? r.logLoss.toFixed(4) : '—'}
                   </td>
                   <td
                     className={`px-3 py-2 text-right font-mono font-semibold tabular-nums ${
@@ -359,7 +385,7 @@ export function PerformanceView() {
         )}
       </section>
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="grid gap-6 lg:grid-cols-2 items-start">
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
@@ -489,14 +515,11 @@ export function PerformanceView() {
         </section>
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="space-y-6">
         <BreakdownTable title="Performance by Confidence Category" rows={data.byConfidence} />
         <BreakdownTable title="Performance by Source Website" rows={data.bySource} />
         <BreakdownTable title="Performance by Sport" rows={data.bySport} />
         <BreakdownTable title="Performance by Market Type" rows={data.byMarket} />
-      </div>
-
-      <div className="grid gap-6 lg:grid-cols-2">
         <BreakdownTable title="Performance by Competition (Top 25)" rows={(data.byCompetition ?? []).slice(0, 25)} />
         <BreakdownTable title="Daily Historical Performance" rows={data.byDate} />
       </div>

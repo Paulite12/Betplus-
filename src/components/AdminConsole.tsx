@@ -505,11 +505,10 @@ export function AdminConsole({
                 </ul>
               </div>
             )}
-            <div className="grid gap-4 md:grid-cols-3">
+            <div className="grid gap-4 md:grid-cols-2">
               {(
                 [
                   { id: 'everydaywinningtips', name: 'Everyday Winning Tips', url: 'https://www.everydaywinningtips.com.ng' },
-                  { id: 'victorspredict', name: 'VictorsPredict', url: 'https://www.victorspredict.com' },
                   { id: 'bet360prediction', name: 'Bet360 Prediction', url: 'https://bet360prediction.com/' },
                 ] as const
               ).map((src) => {
@@ -860,7 +859,7 @@ export function AdminConsole({
                 Raw Collected Predictions Pool ({dateReport.dateKey || effectiveDate})
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                All raw candidate fixtures, markets, and odds extracted directly from the three source websites before independent evaluation and filtering.
+                All raw candidate fixtures, markets, and odds extracted directly from the active approved source websites before independent evaluation and filtering.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -870,9 +869,8 @@ export function AdminConsole({
                 onChange={(e) => setRawSourceFilter(e.target.value as 'ALL' | SourceId)}
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
               >
-                <option value="ALL">All 3 Websites</option>
+                <option value="ALL">All Active Sources</option>
                 <option value="everydaywinningtips">Everyday Winning Tips</option>
-                <option value="victorspredict">VictorsPredict</option>
                 <option value="bet360prediction">Bet360 Prediction</option>
               </select>
               <div className="relative">
@@ -918,7 +916,10 @@ export function AdminConsole({
                   filteredRaw.slice(0, 250).map((r) => (
                     <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="px-4 py-2">
-                        <div className="font-medium text-slate-900 dark:text-white">{r.sourceName}</div>
+                        <div className="font-medium text-slate-900 dark:text-white">
+                          {r.sourceName}
+                          {r.sourceId === 'victorspredict' ? ' (Retired Source)' : ''}
+                        </div>
                         <div className="text-[11px] text-slate-500 truncate max-w-[180px]">{r.sectionName}</div>
                       </td>
                       <td className="px-3 py-2">{r.sport}</td>

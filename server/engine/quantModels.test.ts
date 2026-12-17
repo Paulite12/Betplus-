@@ -131,8 +131,8 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
   // Source-confidence & multi-website agreement MUST NOT inflate or alter BetPulse probability or evidence
   const highHypeMultiSource = evaluateCandidateQuantitative({
     candidate: makeCandidate({
-      sourceIds: ['everydaywinningtips', 'victorspredict', 'bet360prediction'],
-      sourceNames: ['Everyday Winning Tips', 'VictorsPredict', 'Bet360 Prediction'],
+      sourceIds: ['everydaywinningtips', 'bet360prediction'],
+      sourceNames: ['Everyday Winning Tips', 'Bet360 Prediction'],
       sourceAttributions: [
         {
           sourceId: 'everydaywinningtips',
@@ -146,8 +146,8 @@ test('evaluateCandidateQuantitative uses sport-specific methodology and preserve
           sourceWinProb: 0.99,
         },
         {
-          sourceId: 'victorspredict',
-          sourceName: 'VictorsPredict',
+          sourceId: 'bet360prediction',
+          sourceName: 'Bet360 Prediction',
           sectionName: 'Bankers',
           sectionUrl: 'https://example.com/2',
           originalSelection: '1',
@@ -370,4 +370,91 @@ test('unsupported football markets and unvalidated sports are never marked model
   const unknownSport = evaluateCandidateQuantitative({ candidate: makeCandidate({ sport: 'Unknown' }) });
   assert.equal(unknownSport.hasMarketModelCoverage, false);
   assert.equal(unknownSport.estimatedProbability, 0.5);
+  assert.equal(unknownSport.modelEvaluation.modelProbability, null);
 });
+
+test('Football Correct Score uses calibrated Dixon-Coles scoreline matrix (no synthetic 0.24) and stays TESTED', () => {
+  const m = computeFootballPoissonMatrix(1.65, 1.15);
+  const gridSum = Object.values(m.scorelineProbabilities).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(gridSum - 1) < 1e-4, `Scoreline grid sum ${gridSum} must equal 1.0`);
+
+  const research = {
+    fixtureKey: '2026-12-03::football::homefc::awayfc',
+    fetchedAt: '2026-12-03T06:55:00.000Z',
+    providersQueried: ['Football-Data.org'],
+    eventVerification: { provider: 'Football-Data.org', status: 'SCHEDULED' },
+    standingsContext: {
+      provider: 'Football-Data.org',
+      competitionName: 'Premier League',
+      homeGoalsForPerGame: 1.8,
+      homeGoalsAgainstPerGame: 0.9,
+      awayGoalsForPerGame: 1.0,
+      awayGoalsAgainstPerGame: 1.5,
+      homePlayed: 14,
+      awayPlayed: 14,
+      homePoints: 28,
+      awayPoints: 16,
+    },
+    notes: ['Standings loaded'],
+  };
+
+  const cs10 = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ market: 'Correct Score', selection: '1-0', bestOdds: 7.5 }),
+    research,
+  });
+  assert.equal(cs10.validationStatus, 'TESTED');
+  assert.equal(cs10.isModelValidated, false);
+  assert.equal(cs10.hasMarketModelCoverage, false);
+  assert.ok(cs10.modelEvaluation.modelProbability !== null);
+  assert.notEqual(cs10.modelEvaluation.modelProbability, 0.24);
+  assert.ok(
+    cs10.modelEvaluation.modelProbability! > 0.04 && cs10.modelEvaluation.modelProbability! < 0.2,
+    `Expected realistic 1-0 Dixon-Coles probability, got ${cs10.modelEvaluation.modelProbability}`
+  );
+  assert.equal(cs10.modelEvaluation.dataFreshness.isFresh, true);
+  assert.equal(cs10.modelEvaluation.settlementSupport, 'SUPPORTED');
+
+  // Without empirical team stats, Correct Score stays null (no generic prior fabricated)
+  const csNoStats = evaluateCandidateQuantitative({
+    candidate: makeCandidate({ market: 'Correct Score', selection: '2-1', bestOdds: 8.5 }),
+  });
+  assert.equal(csNoStats.modelEvaluation.modelProbability, null);
+  assert.equal(csNoStats.modelEvaluation.dataQuality, 'MISSING');
+});
+
+test('modelEvaluation keeps source, bookmaker, and model probabilities separate and excludes G League / Badminton', () => {
+  const gLeague = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Basketball',
+      competition: 'NBA G League',
+      fixture: 'South Bay vs Santa Cruz',
+      homeTeam: 'South Bay',
+      awayTeam: 'Santa Cruz',
+      market: 'Match Winner',
+      selection: 'South Bay Win (1)',
+      bestOdds: 1.65,
+    }),
+  });
+  assert.equal(gLeague.isModelValidated, false);
+  assert.equal(gLeague.validationStatus, 'SOURCE_ONLY');
+  assert.equal(gLeague.modelEvaluation.modelProbability, null);
+  assert.equal(gLeague.modelEvaluation.sourcePublishedProbability, 0.55);
+  assert.ok(gLeague.modelEvaluation.bookmakerImpliedProbability !== null);
+
+  const badminton = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Badminton',
+      competition: 'BWF World Tour',
+      fixture: 'Player A vs Player B',
+      homeTeam: 'Player A',
+      awayTeam: 'Player B',
+      market: 'Match Winner',
+      selection: 'Player A Win (1)',
+      bestOdds: 1.5,
+    }),
+  });
+  assert.equal(badminton.validationStatus, 'UNSUPPORTED');
+  assert.equal(badminton.isModelValidated, false);
+  assert.equal(badminton.modelEvaluation.modelProbability, null);
+});
+

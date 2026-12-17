@@ -10,10 +10,13 @@ import type {
   SourceCoverageReport,
   SourceId,
 } from '../src/types/prediction';
+import { Bet360PredictionAdapter } from './collectors/adapters/bet360PredictionAdapter';
+import { EverydayWinningTipsAdapter } from './collectors/adapters/everydayWinningTipsAdapter';
 import { collectBet360Prediction } from './collectors/bet360Prediction';
 import { deduplicateRawPool } from './collectors/deduplicator';
 import { collectEverydayWinningTips } from './collectors/everydayWinningTips';
-import { collectVictorsPredict } from './collectors/victorsPredict';
+import { isSourceRetired } from './collectors/sourceRegistry';
+import { runSourceScan } from './collectors/sourceScanEngine';
 import {
   ACTIVE_MODEL_VERSION,
   getAnalyzedPredictionsByDate,
@@ -45,6 +48,7 @@ import { formatLagosDisplayDate, getLagosDateKey } from './logic/marketMath';
 import { isPostgresConfigured } from './postgresDb';
 import {
   buildDailySportyBetDesk,
+  verifyAllSportyBetHistoryCodes,
   verifySportyBetCandidatesForDate,
 } from './sportybet/deskService';
 
@@ -168,20 +172,16 @@ export async function runDailyAnalysisPipeline(options: {
       ) => Promise<{ coverage: SourceCoverageReport; rawPredictions: RawPrediction[] }>;
     }> = [];
 
+    if (options.onlySourceId && isSourceRetired(options.onlySourceId)) {
+      throw new Error(`Source "${options.onlySourceId}" is permanently retired and cannot be scanned.`);
+    }
+
     if (!options.onlySourceId || options.onlySourceId === 'everydaywinningtips') {
       collectorTasks.push({
         sourceId: 'everydaywinningtips',
         sourceName: 'Everyday Winning Tips',
         baseUrl: 'https://www.everydaywinningtips.com.ng/',
         run: (onProg) => collectEverydayWinningTips(dateKey, dateKey, onProg),
-      });
-    }
-    if (!options.onlySourceId || options.onlySourceId === 'victorspredict') {
-      collectorTasks.push({
-        sourceId: 'victorspredict',
-        sourceName: 'VictorsPredict',
-        baseUrl: 'https://www.victorspredict.com/',
-        run: (onProg) => collectVictorsPredict(dateKey, dateKey, onProg),
       });
     }
     if (!options.onlySourceId || options.onlySourceId === 'bet360prediction') {
@@ -198,84 +198,143 @@ export async function runDailyAnalysisPipeline(options: {
       currentStage: 'SCANNING_SOURCES',
       processedItems: 1,
       totalItems: totalSteps,
-      checkpointPatch: { message: `Starting ${collectorTasks.length} source collector(s)...` },
+      checkpointPatch: { message: `Scanning ${collectorTasks.length} source(s) concurrently...` },
     });
-
-    // Run one source collector at a time to cap peak memory on constrained instances.
-    const collectorResults: Array<
-      | { status: 'fulfilled'; value: { coverage: SourceCoverageReport; rawPredictions: RawPrediction[] } }
-      | { status: 'rejected'; reason: unknown }
-    > = [];
-    const completedSources: SourceId[] = [];
-
-    for (let idx = 0; idx < collectorTasks.length; idx++) {
-      const task = collectorTasks[idx];
-      await updateJobProgress({
-        currentStage: `SCANNING_${task.sourceId.toUpperCase()}`,
-        processedItems: idx * 10 + 1,
-        totalItems: totalSteps,
-        checkpointPatch: {
-          currentSource: task.sourceId,
-          completedSources: [...completedSources],
-          message: `Scanning ${task.sourceName}...`,
-        },
-      });
-      try {
-        const value = await task.run(async (info) => {
-          const frac = info.totalSections > 0 ? Math.min(1, info.completedSections / info.totalSections) : 0;
-          await updateJobProgress({
-            currentStage: `SCANNING_${task.sourceId.toUpperCase()}`,
-            processedItems: idx * 10 + Math.round(frac * 9),
-            totalItems: totalSteps,
-            checkpointPatch: {
-              currentSource: task.sourceId,
-              completedSources: [...completedSources],
-              completedSections: info.completedSections,
-              totalSections: info.totalSections,
-              message: `${task.sourceName}: scanned ${info.completedSections}/${info.totalSections} section(s)`,
-            },
-          });
-        });
-        completedSources.push(task.sourceId);
-        collectorResults.push({ status: 'fulfilled', value });
-      } catch (reason) {
-        collectorResults.push({ status: 'rejected', reason });
-      }
-    }
 
     const collected: Array<{ coverage: SourceCoverageReport; rawPredictions: RawPrediction[] }> = [];
     const collectorFailures: SourceCoverageReport[] = [];
-    collectorResults.forEach((result, index) => {
-      const task = collectorTasks[index];
-      if (result.status === 'fulfilled') {
-        collected.push(result.value);
-        return;
+    const completedSources: SourceId[] = [];
+
+    if (!options.onlySourceId && collectorTasks.length > 1) {
+      const progressBySource = new Map<SourceId, { completedSections: number; totalSections: number }>();
+      try {
+        const scanRes = await runSourceScan({
+          adapters: [new EverydayWinningTipsAdapter(), new Bet360PredictionAdapter()],
+          dateKey,
+          triggerType: options.triggerType,
+          persistToDb: true,
+          onProgress: async (info) => {
+            progressBySource.set(info.sourceId, {
+              completedSections: info.completedSections,
+              totalSections: info.totalSections,
+            });
+            let totalCompleted = 0;
+            let totalSections = 0;
+            for (const p of progressBySource.values()) {
+              totalCompleted += p.completedSections;
+              totalSections += p.totalSections;
+            }
+            const frac = totalSections > 0 ? Math.min(1, totalCompleted / totalSections) : 0;
+            await updateJobProgress({
+              currentStage: 'SCANNING_SOURCES',
+              processedItems: Math.max(1, Math.round(frac * collectorTasks.length * 10)),
+              totalItems: totalSteps,
+              checkpointPatch: {
+                currentSource: info.sourceId,
+                completedSections: totalCompleted,
+                totalSections,
+                message: `Scanning sources in parallel (${totalCompleted}/${totalSections} sections)...`,
+              },
+            });
+          },
+        });
+
+        for (const cov of scanRes.coverageReports) {
+          const sourceRaw = scanRes.rawPredictions.filter((r) => r.sourceId === cov.sourceId);
+          if (cov.scanStatus === 'FAILED' && !cov.reachable) {
+            collectorFailures.push(cov);
+          } else {
+            completedSources.push(cov.sourceId);
+            collected.push({ coverage: cov, rawPredictions: sourceRaw });
+          }
+        }
+      } catch (reason) {
+        const errorMessage = reason instanceof Error ? reason.message : String(reason);
+        for (const task of collectorTasks) {
+          collectorFailures.push({
+            sourceId: task.sourceId,
+            sourceName: task.sourceName,
+            baseUrl: task.baseUrl,
+            reachable: false,
+            robotsAllowed: false,
+            scanStatus: 'FAILED',
+            sectionsDiscovered: 0,
+            sectionsAccessed: 0,
+            sectionsScanned: 0,
+            sectionsFailed: 1,
+            sectionsRestricted: 0,
+            sectionsUnscanned: 0,
+            rawPredictionsCollected: 0,
+            uniqueFixturesCollected: 0,
+            marketsCollected: 0,
+            duplicateEntries: 0,
+            staleOrInvalidEntries: 0,
+            layoutFingerprint: '',
+            layoutChanged: false,
+            errorMessage,
+            sections: [],
+          });
+        }
       }
-      const errorMessage = result.reason instanceof Error ? result.reason.message : String(result.reason);
-      collectorFailures.push({
-        sourceId: task.sourceId,
-        sourceName: task.sourceName,
-        baseUrl: task.baseUrl,
-        reachable: false,
-        robotsAllowed: false,
-        scanStatus: 'FAILED',
-        sectionsDiscovered: 0,
-        sectionsAccessed: 0,
-        sectionsScanned: 0,
-        sectionsFailed: 1,
-        sectionsRestricted: 0,
-        sectionsUnscanned: 0,
-        rawPredictionsCollected: 0,
-        uniqueFixturesCollected: 0,
-        marketsCollected: 0,
-        duplicateEntries: 0,
-        staleOrInvalidEntries: 0,
-        layoutFingerprint: '',
-        layoutChanged: false,
-        errorMessage,
-        sections: [],
-      });
-    });
+    } else {
+      for (let idx = 0; idx < collectorTasks.length; idx++) {
+        const task = collectorTasks[idx];
+        await updateJobProgress({
+          currentStage: `SCANNING_${task.sourceId.toUpperCase()}`,
+          processedItems: idx * 10 + 1,
+          totalItems: totalSteps,
+          checkpointPatch: {
+            currentSource: task.sourceId,
+            completedSources: [...completedSources],
+            message: `Scanning ${task.sourceName}...`,
+          },
+        });
+        try {
+          const value = await task.run(async (info) => {
+            const frac = info.totalSections > 0 ? Math.min(1, info.completedSections / info.totalSections) : 0;
+            await updateJobProgress({
+              currentStage: `SCANNING_${task.sourceId.toUpperCase()}`,
+              processedItems: idx * 10 + Math.round(frac * 9),
+              totalItems: totalSteps,
+              checkpointPatch: {
+                currentSource: task.sourceId,
+                completedSources: [...completedSources],
+                completedSections: info.completedSections,
+                totalSections: info.totalSections,
+                message: `${task.sourceName}: scanned ${info.completedSections}/${info.totalSections} section(s)`,
+              },
+            });
+          });
+          completedSources.push(task.sourceId);
+          collected.push(value);
+        } catch (reason) {
+          const errorMessage = reason instanceof Error ? reason.message : String(reason);
+          collectorFailures.push({
+            sourceId: task.sourceId,
+            sourceName: task.sourceName,
+            baseUrl: task.baseUrl,
+            reachable: false,
+            robotsAllowed: false,
+            scanStatus: 'FAILED',
+            sectionsDiscovered: 0,
+            sectionsAccessed: 0,
+            sectionsScanned: 0,
+            sectionsFailed: 1,
+            sectionsRestricted: 0,
+            sectionsUnscanned: 0,
+            rawPredictionsCollected: 0,
+            uniqueFixturesCollected: 0,
+            marketsCollected: 0,
+            duplicateEntries: 0,
+            staleOrInvalidEntries: 0,
+            layoutFingerprint: '',
+            layoutChanged: false,
+            errorMessage,
+            sections: [],
+          });
+        }
+      }
+    }
 
     // If retrying a single source, merge with existing today's coverage reports & preserved raw predictions
     let coverageReports: SourceCoverageReport[] = [...collected.map((c) => c.coverage), ...collectorFailures];
@@ -387,8 +446,16 @@ export async function runDailyAnalysisPipeline(options: {
     });
     await saveScanDiagnostics(diagnostics);
 
+    // Automatically verify all SportyBet booking codes (pre-kickoff share checks & settled outcomes) after each scan
+    const codeVerif = await verifyAllSportyBetHistoryCodes({ triggerResultsCheck: true }).catch((err) => {
+      console.warn('[sportybet] post-scan history code verification warn:', err);
+      return null;
+    });
+
     // Booking-code generation is intentionally manual and requires explicit user approval.
-    const sportybetSummary = 'not generated — awaiting explicit user approval';
+    const sportybetSummary = codeVerif
+      ? `codes verified (${codeVerif.totals.won} WON, ${codeVerif.totals.lost} LOST, ${codeVerif.totals.pending} PENDING); new codes await explicit user approval`
+      : 'not generated — awaiting explicit user approval';
 
     const alertSuffix =
       regressionAlerts.length > 0 ? ` Alerts: ${regressionAlerts.length} section regression(s).` : '';
@@ -410,6 +477,7 @@ export async function runDailyAnalysisPipeline(options: {
         geminiError,
         externalStats,
         sportybetSummary,
+        codeVerification: codeVerif,
         regressionAlerts,
         diagnosticsReconciled: diagnostics.reconciliation.isReconciled,
         diagnosticsCategoryTotals: diagnostics.categoryTotals,
@@ -503,11 +571,18 @@ export async function runScheduledResultsCheck(targetDateKey?: string): Promise<
     });
     const res = await runResultsVerification(targetDateKey);
     const slipsSettled = await syncSportyBetSlipsSettlement(targetDateKey);
+    const codeVerif = await verifyAllSportyBetHistoryCodes({
+      dateKey: targetDateKey,
+      triggerResultsCheck: false,
+    }).catch((err) => {
+      console.warn('[sportybet] post-results history code verification warn:', err);
+      return null;
+    });
     await updateScanLog(logId, {
       status: 'COMPLETE',
       finishedAt: new Date().toISOString(),
-      summary: `Results check complete: ${res.checked} checked, ${res.settled} settled, ${res.unconfirmed} unconfirmed, ${res.stillPending} pending (${slipsSettled} SportyBet slip(s) updated).`,
-      details: { ...res, slipsSettled },
+      summary: `Results check complete: ${res.checked} checked, ${res.settled} settled, ${res.unconfirmed} unconfirmed, ${res.stillPending} pending (${slipsSettled} SportyBet slip(s) updated${codeVerif ? `; codes ${codeVerif.totals.won} WON / ${codeVerif.totals.lost} LOST / ${codeVerif.totals.pending} PENDING` : ''}).`,
+      details: { ...res, slipsSettled, codeVerification: codeVerif },
       errorMessage: null,
     });
     return res;

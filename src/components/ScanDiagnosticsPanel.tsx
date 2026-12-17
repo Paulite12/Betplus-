@@ -49,6 +49,16 @@ const VALIDATION_STATUS_META: Record<
     badgeClass:
       'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
   },
+  SOURCE_ONLY: {
+    label: 'SOURCE ONLY',
+    badgeClass:
+      'border-zinc-200 bg-zinc-100 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300',
+  },
+  UNSUPPORTED: {
+    label: 'UNSUPPORTED',
+    badgeClass:
+      'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/60 dark:text-rose-300',
+  },
 };
 
 function ModelCoverageMatrixSection({
@@ -79,7 +89,13 @@ function ModelCoverageMatrixSection({
       total: sports.length,
       production: sports.filter((s) => s.validationStatus === 'PRODUCTION_READY').length,
       validated: sports.filter((s) => s.validationStatus === 'VALIDATED').length,
-      tested: sports.filter((s) => s.validationStatus === 'TESTED').length,
+      tested: sports.filter(
+        (s) =>
+          s.validationStatus === 'TESTED' ||
+          s.validationStatus === 'IMPLEMENTED' ||
+          s.validationStatus === 'SOURCE_ONLY' ||
+          s.validationStatus === 'UNSUPPORTED'
+      ).length,
     };
   }, [coverage]);
 
@@ -102,7 +118,7 @@ function ModelCoverageMatrixSection({
             )}
           </div>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Transparent publication safety boundary: {counts.production} Production Ready, {counts.validated} Validated, and {counts.tested} Tested (shadow-calibrated, excluded from SportyBet Desk until verified).
+            Transparent publication safety boundary: {counts.production} Production Ready, {counts.validated} Validated, and {counts.tested} Gated / Source-Only / Unsupported (excluded from SportyBet Desk until verified).
           </p>
         </div>
 
@@ -111,7 +127,7 @@ function ModelCoverageMatrixSection({
             [
               { id: 'ALL', label: `All (${counts.total})` },
               { id: 'DESK', label: `Desk Allowed (${counts.production + counts.validated})` },
-              { id: 'GATED', label: `Gated / Tested (${counts.tested})` },
+              { id: 'GATED', label: `Gated / Restricted (${counts.tested})` },
             ] as const
           ).map((btn) => (
             <button

@@ -324,6 +324,7 @@ export async function analyzeCandidates(
         methodology: quant.methodology,
         alternativeMarketsEvaluated: [],
         externalSignalsUsed: quant.externalSignalsUsed,
+        modelEvaluation: quant.modelEvaluation,
       });
       continue;
     }
@@ -343,15 +344,15 @@ export async function analyzeCandidates(
 
   const aiInsights = new Map<string, GeminiBatchItemResult>();
   if (ai && prioritizedForGemini.length > 0) {
-    const batchSize = 24;
+    const batchSize = 30;
     const batches: Array<typeof activeBatch> = [];
     for (let i = 0; i < prioritizedForGemini.length; i += batchSize) {
       batches.push(prioritizedForGemini.slice(i, i + batchSize));
     }
 
     let abortedGemini = false;
-    for (let i = 0; i < batches.length && !abortedGemini; i += 2) {
-      const slice = batches.slice(i, i + 2);
+    for (let i = 0; i < batches.length && !abortedGemini; i += 3) {
+      const slice = batches.slice(i, i + 3);
       const settledBatches = await Promise.allSettled(
         slice.map((b) =>
           runGeminiBatchEvaluation(
@@ -570,6 +571,7 @@ export async function analyzeCandidates(
         note: a.note,
       })),
       externalSignalsUsed: quant.externalSignalsUsed,
+      modelEvaluation: quant.modelEvaluation,
     });
   }
 

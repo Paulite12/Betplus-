@@ -64,8 +64,8 @@ function makeCandidate(overrides: Partial<DeduplicatedCandidate> = {}): Deduplic
   };
 }
 
-test('MODEL_COVERAGE_MATRIX documents all 11 sports with explicit validation tiers', () => {
-  const expectedSports = [
+test('MODEL_COVERAGE_MATRIX documents all 12 sports with explicit validation tiers and metadata', () => {
+  const expectedModelledSports = [
     'Football',
     'Basketball',
     'Ice Hockey',
@@ -78,8 +78,8 @@ test('MODEL_COVERAGE_MATRIX documents all 11 sports with explicit validation tie
     'Field Hockey',
     'Esports',
   ];
-  assert.equal(MODEL_COVERAGE_MATRIX.length, 11);
-  for (const s of expectedSports) {
+  assert.equal(MODEL_COVERAGE_MATRIX.length, 12);
+  for (const s of expectedModelledSports) {
     const spec = MODEL_COVERAGE_MATRIX.find((x) => x.sport === s);
     assert.ok(spec, `Missing coverage entry for ${s}`);
     assert.ok(spec.supportedMarkets.length >= 3);
@@ -87,18 +87,33 @@ test('MODEL_COVERAGE_MATRIX documents all 11 sports with explicit validation tie
     assert.ok(spec.statisticalDataRequirements.length >= 1);
     assert.ok(spec.freeDataSources.length >= 1);
     assert.ok(spec.knownLimitations.length >= 1);
+    assert.ok(spec.dataFreshnessPolicy);
+    assert.ok(spec.calibrationEvidence);
+    assert.ok(spec.settlementAvailability);
   }
+  const badmintonSpec = MODEL_COVERAGE_MATRIX.find((x) => x.sport === 'Badminton');
+  assert.ok(badmintonSpec);
+  assert.equal(badmintonSpec.validationStatus, 'UNSUPPORTED');
+  assert.equal(badmintonSpec.deskPublishAllowed, false);
 
   assert.equal(getEffectiveSportValidationStatus('Football', 'Premier League'), 'PRODUCTION_READY');
+  assert.equal(getEffectiveSportValidationStatus('Football', 'Premier League', undefined, 'Correct Score'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: NBA'), 'VALIDATED');
+  assert.equal(getEffectiveSportValidationStatus('Basketball', 'NBA G League'), 'SOURCE_ONLY');
+  assert.equal(getEffectiveSportValidationStatus('Basketball', 'NBA Summer League'), 'SOURCE_ONLY');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: WNBA'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: NCAA Basketball'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Ice Hockey', 'USA: NHL'), 'VALIDATED');
   assert.equal(getEffectiveSportValidationStatus('Tennis', 'ATP Tour'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Baseball', 'USA: MLB'), 'TESTED');
+  assert.equal(getEffectiveSportValidationStatus('Badminton', 'BWF World Tour'), 'UNSUPPORTED');
+  assert.equal(getEffectiveSportValidationStatus('Esports', 'Dota 2 DreamLeague'), 'TESTED');
+  assert.equal(getEffectiveSportValidationStatus('Esports', 'CS2 ESL Pro League'), 'SOURCE_ONLY');
   assert.equal(isDeskPublicationAllowedForStatus('PRODUCTION_READY'), true);
   assert.equal(isDeskPublicationAllowedForStatus('VALIDATED'), true);
   assert.equal(isDeskPublicationAllowedForStatus('TESTED'), false);
+  assert.equal(isDeskPublicationAllowedForStatus('SOURCE_ONLY'), false);
+  assert.equal(isDeskPublicationAllowedForStatus('UNSUPPORTED'), false);
   assert.equal(isDeskPublicationAllowedForStatus('IMPLEMENTED'), false);
 });
 
@@ -1018,8 +1033,41 @@ test('Unknown competitions, unverified fixtures, and unsupported markets stay ex
   assert.equal(nbaQuarterProp.hasMarketModelCoverage, false);
   assert.equal(nbaQuarterProp.estimatedProbability, 0.5);
 
-  // 5. Verified NHL with empirical stats + Puck Line -1.5
+  // 5. Verified NHL with empirical stats: Match Winner (incl. OT) passes empirical backtest (VALIDATED),
+  // whereas empirical Puck Line -1.5 failed positive Brier skill on 2024/25 NHL and stays TESTED cleanly.
   const validNhl = evaluateCandidateQuantitative({
+    candidate: makeCandidate({
+      sport: 'Ice Hockey',
+      competition: 'USA: NHL',
+      fixture: 'Edmonton Oilers vs San Jose Sharks',
+      homeTeam: 'Edmonton Oilers',
+      awayTeam: 'San Jose Sharks',
+      market: 'Match Winner (incl. OT)',
+      selection: 'Edmonton Oilers Win (1)',
+      bestOdds: 1.65,
+    }),
+    research: {
+      fixtureKey: '2026-12-14::ice hockey::edm::sjs',
+      providersQueried: ['ESPN'],
+      eventVerification: { provider: 'ESPN', status: 'SCHEDULED', competitionName: 'NHL' },
+      standingsContext: {
+        provider: 'ESPN',
+        competitionName: 'NHL',
+        homeGoalsForPerGame: 3.45,
+        homeGoalsAgainstPerGame: 2.75,
+        awayGoalsForPerGame: 2.55,
+        awayGoalsAgainstPerGame: 3.35,
+        homeRecentForm: ['W', 'W', 'W', 'W', 'L'],
+        awayRecentForm: ['L', 'L', 'L', 'L', 'W'],
+      },
+      notes: [],
+    },
+  });
+  assert.equal(validNhl.validationStatus, 'VALIDATED');
+  assert.equal(validNhl.hasMarketModelCoverage, true);
+  assert.ok(validNhl.estimatedProbability > 0.5 && validNhl.estimatedProbability < 0.9);
+
+  const untestedPuckLineNhl = evaluateCandidateQuantitative({
     candidate: makeCandidate({
       sport: 'Ice Hockey',
       competition: 'USA: NHL',
@@ -1047,9 +1095,8 @@ test('Unknown competitions, unverified fixtures, and unsupported markets stay ex
       notes: [],
     },
   });
-  assert.equal(validNhl.validationStatus, 'VALIDATED');
-  assert.equal(validNhl.hasMarketModelCoverage, true);
-  assert.ok(validNhl.estimatedProbability > 0.5 && validNhl.estimatedProbability < 0.9);
+  assert.equal(untestedPuckLineNhl.validationStatus, 'TESTED');
+  assert.equal(untestedPuckLineNhl.isModelValidated, false);
 });
 
 test('Release-readiness regressions: whole-line team totals, wrong units, F5/1st-map props, and odds-only fallbacks are blocked', () => {
@@ -1180,7 +1227,7 @@ test('All 11 sports connect through quantModels + gatekeeper + ScanDiagnostics c
     { sport: 'Esports', competition: 'Dota 2 DreamLeague', market: 'Over 2.5 Maps', selection: 'Over 2.5 Maps', expectValidated: false },
   ];
 
-  assert.equal(MODEL_COVERAGE_MATRIX.length, 11);
+  assert.equal(MODEL_COVERAGE_MATRIX.length, 12);
 
   for (const item of sportsFixtures) {
     const cand = makeCandidate({
@@ -1198,7 +1245,59 @@ test('All 11 sports connect through quantModels + gatekeeper + ScanDiagnostics c
     if (!item.expectValidated) {
       assert.equal(quant.hasMarketModelCoverage, false, `${item.sport} TESTED model must keep hasMarketModelCoverage=false`);
       assert.equal(quant.estimatedProbability, 0.5, `${item.sport} missing/TESTED model must hold neutral published probability`);
+      assert.equal(quant.modelEvaluation.modelProbability, null);
     }
   }
 });
+
+test('Baseball tracks starting pitcher ERA provenance vs missing ERA honestly', () => {
+  const withPitchers = evaluateBaseballModel({
+    homeTeam: 'Yankees',
+    awayTeam: 'Red Sox',
+    market: 'Match Winner',
+    selection: 'Yankees Win (1)',
+    homeRunsFor: 5.1,
+    homeRunsAgainst: 3.9,
+    awayRunsFor: 4.4,
+    awayRunsAgainst: 4.5,
+    homePitcherEra: 2.85,
+    awayPitcherEra: 4.95,
+    homePitcherEraSource: 'MLB Stats',
+    awayPitcherEraSource: 'MLB Stats',
+    pitcherEraUpdatedAt: '2026-12-14T12:00:00.000Z',
+  });
+  assert.equal(withPitchers.hasMeasuredStarterOrLineupData, true);
+  assert.ok(withPitchers.dataSourceNotes?.some((n) => n.includes('MLB Stats')));
+
+  const noPitchers = evaluateBaseballModel({
+    homeTeam: 'Yankees',
+    awayTeam: 'Red Sox',
+    market: 'Match Winner',
+    selection: 'Yankees Win (1)',
+    homeRunsFor: 5.1,
+    homeRunsAgainst: 3.9,
+    awayRunsFor: 4.4,
+    awayRunsAgainst: 4.5,
+  });
+  assert.equal(noPitchers.hasMeasuredStarterOrLineupData, false);
+  assert.ok(noPitchers.risks.some((r) => /pitcher ERA unavailable/i.test(r)));
+});
+
+test('Basketball G League and Summer League are explicitly rejected from NBA Desk model evaluation', () => {
+  const gLeague = evaluateBasketballModel({
+    competition: 'USA: NBA G League',
+    homeTeam: 'South Bay Lakers',
+    awayTeam: 'Santa Cruz Warriors',
+    market: 'Match Winner',
+    selection: 'South Bay Lakers Win (1)',
+    homePpg: 118,
+    homePapg: 112,
+    awayPpg: 114,
+    awayPapg: 115,
+    verifiedFixture: true,
+  });
+  assert.equal(gLeague.probability, null);
+  assert.equal(gLeague.hasSufficientStats, false);
+});
+
 

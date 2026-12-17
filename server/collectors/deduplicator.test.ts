@@ -35,8 +35,8 @@ test('deduplicator merges identical fixture+market+selection across sources whil
     {
       ...baseRaw,
       id: '2',
-      sourceId: 'victorspredict',
-      sourceName: 'VictorsPredict',
+      sourceId: 'bet360prediction',
+      sourceName: 'Bet360 Prediction',
       market: 'Match Winner',
       selection: 'Arsenal Win (1)',
       odds: 1.80,

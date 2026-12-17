@@ -42,20 +42,20 @@ test('mergeJobCheckpoint preserves completedSources and merges detail maps', () 
   const merged = mergeJobCheckpoint(
     {
       completedSources: ['everydaywinningtips'],
-      currentSource: 'victorspredict',
+      currentSource: 'bet360prediction',
       completedSections: 10,
       details: { a: 1 },
     },
     {
-      completedSources: ['victorspredict', 'everydaywinningtips'],
-      currentSource: 'bet360prediction',
+      completedSources: ['bet360prediction', 'everydaywinningtips'],
+      currentSource: null,
       completedSections: 18,
       details: { b: 2 },
     }
   );
 
-  assert.deepEqual(merged.completedSources, ['everydaywinningtips', 'victorspredict']);
-  assert.equal(merged.currentSource, 'bet360prediction');
+  assert.deepEqual(merged.completedSources, ['everydaywinningtips', 'bet360prediction']);
+  assert.equal(merged.currentSource, null);
   assert.equal(merged.completedSections, 18);
   assert.deepEqual(merged.details, { a: 1, b: 2 });
 });

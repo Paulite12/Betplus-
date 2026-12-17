@@ -1,4 +1,11 @@
-import type { AnalyzedPrediction, SportyBetSlipSelection } from '../../src/types/prediction';
+import crypto from 'node:crypto';
+import type {
+  AnalyzedPrediction,
+  OddsSnapshotRecord,
+  SportyBetAvailabilityStatus,
+  SportyBetSlipSelection,
+} from '../../src/types/prediction';
+import { ODDS_SNAPSHOT_TTL_MS } from '../engine/eligibilityService';
 import { getLagosDateKey } from '../logic/marketMath';
 import {
   formatStartTimeLagos,
@@ -9,6 +16,74 @@ import {
   type MatchedCandidate,
   type SportyBetRawEvent,
 } from './slipBuilder';
+
+export function toOddsSnapshotRecord(params: {
+  dateKey: string;
+  predictionId: string;
+  sourceOdds: number | null;
+  sportybetEventId: string;
+  sportybetMarketId: string;
+  sportybetSpecifier: string;
+  sportybetOutcomeId: string;
+  sportybetMarketDesc: string;
+  sportybetOutcomeDesc: string;
+  sportybetOdds: number;
+  availabilityStatus: SportyBetAvailabilityStatus;
+  fetchedAt?: Date;
+  ttlMs?: number;
+}): OddsSnapshotRecord {
+  const fetchedDate = params.fetchedAt ?? new Date();
+  const fetchedAt = fetchedDate.toISOString();
+  const expiresAt = new Date(fetchedDate.getTime() + (params.ttlMs ?? ODDS_SNAPSHOT_TTL_MS)).toISOString();
+  const spec = params.sportybetSpecifier ?? '';
+  const id = crypto
+    .createHash('sha1')
+    .update(
+      `${params.dateKey}|${params.predictionId}|${params.sportybetEventId}|${params.sportybetMarketId}|${spec}|${params.sportybetOutcomeId}|${params.sportybetOdds}|${fetchedAt}`
+    )
+    .digest('hex')
+    .slice(0, 16);
+
+  return {
+    id,
+    dateKey: params.dateKey,
+    predictionId: params.predictionId,
+    sportybetEventId: params.sportybetEventId,
+    sportybetMarketId: params.sportybetMarketId,
+    sportybetSpecifier: spec,
+    sportybetOutcomeId: params.sportybetOutcomeId,
+    sportybetMarketDesc: params.sportybetMarketDesc,
+    sportybetOutcomeDesc: params.sportybetOutcomeDesc,
+    sportybetOdds: params.sportybetOdds,
+    sourceOdds: params.sourceOdds,
+    availabilityStatus: params.availabilityStatus,
+    fetchedAt,
+    expiresAt,
+  };
+}
+
+export function buildOddsSnapshotsFromVerification(
+  dateKey: string,
+  matchedCandidates: MatchedCandidate[],
+  fetchedAt: Date = new Date()
+): OddsSnapshotRecord[] {
+  return matchedCandidates.map((m) =>
+    toOddsSnapshotRecord({
+      dateKey,
+      predictionId: m.prediction.id,
+      sourceOdds: m.prediction.odds,
+      sportybetEventId: m.sportybetEventId,
+      sportybetMarketId: m.sportybetMarketId,
+      sportybetSpecifier: m.sportybetSpecifier,
+      sportybetOutcomeId: m.sportybetOutcomeId,
+      sportybetMarketDesc: m.sportybetMarketDesc,
+      sportybetOutcomeDesc: m.sportybetOutcomeDesc,
+      sportybetOdds: m.sportybetOdds,
+      availabilityStatus: m.availabilityStatus,
+      fetchedAt,
+    })
+  );
+}
 
 const SPORTYBET_BASE = 'https://www.sportybet.com/api/ng';
 const SPORTYBET_HEADERS = {
@@ -184,7 +259,9 @@ export async function verifyPredictionsOnSportyBet(params: {
   onLog?: LogCallback;
 }): Promise<{
   sportybetReachable: boolean;
+  fetchedAt: string;
   matchedCandidates: MatchedCandidate[];
+  oddsSnapshots: OddsSnapshotRecord[];
   unavailableRecords: Array<{
     prediction: AnalyzedPrediction;
     sportybetEventId: string | null;
@@ -203,8 +280,15 @@ export async function verifyPredictionsOnSportyBet(params: {
   }>;
 }> {
   const activePredictions = params.predictions.filter((p) => isSportyBetEligible(p));
+  const fetchedDate = new Date();
   if (activePredictions.length === 0) {
-    return { sportybetReachable: true, matchedCandidates: [], unavailableRecords: [] };
+    return {
+      sportybetReachable: true,
+      fetchedAt: fetchedDate.toISOString(),
+      matchedCandidates: [],
+      oddsSnapshots: [],
+      unavailableRecords: [],
+    };
   }
 
   // Group predictions by SportyBet sportId
@@ -403,9 +487,13 @@ export async function verifyPredictionsOnSportyBet(params: {
     }
   }
 
+  const snapDate = new Date();
+  const oddsSnapshots = buildOddsSnapshotsFromVerification(params.dateKey, matchedCandidates, snapDate);
   return {
     sportybetReachable,
+    fetchedAt: snapDate.toISOString(),
     matchedCandidates,
+    oddsSnapshots,
     unavailableRecords,
   };
 }
@@ -423,9 +511,117 @@ interface ShareResponseData {
       id: string;
       specifier?: string;
       status?: number;
+      banned?: boolean;
       outcomes?: Array<{ id: string; odds?: string | number; isActive?: number; desc?: string }>;
     }>;
   }>;
+}
+
+export function makeSportyBetSelectionKey(params: {
+  eventId: string;
+  marketId: string;
+  specifier?: string | null;
+  outcomeId: string;
+}): string {
+  return `${params.eventId.trim()}::${params.marketId.trim()}::${(params.specifier ?? '').trim()}::${params.outcomeId.trim()}`;
+}
+
+export function evaluateShareResponseForBookingCode(params: {
+  data: ShareResponseData;
+  shareCode: string;
+  expectedSelections?: SportyBetSlipSelection[];
+}): {
+  valid: boolean;
+  shareCode: string;
+  shareUrl: string;
+  combinedOdds: number | null;
+  unavailableCount: number;
+  outcomeCount: number;
+  message: string;
+  updatedOddsByKey: Map<string, number>;
+} {
+  const cleanCode = params.shareCode.trim().toUpperCase();
+  const unavailableCount = params.data.unavailableOutcomes?.length ?? 0;
+  const outcomes = params.data.outcomes ?? [];
+  const updatedOddsByKey = new Map<string, number>();
+
+  let prodOdds = 1;
+  let activeCount = 0;
+  for (const ev of outcomes) {
+    if (ev.status !== undefined && ev.status !== 0) continue;
+    for (const mk of ev.markets ?? []) {
+      if (mk.status !== 0 || mk.banned) continue;
+      for (const oc of mk.outcomes ?? []) {
+        const key = makeSportyBetSelectionKey({
+          eventId: ev.eventId,
+          marketId: mk.id,
+          specifier: mk.specifier,
+          outcomeId: oc.id,
+        });
+        const oddNum = Number(oc.odds);
+        if (Number.isFinite(oddNum) && oddNum > 1 && oc.isActive === 1) {
+          updatedOddsByKey.set(key, oddNum);
+          prodOdds *= oddNum;
+          activeCount++;
+        }
+      }
+    }
+  }
+
+  const expectedSelections = params.expectedSelections;
+  const expectedCount = expectedSelections?.length ?? activeCount;
+  let exactIdentityMatch = true;
+  let mismatchDetail = '';
+
+  if (expectedSelections) {
+    if (expectedSelections.length === 0) {
+      exactIdentityMatch = false;
+      mismatchDetail = 'Expected slip has 0 selections.';
+    } else {
+      const expectedKeys = expectedSelections.map((s) =>
+        makeSportyBetSelectionKey({
+          eventId: s.sportybetEventId,
+          marketId: s.sportybetMarketId,
+          specifier: s.sportybetSpecifier,
+          outcomeId: s.sportybetOutcomeId,
+        })
+      );
+      const expectedKeySet = new Set(expectedKeys);
+      const missingKeys = expectedKeys.filter((k) => !updatedOddsByKey.has(k));
+      const extraKeys = Array.from(updatedOddsByKey.keys()).filter((k) => !expectedKeySet.has(k));
+      if (
+        activeCount !== expectedSelections.length ||
+        updatedOddsByKey.size !== expectedKeySet.size ||
+        missingKeys.length > 0 ||
+        extraKeys.length > 0
+      ) {
+        exactIdentityMatch = false;
+        mismatchDetail = `Selection identity/count mismatch (expected ${expectedSelections.length}, active ${activeCount}, missing ${missingKeys.length}, extra ${extraKeys.length}).`;
+      }
+    }
+  }
+
+  const allMatch =
+    unavailableCount === 0 &&
+    activeCount > 0 &&
+    (expectedSelections ? exactIdentityMatch : true);
+
+  const combinedOdds = activeCount > 0 ? Number(prodOdds.toFixed(2)) : null;
+  const shareUrl = `https://www.sportybet.com/ng/?shareCode=${cleanCode}`;
+
+  return {
+    valid: allMatch,
+    shareCode: cleanCode,
+    shareUrl,
+    combinedOdds,
+    unavailableCount,
+    outcomeCount: activeCount,
+    message: allMatch
+      ? `Verified on SportyBet Nigeria (${activeCount} active leg(s), combined odds ${combinedOdds?.toFixed(2)}).`
+      : mismatchDetail ||
+        `Booking code ${cleanCode} has ${unavailableCount} unavailable selection(s) or mismatched legs (${activeCount}/${expectedCount} active).`,
+    updatedOddsByKey,
+  };
 }
 
 export async function verifySportyBetBookingCode(
@@ -475,58 +671,24 @@ export async function verifySportyBetBookingCode(
     };
   }
 
-  const unavailableCount = res.data.unavailableOutcomes?.length ?? 0;
-  const outcomes = res.data.outcomes ?? [];
-  const updatedOddsByKey = new Map<string, number>();
+  const evaluated = evaluateShareResponseForBookingCode({
+    data: res.data,
+    shareCode: cleanCode,
+    expectedSelections,
+  });
 
-  let prodOdds = 1;
-  let activeCount = 0;
-  for (const ev of outcomes) {
-    for (const mk of ev.markets ?? []) {
-      for (const oc of mk.outcomes ?? []) {
-        const key = `${ev.eventId}::${mk.id}::${mk.specifier ?? ''}::${oc.id}`;
-        const oddNum = Number(oc.odds);
-        if (Number.isFinite(oddNum) && oddNum > 1 && oc.isActive === 1 && mk.status === 0) {
-          updatedOddsByKey.set(key, oddNum);
-          prodOdds *= oddNum;
-          activeCount++;
-        }
-      }
-    }
-  }
-
-  const expectedCount = expectedSelections?.length ?? activeCount;
-  const allMatch =
-    unavailableCount === 0 &&
-    activeCount > 0 &&
-    (expectedSelections ? activeCount >= expectedCount : true);
-
-  const combinedOdds = activeCount > 0 ? Number(prodOdds.toFixed(2)) : null;
-  const shareUrl = `https://www.sportybet.com/ng/?shareCode=${cleanCode}`;
-
-  if (allMatch) {
+  if (evaluated.valid) {
     onLog?.({
       operation: 'VERIFY_BOOKING_CODE',
       endpoint: `/orders/share/${cleanCode}`,
       status: 'OK',
       httpStatus: 200,
       bizCode: 10000,
-      message: `Verified booking code ${cleanCode} (${activeCount} active selection(s), combined odds ${combinedOdds?.toFixed(2)}).`,
+      message: `Verified booking code ${cleanCode} (${evaluated.outcomeCount} active selection(s), combined odds ${evaluated.combinedOdds?.toFixed(2)}).`,
     });
   }
 
-  return {
-    valid: allMatch,
-    shareCode: cleanCode,
-    shareUrl,
-    combinedOdds,
-    unavailableCount,
-    outcomeCount: activeCount,
-    message: allMatch
-      ? `Verified on SportyBet Nigeria (${activeCount} active leg(s), combined odds ${combinedOdds?.toFixed(2)}).`
-      : `Booking code ${cleanCode} has ${unavailableCount} unavailable selection(s) or mismatched legs (${activeCount}/${expectedCount} active).`,
-    updatedOddsByKey,
-  };
+  return evaluated;
 }
 
 export async function generateAndVerifySportyBetBookingCode(
@@ -606,17 +768,17 @@ export async function generateAndVerifySportyBetBookingCode(
     message: `Generated genuine SportyBet Nigeria booking code ${code} for ${selections.length} selection(s).`,
   });
 
-  // Immediately re-load the generated code from SportyBet to confirm reproducibility & exact odds
+  // Immediately re-load the generated code from SportyBet to confirm bidirectional selection & exact odds parity
   const check = await verifySportyBetBookingCode(code, selections, onLog);
   if (!check.valid) {
     return {
-      ok: true,
-      shareCode: code,
-      shareUrl: check.shareUrl,
-      status: 'GENERATED',
+      ok: false,
+      shareCode: null,
+      shareUrl: null,
+      status: 'FAILED',
       verifiedCombinedOdds: check.combinedOdds,
       updatedOddsByKey: check.updatedOddsByKey,
-      error: `Code ${code} created, but re-verification returned warning: ${check.message}`,
+      error: `Code ${code} rejected: bidirectional SportyBet verification failed (${check.message})`,
     };
   }
 

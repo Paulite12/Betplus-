@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalTeamName, extractTeamQualifiers, isReversedMatchup, isSameMatchup, teamSimilarity } from './teamIdentity';
+import {
+  buildCanonicalEventKey,
+  canonicalTeamName,
+  deterministicTeamId,
+  extractTeamQualifiers,
+  isReversedMatchup,
+  isSameMatchup,
+  matchMatchupsWithContext,
+  teamSimilarity,
+} from './teamIdentity';
 
 test('aliases of the same club match', () => {
   assert.equal(teamSimilarity('Man United', 'Manchester United'), 1);
@@ -66,3 +75,46 @@ test('single-letter player/club initials never collide across siblings while mat
   assert.ok(teamSimilarity('J. Sinner', 'Jannik Sinner') >= 0.65);
   assert.ok(teamSimilarity('1. FC Koln', 'FC Koln') >= 0.9);
 });
+
+test('[SIMULATED] Stage 3 protects Barcelona vs Barcelona SC and distinct clubs sharing prefixes', () => {
+  assert.ok(teamSimilarity('Barcelona', 'Barcelona SC') < 0.6);
+  assert.ok(teamSimilarity('Red Star Belgrade', 'Red Star Paris') <= 0.35);
+  assert.ok(teamSimilarity('Red Bull Salzburg', 'Red Bull Leipzig') <= 0.35);
+
+  const direct = matchMatchupsWithContext({
+    sportA: 'Football',
+    competitionA: 'Premier League',
+    homeA: 'Man United',
+    awayA: 'Liverpool',
+    sportB: 'Football',
+    competitionB: 'England: Premier League',
+    homeB: 'Manchester United',
+    awayB: 'Liverpool FC',
+  });
+  assert.equal(direct.status, 'MATCH');
+
+  const reversed = matchMatchupsWithContext({
+    sportA: 'Football',
+    competitionA: 'Premier League',
+    homeA: 'Arsenal',
+    awayA: 'Chelsea',
+    sportB: 'Football',
+    competitionB: 'Premier League',
+    homeB: 'Chelsea',
+    awayB: 'Arsenal',
+  });
+  assert.equal(reversed.status, 'REVERSED');
+
+  const hId = deterministicTeamId('Football', 'Manchester United');
+  const aId = deterministicTeamId('Football', 'Liverpool');
+  const key = buildCanonicalEventKey({
+    sport: 'Football',
+    competitionNormalized: 'Premier League',
+    kickoffUtc: '2026-12-16T19:00:00.000Z',
+    dateKey: '2026-12-16',
+    homeTeamId: hId,
+    awayTeamId: aId,
+  });
+  assert.ok(key.startsWith('football::premier_league::2026-12-16T19::'));
+});
+

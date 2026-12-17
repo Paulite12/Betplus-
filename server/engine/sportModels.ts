@@ -1,4 +1,9 @@
 import { resolveSelectionSide } from '../logic/marketMath';
+import {
+  buildBinaryComplement,
+  normalizeOutcomeDistribution,
+  validateProbability,
+} from '../logic/probabilityValidation';
 
 export interface SportSpecificEvaluationResult {
   sport: string;
@@ -9,6 +14,8 @@ export interface SportSpecificEvaluationResult {
   hasMarketCoverage: boolean;
   signals: string[];
   risks: string[];
+  dataSourceNotes?: string[];
+  hasMeasuredStarterOrLineupData?: boolean;
 }
 
 export function normalCdf(z: number): number {
@@ -214,10 +221,26 @@ export function evaluateBasketballModel(input: BasketballModelInput): SportSpeci
   }
 
   const isWnba = /\bwnba\b/i.test(input.competition);
+  const isGLeagueOrSummer = /\b(g\s*-?\s*league|summer\s+league)\b/i.test(input.competition);
   const isNcaam = /\bncaa|college\b/i.test(input.competition);
+  const isIntlMinor = /\b(euroleague|eurocup|acb|nkl|bbl|fiba)\b/i.test(input.competition);
+  if (isGLeagueOrSummer || isIntlMinor) {
+    return {
+      sport: 'Basketball',
+      methodology,
+      probability: null,
+      hasSufficientStats: false,
+      hasCompleteStats: false,
+      hasMarketCoverage: false,
+      signals,
+      risks: [
+        `Competition "${input.competition}" is excluded from validated NBA/WNBA/NCAAM Basketball scope (SOURCE_ONLY).`,
+      ],
+    };
+  }
   const homeAdv = isWnba ? 1.8 : isNcaam ? 3.2 : 2.2;
-  const sigmaMargin = isWnba ? 10.6 : isNcaam ? 11.4 : 12.2;
-  const sigmaTotal = isWnba ? 12.8 : isNcaam ? 13.2 : 14.5;
+  const sigmaMargin = isWnba ? 10.6 : isNcaam ? 11.4 : isGLeagueOrSummer ? 13.0 : 12.2;
+  const sigmaTotal = isWnba ? 12.8 : isNcaam ? 13.2 : isGLeagueOrSummer ? 15.2 : 14.5;
   const sigmaTeam = Number((sigmaTotal / Math.SQRT2).toFixed(2));
 
   let projH = (input.homePpg! + input.awayPapg!) / 2;
@@ -228,52 +251,75 @@ export function evaluateBasketballModel(input: BasketballModelInput): SportSpeci
     projA -= formEdge * 0.5;
   }
 
-  const projTotal = projH + projA;
+  // Account for ~6% NBA overtime expectation (+0.95 combined OT point uplift) when computing full-game total
+  const otPointAdjustment = isNcaam ? 0.85 : 0.95;
+  const projTotal = projH + projA + otPointAdjustment;
   const projMargin = projH - projA + homeAdv; // positive favors home
-  const projHomeTeam = projH + homeAdv * 0.5;
-  const projAwayTeam = projA - homeAdv * 0.5;
+  const projHomeTeam = projH + homeAdv * 0.5 + otPointAdjustment * 0.5;
+  const projAwayTeam = projA - homeAdv * 0.5 + otPointAdjustment * 0.5;
 
   const mkt = input.market.toLowerCase();
   let probability: number | null = null;
 
-  if (mkt === 'match winner') {
+  if (mkt === 'match winner' || mkt === 'match winner (incl. ot)') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
     if (side) {
-      const pHome = normalCdf(projMargin / sigmaMargin);
-      probability = clampProbability(side === 'away' ? 1 - pHome : pHome);
-      signals.push(
-        `Pace-efficiency margin projection ${projMargin >= 0 ? '+' : ''}${projMargin.toFixed(1)} (σ=${sigmaMargin}) estimates ${(probability * 100).toFixed(1)}%.`
-      );
+      const pHomeRaw = normalCdf(projMargin / sigmaMargin);
+      const pair = buildBinaryComplement(pHomeRaw, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) {
+        probability = side === 'away' ? pair[1] : pair[0];
+        signals.push(
+          `Pace-efficiency margin projection ${projMargin >= 0 ? '+' : ''}${projMargin.toFixed(1)} incl. OT scope (σ=${sigmaMargin}) estimates ${(probability * 100).toFixed(1)}%.`
+        );
+      }
     }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap) {
       const expectedCoverDiff =
         (hcap.side === 'home' ? projMargin : -projMargin) + hcap.spread;
-      probability = clampProbability(normalCdf(expectedCoverDiff / sigmaMargin));
-      signals.push(
-        `Spread Normal CDF (proj margin=${projMargin.toFixed(1)}, spread=${hcap.spread >= 0 ? '+' : ''}${hcap.spread}, σ=${sigmaMargin}) estimates ${(probability * 100).toFixed(1)}%.`
-      );
+      const pair = buildBinaryComplement(normalCdf(expectedCoverDiff / sigmaMargin), {
+        minProb: 0.05,
+        maxProb: 0.95,
+      });
+      if (pair) {
+        probability = pair[0];
+        signals.push(
+          `Spread Normal CDF (proj margin=${projMargin.toFixed(1)}, spread=${hcap.spread >= 0 ? '+' : ''}${hcap.spread}, σ=${sigmaMargin}) estimates ${(probability * 100).toFixed(1)}%.`
+        );
+      }
     }
   } else if (mkt === 'team total') {
     const tt = parseTeamTotalQuery(input.market, input.selection, input.homeTeam, input.awayTeam);
     if (tt) {
       const mean = tt.side === 'home' ? projHomeTeam : projAwayTeam;
-      const pOver = normalCdf((mean - tt.line) / sigmaTeam);
-      probability = clampProbability(tt.dir === 'over' ? pOver : 1 - pOver);
-      signals.push(
-        `Team total Normal CDF (μ=${mean.toFixed(1)} vs ${tt.line}, σ=${sigmaTeam}) estimates ${(probability * 100).toFixed(1)}%.`
-      );
+      const pOverRaw = normalCdf((mean - tt.line) / sigmaTeam);
+      const pair = buildBinaryComplement(pOverRaw, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) {
+        probability = tt.dir === 'over' ? pair[0] : pair[1];
+        signals.push(
+          `Team total Normal CDF incl. OT (μ=${mean.toFixed(1)} vs ${tt.line}, σ=${sigmaTeam}) estimates ${(probability * 100).toFixed(1)}%.`
+        );
+      }
     }
   } else {
     const ou = parseHalfOverUnder(input.market, input.selection, ['points']);
     if (ou) {
-      const pOver = normalCdf((projTotal - ou.line) / sigmaTotal);
-      probability = clampProbability(ou.dir === 'over' ? pOver : 1 - pOver);
-      signals.push(
-        `Pace-efficiency total Normal CDF (proj=${projTotal.toFixed(1)} vs ${ou.line}, σ=${sigmaTotal}) estimates ${(probability * 100).toFixed(1)}%.`
-      );
+      const pOverRaw = normalCdf((projTotal - ou.line) / sigmaTotal);
+      const pair = buildBinaryComplement(pOverRaw, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) {
+        probability = ou.dir === 'over' ? pair[0] : pair[1];
+        signals.push(
+          `Pace-efficiency total Normal CDF incl. OT (proj=${projTotal.toFixed(1)} vs ${ou.line}, σ=${sigmaTotal}) estimates ${(probability * 100).toFixed(1)}%.`
+        );
+      }
     }
+  }
+
+  if (isGLeagueOrSummer || isIntlMinor || isWnba || isNcaam) {
+    risks.push(
+      `Competition "${input.competition}" is outside full NBA validated scope (${isGLeagueOrSummer || isIntlMinor ? 'SOURCE_ONLY' : 'TESTED'}).`
+    );
   }
 
   const hasForm =
@@ -282,13 +328,16 @@ export function evaluateBasketballModel(input: BasketballModelInput): SportSpeci
     input.awayFormScore !== null &&
     input.awayFormScore !== undefined;
 
+  const probCheck = probability !== null ? validateProbability(probability) : null;
+  const safeProb = probCheck?.valid ? probCheck.value : null;
+
   return {
     sport: 'Basketball',
     methodology,
-    probability,
-    hasSufficientStats: hasRatings && input.verifiedFixture && probability !== null,
-    hasCompleteStats: hasRatings && hasForm && input.verifiedFixture && probability !== null,
-    hasMarketCoverage: probability !== null,
+    probability: safeProb,
+    hasSufficientStats: hasRatings && input.verifiedFixture && safeProb !== null,
+    hasCompleteStats: hasRatings && hasForm && input.verifiedFixture && safeProb !== null,
+    hasMarketCoverage: safeProb !== null,
     signals,
     risks,
   };
@@ -304,6 +353,7 @@ export interface IceHockeyModelInput {
   homeGa?: number;
   awayGf?: number;
   awayGa?: number;
+  leagueAvgGoals?: number;
   homeFormScore?: number | null;
   awayFormScore?: number | null;
   verifiedFixture: boolean;
@@ -323,13 +373,13 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
     Number.isFinite(input.homeGa) &&
     Number.isFinite(input.awayGf) &&
     Number.isFinite(input.awayGa) &&
-    input.homeGf >= 0.8 &&
+    input.homeGf >= 1.65 &&
     input.homeGf <= 12 &&
-    input.awayGf >= 0.8 &&
+    input.awayGf >= 1.65 &&
     input.awayGf <= 12 &&
-    input.homeGa >= 0.8 &&
+    input.homeGa >= 1.65 &&
     input.homeGa <= 12 &&
-    input.awayGa >= 0.8 &&
+    input.awayGa >= 1.65 &&
     input.awayGa <= 12;
 
   if (!hasRatings) {
@@ -341,11 +391,17 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
       hasCompleteStats: false,
       hasMarketCoverage: false,
       signals,
-      risks: ['Missing empirical goals-for/goals-against rates for both hockey teams.'],
+      risks: ['Missing empirical NHL-scale goals-for/goals-against rates (>= 1.65 GF/GA required).'],
     };
   }
 
-  const nhlAvg = 3.05;
+  const nhlAvg =
+    input.leagueAvgGoals !== undefined &&
+    Number.isFinite(input.leagueAvgGoals) &&
+    input.leagueAvgGoals >= 2.2 &&
+    input.leagueAvgGoals <= 4.0
+      ? input.leagueAvgGoals
+      : 3.05;
   let lambdaHome = nhlAvg * (input.homeGf! / nhlAvg) * (input.awayGa! / nhlAvg) * 1.04;
   let lambdaAway = nhlAvg * (input.awayGf! / nhlAvg) * (input.homeGa! / nhlAvg) * 0.96;
 
@@ -373,10 +429,12 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
   let mass = 0;
   const marginDist = new Map<number, number>();
   const totalDist = new Map<number, number>();
+  // Empty-net / game-state correlation inflates regulation ties relative to independent Poisson (~22-24% NHL 60m draw rate).
+  const tauTie = 1.5;
 
   for (let h = 0; h <= maxG; h++) {
     for (let a = 0; a <= maxG; a++) {
-      const cell = pH[h] * pA[a];
+      const cell = h === a ? pH[h] * pA[a] * tauTie : pH[h] * pA[a];
       mass += cell;
       if (h > a) homeReg += cell;
       else if (h === a) drawReg += cell;
@@ -387,47 +445,65 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
   }
 
   const norm = mass > 0 ? mass : 1;
-  homeReg /= norm;
-  drawReg /= norm;
-  awayReg /= norm;
+  const regSimplex = normalizeOutcomeDistribution(
+    { home: homeReg / norm, draw: drawReg / norm, away: awayReg / norm },
+    { minProb: 0.03, maxProb: 0.92 }
+  );
+  if (!regSimplex) {
+    return {
+      sport: 'Ice Hockey',
+      methodology,
+      probability: null,
+      hasSufficientStats: false,
+      hasCompleteStats: false,
+      hasMarketCoverage: false,
+      signals,
+      risks: ['Hockey outcome distribution failed simplex normalization check.'],
+    };
+  }
+  const pHomeReg = regSimplex.home;
+  const pDrawReg = regSimplex.draw;
+  const pAwayReg = regSimplex.away;
 
   const mkt = input.market.toLowerCase();
   const sel = input.selection.toLowerCase();
   let probability: number | null = null;
 
   if (mkt === 'double chance') {
-    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = clampProbability(homeReg + drawReg);
-    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = clampProbability(awayReg + drawReg);
-    else if (sel.startsWith('12') || sel.includes('home or away')) probability = clampProbability(homeReg + awayReg);
+    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = Number((pHomeReg + pDrawReg).toFixed(4));
+    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = Number((pAwayReg + pDrawReg).toFixed(4));
+    else if (sel.startsWith('12') || sel.includes('home or away')) probability = Number((pHomeReg + pAwayReg).toFixed(4));
   } else if (mkt === 'draw no bet') {
-    const nonDraw = homeReg + awayReg;
+    const nonDraw = pHomeReg + pAwayReg;
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
     if (side && nonDraw > 0) {
-      probability = clampProbability((side === 'home' ? homeReg : awayReg) / nonDraw);
+      const pair = buildBinaryComplement(pHomeReg / nonDraw, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
     }
-  } else if (mkt === 'match winner' || mkt === 'match result (1x2)') {
+  } else if (mkt === 'match winner' || mkt === 'match winner (incl. ot)' || mkt === 'match result (1x2)') {
     if (sel.includes('draw')) {
-      probability = clampProbability(drawReg);
+      probability = pDrawReg;
     } else {
       const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
       if (side) {
         if (mkt === 'match result (1x2)') {
-          probability = clampProbability(side === 'home' ? homeReg : awayReg);
+          probability = side === 'home' ? pHomeReg : pAwayReg;
+          risks.push('Ice Hockey 1X2 covers 60-minute regulation only; OT-inclusive feeds leave regulation results UNCONFIRMED.');
         } else {
           // Moneyline incl. OT/shootout conditioned subtly on regulation edge
-          const regShare = homeReg + awayReg > 0 ? homeReg / (homeReg + awayReg) : 0.5;
+          const regShare = pHomeReg + pAwayReg > 0 ? pHomeReg / (pHomeReg + pAwayReg) : 0.5;
           const otHomeShare = 0.5 + (regShare - 0.5) * 0.25;
-          probability = clampProbability(
-            side === 'home' ? homeReg + drawReg * otHomeShare : awayReg + drawReg * (1 - otHomeShare)
-          );
+          const rawMlHome = pHomeReg + pDrawReg * otHomeShare;
+          const pair = buildBinaryComplement(rawMlHome, { minProb: 0.05, maxProb: 0.95 });
+          if (pair) probability = side === 'home' ? pair[0] : pair[1];
         }
       }
     }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap) {
-      // Exact ML-consistent margin: OT games settle at ±1 (margin ±1 split on drawReg * otShare)
-      const regShare = homeReg + awayReg > 0 ? homeReg / (homeReg + awayReg) : 0.5;
+      // Exact ML-consistent margin: OT games settle at ±1 (margin ±1 split on pDrawReg * otShare)
+      const regShare = pHomeReg + pAwayReg > 0 ? pHomeReg / (pHomeReg + pAwayReg) : 0.5;
       const otHomeShare = 0.5 + (regShare - 0.5) * 0.25;
       let cover = 0;
       for (const [diff, p] of marginDist.entries()) {
@@ -441,7 +517,8 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
           if (adj > 0) cover += p / norm;
         }
       }
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'team total') {
     const tt = parseTeamTotalQuery(input.market, input.selection, input.homeTeam, input.awayTeam);
@@ -449,7 +526,8 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
       const lam = tt.side === 'home' ? lambdaHome : lambdaAway;
       let pUnder = 0;
       for (let g = 0; g <= Math.floor(tt.line); g++) pUnder += poissonPmf(lam, g);
-      probability = clampProbability(tt.dir === 'over' ? 1 - pUnder : pUnder);
+      const pair = buildBinaryComplement(pUnder, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = tt.dir === 'over' ? pair[1] : pair[0];
     }
   } else {
     const ou = parseHalfOverUnder(input.market, input.selection, ['goals']);
@@ -458,7 +536,8 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
       for (const [tot, p] of totalDist.entries()) {
         if (tot > ou.line) pOver += p / norm;
       }
-      probability = clampProbability(ou.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ou.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
@@ -468,13 +547,16 @@ export function evaluateIceHockeyModel(input: IceHockeyModelInput): SportSpecifi
     );
   }
 
+  const probCheck = probability !== null ? validateProbability(probability) : null;
+  const safeProb = probCheck?.valid ? probCheck.value : null;
+
   return {
     sport: 'Ice Hockey',
     methodology,
-    probability,
-    hasSufficientStats: hasRatings && input.verifiedFixture && probability !== null,
-    hasCompleteStats: hasRatings && hasForm && input.verifiedFixture && probability !== null,
-    hasMarketCoverage: probability !== null,
+    probability: safeProb,
+    hasSufficientStats: hasRatings && input.verifiedFixture && safeProb !== null,
+    hasCompleteStats: hasRatings && hasForm && input.verifiedFixture && safeProb !== null,
+    hasMarketCoverage: safeProb !== null,
     signals,
     risks,
   };
@@ -597,7 +679,8 @@ export function evaluateTennisModel(input: TennisModelInput): SportSpecificEvalu
   if (mkt === 'match winner') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
     if (side) {
-      probability = clampProbability(side === 'home' ? pMatchHome : 1 - pMatchHome);
+      const pair = buildBinaryComplement(pMatchHome, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
     }
   } else if (mkt === 'handicap') {
     // Only set handicap (±1.5, ±2.5) is valid from set-level recursion; reject larger game spreads when serve/return hold % missing
@@ -606,7 +689,8 @@ export function evaluateTennisModel(input: TennisModelInput): SportSpecificEvalu
       const cover = scoreProbs
         .filter((s) => (hcap.side === 'home' ? s.h - s.a + hcap.spread : s.a - s.h + hcap.spread) > 0)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'set betting') {
     if (/win a set|to win a set/i.test(sel)) {
@@ -615,7 +699,8 @@ export function evaluateTennisModel(input: TennisModelInput): SportSpecificEvalu
         const winZeroSets = scoreProbs
           .filter((s) => (side === 'home' ? s.h === 0 : s.a === 0))
           .reduce((acc, s) => acc + s.p, 0);
-        probability = clampProbability(1 - winZeroSets);
+        const pair = buildBinaryComplement(1 - winZeroSets, { minProb: 0.05, maxProb: 0.95 });
+        if (pair) probability = pair[0];
       }
     } else if (!/1st|2nd|3rd|first|second/i.test(sel)) {
       const exactSetMatch = sel.match(/(\d)\s*[-:]\s*(\d)/);
@@ -632,12 +717,14 @@ export function evaluateTennisModel(input: TennisModelInput): SportSpecificEvalu
       const pOver = scoreProbs
         .filter((s) => s.h + s.a > ouSets.line)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(ouSets.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ouSets.dir === 'over' ? pair[0] : pair[1];
     } else {
       const ouGames = parseHalfOverUnder(input.market, input.selection, ['games']);
       if (ouGames && ouGames.line >= 12) {
         const pOver = normalCdf((expectedTotalGames - ouGames.line) / sigmaGames);
-        probability = clampProbability(ouGames.dir === 'over' ? pOver : 1 - pOver);
+        const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+        if (pair) probability = ouGames.dir === 'over' ? pair[0] : pair[1];
       }
     }
   }
@@ -730,14 +817,18 @@ export function evaluateTableTennisModel(input: TableTennisModelInput): SportSpe
 
   if (mkt === 'match winner') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-    if (side) probability = clampProbability(side === 'home' ? pMatchHome : 1 - pMatchHome);
+    if (side) {
+      const pair = buildBinaryComplement(pMatchHome, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
+    }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap && Math.abs(hcap.spread) <= setsToWin - 0.5) {
       const cover = scoreProbs
         .filter((s) => (hcap.side === 'home' ? s.h - s.a + hcap.spread : s.a - s.h + hcap.spread) > 0)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'set betting') {
     if (/win a set|to win a set/i.test(sel)) {
@@ -746,7 +837,8 @@ export function evaluateTableTennisModel(input: TableTennisModelInput): SportSpe
         const winZero = scoreProbs
           .filter((s) => (side === 'home' ? s.h === 0 : s.a === 0))
           .reduce((acc, s) => acc + s.p, 0);
-        probability = clampProbability(1 - winZero);
+        const pair = buildBinaryComplement(1 - winZero, { minProb: 0.05, maxProb: 0.95 });
+        if (pair) probability = pair[0];
       }
     } else if (!/1st|2nd|first|second/i.test(sel)) {
       const exactSetMatch = sel.match(/(\d)\s*[-:]\s*(\d)/);
@@ -763,7 +855,8 @@ export function evaluateTableTennisModel(input: TableTennisModelInput): SportSpe
       const pOver = scoreProbs
         .filter((s) => s.h + s.a > ouSets.line)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(ouSets.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ouSets.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
@@ -837,7 +930,7 @@ export function evaluateVolleyballModel(input: VolleyballModelInput): SportSpeci
 
   const hEdge = input.homePointsPerSetFor! - input.homePointsPerSetAgainst!;
   const aEdge = input.awayPointsPerSetFor! - input.awayPointsPerSetAgainst!;
-  const netSetDiff = hEdge - aEdge + 0.65; // +0.65 pt/set home court advantage
+  const netSetDiff = hEdge - aEdge + 0.14; // Calibrated +0.14 pt/set home court advantage (~52.8% equal BO5)
   const pSet25 = Math.min(0.86, Math.max(0.14, normalCdf(netSetDiff / 3.8)));
   const qSet25 = 1 - pSet25;
   // Deciding 5th set to 15 compresses edge vs 25-pt set
@@ -860,21 +953,26 @@ export function evaluateVolleyballModel(input: VolleyballModelInput): SportSpeci
 
   if (mkt === 'match winner') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-    if (side) probability = clampProbability(side === 'home' ? pMatchHome : 1 - pMatchHome);
+    if (side) {
+      const pair = buildBinaryComplement(pMatchHome, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
+    }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap && Math.abs(hcap.spread) <= 2.5) {
       const cover = states
         .filter((s) => (hcap.side === 'home' ? s.h - s.a + hcap.spread : s.a - s.h + hcap.spread) > 0)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'set betting') {
     if (/win a set|to win a set/i.test(sel)) {
       const side = resolveSelectionSide(input.selection.replace(/to win a set|win a set/gi, ''), input.homeTeam, input.awayTeam);
       if (side) {
         const loseStraight = side === 'home' ? states[5].p : states[0].p;
-        probability = clampProbability(1 - loseStraight);
+        const pair = buildBinaryComplement(1 - loseStraight, { minProb: 0.05, maxProb: 0.95 });
+        if (pair) probability = pair[0];
       }
     } else if (!/1st|2nd|first|second/i.test(sel)) {
       const exactSetMatch = sel.match(/(\d)\s*[-:]\s*(\d)/);
@@ -891,7 +989,8 @@ export function evaluateVolleyballModel(input: VolleyballModelInput): SportSpeci
       const pOver = states
         .filter((s) => s.h + s.a > ouSets.line)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(ouSets.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ouSets.dir === 'over' ? pair[0] : pair[1];
     } else {
       const ouPts = parseHalfOverUnder(input.market, input.selection, ['points']);
       if (ouPts && ouPts.line >= 100) {
@@ -899,7 +998,8 @@ export function evaluateVolleyballModel(input: VolleyballModelInput): SportSpeci
           (acc, s) => acc + s.p * normalCdf((s.meanPts - ouPts.line) / 11.5),
           0
         );
-        probability = clampProbability(ouPts.dir === 'over' ? pOverMix : 1 - pOverMix);
+        const pair = buildBinaryComplement(pOverMix, { minProb: 0.05, maxProb: 0.95 });
+        if (pair) probability = ouPts.dir === 'over' ? pair[0] : pair[1];
       }
     }
   }
@@ -984,49 +1084,66 @@ export function evaluateHandballModel(input: HandballModelInput): SportSpecificE
   const rawDraw = Math.max(0.015, normalCdf((0.5 - muMargin) / sigmaMargin) - normalCdf((-0.5 - muMargin) / sigmaMargin));
   const rawHomeReg = Math.max(0.02, 1 - normalCdf((0.5 - muMargin) / sigmaMargin));
   const rawAwayReg = Math.max(0.02, normalCdf((-0.5 - muMargin) / sigmaMargin));
-  const regSum = rawHomeReg + rawDraw + rawAwayReg;
-  const pDraw = rawDraw / regSum;
-  const pHomeReg = rawHomeReg / regSum;
-  const pAwayReg = rawAwayReg / regSum;
+  const regSimplex = normalizeOutcomeDistribution(
+    { home: rawHomeReg, draw: rawDraw, away: rawAwayReg },
+    { minProb: 0.02, maxProb: 0.92 }
+  );
+  if (!regSimplex) {
+    return {
+      sport: 'Handball',
+      methodology,
+      probability: null,
+      hasSufficientStats: false,
+      hasCompleteStats: false,
+      hasMarketCoverage: false,
+      signals,
+      risks: ['Handball 1X2 outcome distribution failed simplex normalization check.'],
+    };
+  }
+  const pDraw = regSimplex.draw;
+  const pHomeReg = regSimplex.home;
+  const pAwayReg = regSimplex.away;
 
   const mkt = input.market.toLowerCase();
   const sel = input.selection.toLowerCase();
   let probability: number | null = null;
 
   if (mkt === 'double chance') {
-    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = clampProbability(pHomeReg + pDraw);
-    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = clampProbability(pAwayReg + pDraw);
-    else if (sel.startsWith('12') || sel.includes('home or away')) probability = clampProbability(pHomeReg + pAwayReg);
+    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = Number((pHomeReg + pDraw).toFixed(4));
+    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = Number((pAwayReg + pDraw).toFixed(4));
+    else if (sel.startsWith('12') || sel.includes('home or away')) probability = Number((pHomeReg + pAwayReg).toFixed(4));
   } else if (mkt === 'draw no bet') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
     if (side && pHomeReg + pAwayReg > 0) {
-      probability = clampProbability((side === 'home' ? pHomeReg : pAwayReg) / (pHomeReg + pAwayReg));
+      const pair = buildBinaryComplement(pHomeReg / (pHomeReg + pAwayReg), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
     }
   } else if (mkt === 'match winner' || mkt === 'match result (1x2)') {
     if (sel.includes('draw')) {
-      probability = clampExactScoreProb(pDraw);
+      probability = pDraw;
     } else {
       const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-      if (side) probability = clampProbability(side === 'home' ? pHomeReg : pAwayReg);
+      if (side) probability = side === 'home' ? pHomeReg : pAwayReg;
     }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap) {
       const expCover = (hcap.side === 'home' ? muMargin : -muMargin) + hcap.spread;
-      probability = clampProbability(normalCdf(expCover / sigmaMargin));
+      const pair = buildBinaryComplement(normalCdf(expCover / sigmaMargin), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'team total') {
     const tt = parseTeamTotalQuery(input.market, input.selection, input.homeTeam, input.awayTeam);
     if (tt) {
       const mean = tt.side === 'home' ? muH : muA;
-      const pOver = normalCdf((mean - tt.line) / sigmaTeam);
-      probability = clampProbability(tt.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(normalCdf((mean - tt.line) / sigmaTeam), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = tt.dir === 'over' ? pair[0] : pair[1];
     }
   } else {
     const ou = parseHalfOverUnder(input.market, input.selection, ['goals']);
     if (ou) {
-      const pOver = normalCdf((muTotal - ou.line) / sigmaTotal);
-      probability = clampProbability(ou.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(normalCdf((muTotal - ou.line) / sigmaTotal), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ou.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
@@ -1061,11 +1178,15 @@ export interface BaseballModelInput {
   awayRunsAgainst?: number;
   homePitcherEra?: number;
   awayPitcherEra?: number;
+  homePitcherEraSource?: string;
+  awayPitcherEraSource?: string;
+  pitcherEraUpdatedAt?: string | null;
 }
 
 export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificEvaluationResult {
   const signals: string[] = [];
   const risks: string[] = [];
+  const dataSourceNotes: string[] = [];
   const methodology =
     'Baseball Starting-Pitcher & Negative Binomial Run Distribution Model (Tested — Not Yet Validated)';
 
@@ -1097,6 +1218,8 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
       hasMarketCoverage: false,
       signals,
       risks: ['Missing verified baseball team runs-scored/runs-allowed per game.'],
+      dataSourceNotes: ['Team run averages missing or outside realistic bounds (1.5–15.0 R/G).'],
+      hasMeasuredStarterOrLineupData: false,
     };
   }
 
@@ -1104,11 +1227,28 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
   let muH = avgRuns * (input.homeRunsFor! / avgRuns) * (input.awayRunsAgainst! / avgRuns) * 1.04;
   let muA = avgRuns * (input.awayRunsFor! / avgRuns) * (input.homeRunsAgainst! / avgRuns) * 0.97;
 
-  if (input.awayPitcherEra !== undefined && Number.isFinite(input.awayPitcherEra) && input.awayPitcherEra > 0) {
-    muH *= Math.max(0.65, Math.min(1.4, 1 + (input.awayPitcherEra - 4.15) * 0.085));
+  const hasAwayStarter =
+    input.awayPitcherEra !== undefined &&
+    Number.isFinite(input.awayPitcherEra) &&
+    input.awayPitcherEra > 0 &&
+    input.awayPitcherEra < 20;
+  const hasHomeStarter =
+    input.homePitcherEra !== undefined &&
+    Number.isFinite(input.homePitcherEra) &&
+    input.homePitcherEra > 0 &&
+    input.homePitcherEra < 20;
+
+  if (hasAwayStarter) {
+    muH *= Math.max(0.65, Math.min(1.4, 1 + (input.awayPitcherEra! - 4.15) * 0.085));
+    dataSourceNotes.push(
+      `Away starter ERA=${input.awayPitcherEra!.toFixed(2)} (source: ${input.awayPitcherEraSource ?? 'verified feed'}${input.pitcherEraUpdatedAt ? `, updated ${input.pitcherEraUpdatedAt}` : ''})`
+    );
   }
-  if (input.homePitcherEra !== undefined && Number.isFinite(input.homePitcherEra) && input.homePitcherEra > 0) {
-    muA *= Math.max(0.65, Math.min(1.4, 1 + (input.homePitcherEra - 4.15) * 0.085));
+  if (hasHomeStarter) {
+    muA *= Math.max(0.65, Math.min(1.4, 1 + (input.homePitcherEra! - 4.15) * 0.085));
+    dataSourceNotes.push(
+      `Home starter ERA=${input.homePitcherEra!.toFixed(2)} (source: ${input.homePitcherEraSource ?? 'verified feed'}${input.pitcherEraUpdatedAt ? `, updated ${input.pitcherEraUpdatedAt}` : ''})`
+    );
   }
 
   muH = Math.min(9.5, Math.max(1.8, muH));
@@ -1153,7 +1293,10 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
 
   if (mkt === 'match winner') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-    if (side) probability = clampProbability(side === 'home' ? pMlHome : 1 - pMlHome);
+    if (side) {
+      const pair = buildBinaryComplement(pMlHome, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
+    }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap) {
@@ -1175,7 +1318,8 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
           if (adj > 0) cover += p / norm;
         }
       }
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'team total') {
     const tt = parseTeamTotalQuery(input.market, input.selection, input.homeTeam, input.awayTeam);
@@ -1183,7 +1327,8 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
       const mu = tt.side === 'home' ? muH : muA;
       let pUnder = 0;
       for (let runs = 0; runs <= Math.floor(tt.line); runs++) pUnder += negativeBinomialPmf(mu, r, runs);
-      probability = clampProbability(tt.dir === 'over' ? 1 - pUnder : pUnder);
+      const pair = buildBinaryComplement(pUnder, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = tt.dir === 'over' ? pair[1] : pair[0];
     }
   } else {
     const ou = parseHalfOverUnder(input.market, input.selection, ['runs', 'goals']);
@@ -1193,8 +1338,9 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
         // Extra innings guarantees at least 1 additional run beyond tie total
         if (tot > ou.line) pOver += p / norm;
       }
-      pOver += tie * (0.28); // modest boost when tied games go to extras near the line
-      probability = clampProbability(ou.dir === 'over' ? pOver : 1 - pOver);
+      pOver += tie * 0.28; // modest boost when tied games go to extras near the line
+      const pair = buildBinaryComplement(Math.min(1, Math.max(0, pOver)), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ou.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
@@ -1203,8 +1349,12 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
       `Baseball Negative Binomial (μH=${muH.toFixed(2)}, μA=${muA.toFixed(2)}, r=${r}) estimates ${(probability * 100).toFixed(1)}%.`
     );
   }
-  if (input.homePitcherEra === undefined || input.awayPitcherEra === undefined) {
-    risks.push('Confirmed starting pitcher ERAs unavailable; team-level bullpen/rotation averages used.');
+  const hasBothStarters = hasHomeStarter && hasAwayStarter;
+  if (!hasBothStarters) {
+    dataSourceNotes.push(
+      'Starting pitcher ERA missing/unconfirmed; model falls back to team season run averages without measured starter performance.'
+    );
+    risks.push('Confirmed starting pitcher ERA unavailable; team-level bullpen/rotation averages used.');
   }
   risks.push('Baseball model is TESTED only (bullpen/lineup splits absent); excluded from SportyBet Desk.');
 
@@ -1217,6 +1367,8 @@ export function evaluateBaseballModel(input: BaseballModelInput): SportSpecificE
     hasMarketCoverage: probability !== null,
     signals,
     risks,
+    dataSourceNotes,
+    hasMeasuredStarterOrLineupData: hasBothStarters,
   };
 }
 
@@ -1281,48 +1433,65 @@ export function evaluateRugbyModel(input: RugbyModelInput): SportSpecificEvaluat
   const rawDraw = Math.max(0.012, normalCdf((0.5 - muMargin) / sigmaMargin) - normalCdf((-0.5 - muMargin) / sigmaMargin));
   const rawHomeReg = Math.max(0.02, 1 - normalCdf((0.5 - muMargin) / sigmaMargin));
   const rawAwayReg = Math.max(0.02, normalCdf((-0.5 - muMargin) / sigmaMargin));
-  const regSum = rawHomeReg + rawDraw + rawAwayReg;
-  const pDraw = rawDraw / regSum;
-  const pHomeReg = rawHomeReg / regSum;
-  const pAwayReg = rawAwayReg / regSum;
+  const regSimplex = normalizeOutcomeDistribution(
+    { home: rawHomeReg, draw: rawDraw, away: rawAwayReg },
+    { minProb: 0.02, maxProb: 0.92 }
+  );
+  if (!regSimplex) {
+    return {
+      sport: 'Rugby',
+      methodology,
+      probability: null,
+      hasSufficientStats: false,
+      hasCompleteStats: false,
+      hasMarketCoverage: false,
+      signals,
+      risks: ['Rugby 1X2 outcome distribution failed simplex normalization check.'],
+    };
+  }
+  const pDraw = regSimplex.draw;
+  const pHomeReg = regSimplex.home;
+  const pAwayReg = regSimplex.away;
 
   const mkt = input.market.toLowerCase();
   const sel = input.selection.toLowerCase();
   let probability: number | null = null;
 
   if (mkt === 'double chance') {
-    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = clampProbability(pHomeReg + pDraw);
-    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = clampProbability(pAwayReg + pDraw);
-    else if (sel.startsWith('12') || sel.includes('home or away')) probability = clampProbability(pHomeReg + pAwayReg);
+    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = Number((pHomeReg + pDraw).toFixed(4));
+    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = Number((pAwayReg + pDraw).toFixed(4));
+    else if (sel.startsWith('12') || sel.includes('home or away')) probability = Number((pHomeReg + pAwayReg).toFixed(4));
   } else if (mkt === 'draw no bet') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
     if (side && pHomeReg + pAwayReg > 0) {
-      probability = clampProbability((side === 'home' ? pHomeReg : pAwayReg) / (pHomeReg + pAwayReg));
+      const pair = buildBinaryComplement(pHomeReg / (pHomeReg + pAwayReg), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
     }
   } else if (mkt === 'match winner' || mkt === 'match result (1x2)') {
-    if (sel.includes('draw')) probability = clampExactScoreProb(pDraw);
+    if (sel.includes('draw')) probability = pDraw;
     else {
       const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-      if (side) probability = clampProbability(side === 'home' ? pHomeReg : pAwayReg);
+      if (side) probability = side === 'home' ? pHomeReg : pAwayReg;
     }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap) {
       const expCover = (hcap.side === 'home' ? muMargin : -muMargin) + hcap.spread;
-      probability = clampProbability(normalCdf(expCover / sigmaMargin));
+      const pair = buildBinaryComplement(normalCdf(expCover / sigmaMargin), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'team total') {
     const tt = parseTeamTotalQuery(input.market, input.selection, input.homeTeam, input.awayTeam);
     if (tt) {
       const mean = tt.side === 'home' ? muH : muA;
-      const pOver = normalCdf((mean - tt.line) / sigmaTeam);
-      probability = clampProbability(tt.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(normalCdf((mean - tt.line) / sigmaTeam), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = tt.dir === 'over' ? pair[0] : pair[1];
     }
   } else {
     const ou = parseHalfOverUnder(input.market, input.selection, ['points']);
     if (ou) {
-      const pOver = normalCdf((muTotal - ou.line) / sigmaTotal);
-      probability = clampProbability(ou.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(normalCdf((muTotal - ou.line) / sigmaTotal), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ou.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
@@ -1421,28 +1590,45 @@ export function evaluateFieldHockeyModel(input: FieldHockeyModelInput): SportSpe
     }
   }
   const norm = mass > 0 ? mass : 1;
-  homeReg /= norm;
-  drawReg /= norm;
-  awayReg /= norm;
+  const regSimplex = normalizeOutcomeDistribution(
+    { home: homeReg / norm, draw: drawReg / norm, away: awayReg / norm },
+    { minProb: 0.03, maxProb: 0.92 }
+  );
+  if (!regSimplex) {
+    return {
+      sport: 'Field Hockey',
+      methodology,
+      probability: null,
+      hasSufficientStats: false,
+      hasCompleteStats: false,
+      hasMarketCoverage: false,
+      signals,
+      risks: ['Field Hockey 1X2 outcome distribution failed simplex normalization check.'],
+    };
+  }
+  const pHomeReg = regSimplex.home;
+  const pDrawReg = regSimplex.draw;
+  const pAwayReg = regSimplex.away;
 
   const mkt = input.market.toLowerCase();
   const sel = input.selection.toLowerCase();
   let probability: number | null = null;
 
   if (mkt === 'double chance') {
-    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = clampProbability(homeReg + drawReg);
-    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = clampProbability(awayReg + drawReg);
-    else if (sel.startsWith('12') || sel.includes('home or away')) probability = clampProbability(homeReg + awayReg);
+    if (sel.startsWith('1x') || sel.includes('home or draw')) probability = Number((pHomeReg + pDrawReg).toFixed(4));
+    else if (sel.startsWith('x2') || sel.includes('draw or')) probability = Number((pAwayReg + pDrawReg).toFixed(4));
+    else if (sel.startsWith('12') || sel.includes('home or away')) probability = Number((pHomeReg + pAwayReg).toFixed(4));
   } else if (mkt === 'draw no bet') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-    if (side && homeReg + awayReg > 0) {
-      probability = clampProbability((side === 'home' ? homeReg : awayReg) / (homeReg + awayReg));
+    if (side && pHomeReg + pAwayReg > 0) {
+      const pair = buildBinaryComplement(pHomeReg / (pHomeReg + pAwayReg), { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
     }
   } else if (mkt === 'match winner' || mkt === 'match result (1x2)') {
-    if (sel.includes('draw')) probability = clampProbability(drawReg);
+    if (sel.includes('draw')) probability = pDrawReg;
     else {
       const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-      if (side) probability = clampProbability(side === 'home' ? homeReg : awayReg);
+      if (side) probability = side === 'home' ? pHomeReg : pAwayReg;
     }
   } else if (mkt === 'handicap') {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
@@ -1452,7 +1638,8 @@ export function evaluateFieldHockeyModel(input: FieldHockeyModelInput): SportSpe
         const adj = hcap.side === 'home' ? diff + hcap.spread : -diff + hcap.spread;
         if (adj > 0) cover += p / norm;
       }
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'team total') {
     const tt = parseTeamTotalQuery(input.market, input.selection, input.homeTeam, input.awayTeam);
@@ -1460,7 +1647,8 @@ export function evaluateFieldHockeyModel(input: FieldHockeyModelInput): SportSpe
       const lam = tt.side === 'home' ? lambdaH : lambdaA;
       let pUnder = 0;
       for (let g = 0; g <= Math.floor(tt.line); g++) pUnder += poissonPmf(lam, g);
-      probability = clampProbability(tt.dir === 'over' ? 1 - pUnder : pUnder);
+      const pair = buildBinaryComplement(pUnder, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = tt.dir === 'over' ? pair[1] : pair[0];
     }
   } else {
     const ou = parseHalfOverUnder(input.market, input.selection, ['goals']);
@@ -1469,7 +1657,8 @@ export function evaluateFieldHockeyModel(input: FieldHockeyModelInput): SportSpe
       for (const [tot, p] of totalDist.entries()) {
         if (tot > ou.line) pOver += p / norm;
       }
-      probability = clampProbability(ou.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ou.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
@@ -1568,14 +1757,18 @@ export function evaluateEsportsModel(input: EsportsModelInput): SportSpecificEva
 
   if (mkt === 'match winner') {
     const side = resolveSelectionSide(input.selection, input.homeTeam, input.awayTeam);
-    if (side) probability = clampProbability(side === 'home' ? pMatchHome : 1 - pMatchHome);
+    if (side) {
+      const pair = buildBinaryComplement(pMatchHome, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = side === 'home' ? pair[0] : pair[1];
+    }
   } else if (mkt === 'handicap' && bestOf >= 3) {
     const hcap = parseHalfSpread(input.selection, input.homeTeam, input.awayTeam);
     if (hcap && Math.abs(hcap.spread) <= mapsToWin - 0.5) {
       const cover = scoreProbs
         .filter((s) => (hcap.side === 'home' ? s.h - s.a + hcap.spread : s.a - s.h + hcap.spread) > 0)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(cover);
+      const pair = buildBinaryComplement(cover, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = pair[0];
     }
   } else if (mkt === 'map betting' || mkt === 'set betting') {
     if (/win a map|to win a map|win 1 map/i.test(sel)) {
@@ -1584,7 +1777,8 @@ export function evaluateEsportsModel(input: EsportsModelInput): SportSpecificEva
         const winZero = scoreProbs
           .filter((s) => (side === 'home' ? s.h === 0 : s.a === 0))
           .reduce((acc, s) => acc + s.p, 0);
-        probability = clampProbability(1 - winZero);
+        const pair = buildBinaryComplement(1 - winZero, { minProb: 0.05, maxProb: 0.95 });
+        if (pair) probability = pair[0];
       }
     } else if (!/1st|2nd|3rd|first|second|map\s*\d+/i.test(sel)) {
       const exactMap = sel.match(/(\d)\s*[-:]\s*(\d)/);
@@ -1601,7 +1795,8 @@ export function evaluateEsportsModel(input: EsportsModelInput): SportSpecificEva
       const pOver = scoreProbs
         .filter((s) => s.h + s.a > ouMaps.line)
         .reduce((acc, s) => acc + s.p, 0);
-      probability = clampProbability(ouMaps.dir === 'over' ? pOver : 1 - pOver);
+      const pair = buildBinaryComplement(pOver, { minProb: 0.05, maxProb: 0.95 });
+      if (pair) probability = ouMaps.dir === 'over' ? pair[0] : pair[1];
     }
   }
 
