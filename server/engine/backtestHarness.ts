@@ -44,6 +44,8 @@ export interface BacktestMetricRow {
   sport: string;
   competitionGroup: string;
   marketFamily: string;
+  selectionSide?: string;
+  lineBucket?: string;
   modelVersion: string;
   datasetSource: string;
   sampleSize: number;
@@ -51,6 +53,9 @@ export interface BacktestMetricRow {
   logLoss: number;
   ece: number;
   baselineBrier: number;
+  deViggedBaselineBrier?: number | null;
+  bootstrapCiLow?: number | null;
+  bootstrapCiHigh?: number | null;
   skillVsBaseline: number;
   validationStatus: ModelValidationStatus;
   settlementConfirmed: boolean;

@@ -33,7 +33,7 @@ export function normalizeTeamName(name: string): string {
   const protectedSpecial = folded.replace(/\b(barcelona)\s+(sc)\b|\b(sc)\s+(barcelona)\b/g, 'barcelona sportingclubec');
 
   return protectedSpecial
-    .replace(/\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club)\b/g, ' ')
+    .replace(/\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club|vfl|vfb|tsg|fsv|bsc)\b/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .replace(/\s+/g, ' ');
@@ -102,6 +102,9 @@ const TEAM_ALIASES: Array<[RegExp, string]> = [
   [/\bbrighton(?:\s+(?:and|&)\s+hove)?(?:\s+albion)?\b/g, 'brighton hove albion'],
   [/\bwest\s+ham(?:\s+united)?\b/g, 'west ham united'],
   [/\bnewcastle(?:\s+united)?\b/g, 'newcastle united'],
+  [/\bpreston(?:\s+north\s+end)?\b/g, 'preston north end'],
+  [/\b(?:istanbul\s+)?basaksehir\b/g, 'istanbul basaksehir'],
+  [/\b(?:buyuksehir\s+belediye\s+)?erzurum(?:\s+bb|spor)?\b/g, 'erzurumspor'],
   // Bare "Inter" is Internazionale only when nothing else follows ("Inter Miami" must not alias).
   [/\binter(?:\s+milan|\s+milano)?\b(?!\s+[a-z])|\binternazionale\b/g, 'internazionale'],
   [/\bac\s+milan\b|\bmilan\b/g, 'milan'],

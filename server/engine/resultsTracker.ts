@@ -2,10 +2,13 @@ import type { AnalyzedPrediction, PredictionStatus } from '../../src/types/predi
 import { mapApiSportsEventState, parseApiSportsBaseballGames, parseApiSportsRugbyGames, reconcileVerifiedOutcomes, type VerifiedOutcome } from './resultStatus';
 import { canonicalTeamKey } from '../logic/teamIdentity';
 import {
+  getAnalyzedPredictionsByDate,
   getPendingPredictionsForSettlement,
   getPendingRejectedBenchmarkPredictions,
+  getStage4TicketsByDateAll,
   maybeRecordCalibrationSnapshot,
   settlePredictionRecord,
+  updateStage4TicketSettlementStatus,
 } from '../db';
 import {
   getLagosDateKey,
@@ -13,6 +16,14 @@ import {
   parseTimeToMinutes,
   settlePredictionMarket,
 } from '../logic/marketMath';
+import {
+  enqueueResultRetry,
+  mapOutcomeToPredictionStatus,
+  resolveMultiSourceVerification,
+  resolveResultRetry,
+  settleStage4SingleLeg,
+  settleStage4TicketsFromPredictionsInMemory,
+} from './settlementEngine';
 
 export function getMinimumMatchElapsedMinutes(sport: string): number {
   const s = sport.toLowerCase().trim();
@@ -518,23 +529,51 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   for (const pred of eligible) {
     const teamKey = `${canonicalTeamKey(pred.homeTeam)}::${canonicalTeamKey(pred.awayTeam)}`;
     const sportTeamKey = `${pred.sport.toLowerCase()}::${teamKey}`;
-    let outcome: VerifiedOutcome | null = null;
 
     const fd = fdScoresByDate.get(pred.dateKey)?.get(teamKey);
     const asOut = apiSportsByDate.get(pred.dateKey)?.get(sportTeamKey);
     const espnOut = espnByDate.get(pred.dateKey)?.get(sportTeamKey);
-
-    outcome = reconcileVerifiedOutcomes(
-      [fd, asOut, espnOut].filter((item): item is VerifiedOutcome => item !== undefined)
+    const providerOutcomes = [fd, asOut, espnOut].filter(
+      (item): item is VerifiedOutcome => item !== undefined
     );
 
-    if (!outcome) {
+    const resolution = resolveMultiSourceVerification(providerOutcomes);
+
+    if (resolution.hasConflict) {
       unconfirmed++;
+      await enqueueResultRetry({
+        predictionId: pred.id,
+        dateKey: pred.dateKey,
+        fixture: pred.fixture,
+        error: 'Independent result providers reported conflicting outcomes or scores.',
+        conflictDetails: (resolution.conflictDetails ?? {}) as Record<string, unknown>,
+      });
       await settlePredictionRecord({
         id: pred.id,
         status: 'RESULT UNCONFIRMED',
         actualScore: null,
-        settlementNotes: 'No verified external score provider response available yet.',
+        settlementNotes: `CONFLICT across score providers (${resolution.conflictDetails?.providers.join(' vs ') ?? 'multiple'}); queued for retry.`,
+        provider: resolution.conflictDetails?.providers.join(' + ') || 'Automated Checker',
+        dateKey: pred.dateKey,
+        fixture: pred.fixture,
+      });
+      continue;
+    }
+
+    const outcome = resolution.agreedOutcome;
+    if (!outcome) {
+      unconfirmed++;
+      await enqueueResultRetry({
+        predictionId: pred.id,
+        dateKey: pred.dateKey,
+        fixture: pred.fixture,
+        error: 'No verified external score provider response available yet.',
+      });
+      await settlePredictionRecord({
+        id: pred.id,
+        status: 'RESULT UNCONFIRMED',
+        actualScore: null,
+        settlementNotes: 'No verified external score provider response available yet; queued for retry.',
         provider: 'Automated Checker',
         dateKey: pred.dateKey,
         fixture: pred.fixture,
@@ -542,15 +581,16 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
       continue;
     }
 
-    const settledResult = settlePredictionMarket({
+    const settledLeg = settleStage4SingleLeg({
       market: pred.market,
       selection: pred.ourSelection,
       homeTeam: pred.homeTeam,
       awayTeam: pred.awayTeam,
+      sport: pred.sport,
+      odds: pred.odds ?? 1,
       homeScore: outcome.homeScore,
       awayScore: outcome.awayScore,
       eventState: outcome.eventState,
-      sport: pred.sport,
       scoreUnit: outcome.scoreUnit,
       scoreScope: outcome.scoreScope,
       wentToOvertime: outcome.wentToOvertime,
@@ -561,18 +601,25 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
         ? `${outcome.homeScore}-${outcome.awayScore}`
         : null;
 
-    const finalStatus: PredictionStatus = settledResult.status;
+    const finalStatus: PredictionStatus = mapOutcomeToPredictionStatus(settledLeg.outcome);
     if (finalStatus === 'RESULT UNCONFIRMED') {
       unconfirmed++;
+      await enqueueResultRetry({
+        predictionId: pred.id,
+        dateKey: pred.dateKey,
+        fixture: pred.fixture,
+        error: settledLeg.notes,
+      });
     } else {
       settled++;
+      await resolveResultRetry(pred.id);
     }
 
     await settlePredictionRecord({
       id: pred.id,
       status: finalStatus,
       actualScore: scoreStr,
-      settlementNotes: `${settledResult.notes} (${outcome.provider})`,
+      settlementNotes: `[${settledLeg.outcome}] ${settledLeg.notes} (${outcome.provider})`,
       provider: outcome.provider,
       dateKey: pred.dateKey,
       fixture: pred.fixture,
@@ -632,6 +679,30 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
     }
   } catch {
     // non-fatal benchmark update
+  }
+
+  // Synchronize Stage 4 accumulators & singles idempotently after prediction settlement
+  try {
+    for (const dk of uniqueDates) {
+      const [tickets, preds] = await Promise.all([
+        getStage4TicketsByDateAll(dk),
+        getAnalyzedPredictionsByDate(dk),
+      ]);
+      if (tickets.length === 0) continue;
+      const predMap = new Map(preds.map((p) => [p.id, p]));
+      const updates = settleStage4TicketsFromPredictionsInMemory({
+        tickets,
+        predictionsById: predMap,
+      });
+      for (const upd of updates) {
+        await updateStage4TicketSettlementStatus({
+          id: upd.ticketId,
+          settlementStatus: upd.nextStatus,
+        });
+      }
+    }
+  } catch {
+    // non-fatal Stage 4 ticket sync
   }
 
   return {

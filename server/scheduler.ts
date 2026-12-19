@@ -46,7 +46,13 @@ import {
 } from './jobs/jobQueue';
 import { formatLagosDisplayDate, getLagosDateKey } from './logic/marketMath';
 import { isPostgresConfigured } from './postgresDb';
+import { assertAutomationAllowed } from './safety/controlPlane';
 import {
+  getLatestCapabilityProbe,
+  probeSportyBetCapability,
+} from './sportybet/capabilityProbe';
+import {
+  autoMintBookingCodesForStage4Tickets,
   buildDailySportyBetDesk,
   verifyAllSportyBetHistoryCodes,
   verifySportyBetCandidatesForDate,
@@ -452,10 +458,48 @@ export async function runDailyAnalysisPipeline(options: {
       return null;
     });
 
-    // Booking-code generation is intentionally manual and requires explicit user approval.
-    const sportybetSummary = codeVerif
-      ? `codes verified (${codeVerif.totals.won} WON, ${codeVerif.totals.lost} LOST, ${codeVerif.totals.pending} PENDING); new codes await explicit user approval`
-      : 'not generated — awaiting explicit user approval';
+    // Automatically verify SportyBet markets, build legacy + Stage 4 tickets, and auto-mint shareable booking codes
+    // without requiring manual approval (never places bets; still gated by kill switch, feature flags, probe & circuit breaker).
+    let sportybetSummary = 'skipped — no published predictions';
+    const deskGate = await assertAutomationAllowed('AUTO_DESK');
+    if (!deskGate.allowed) {
+      sportybetSummary = `desk paused (${deskGate.reason ?? 'safety control'})`;
+    } else if (totalPublished > 0) {
+      const deskRes = await buildDailySportyBetDesk({ dateKey }).catch((err) => {
+        console.warn('[sportybet] post-scan automatic desk build warn:', err);
+        return null;
+      });
+      if (deskRes && deskRes.ok) {
+        const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');
+        if (mintGate.allowed) {
+          const probe = await getLatestCapabilityProbe();
+          const probeAgeMs = Date.now() - Date.parse(probe.checkedAt || '');
+          const effectiveProbe =
+            probe.status === 'VERIFIED' && Number.isFinite(probeAgeMs) && probeAgeMs < 6 * 3600_000
+              ? probe
+              : await probeSportyBetCapability();
+          if (effectiveProbe.status === 'VERIFIED') {
+            const mintRes = await autoMintBookingCodesForStage4Tickets({ dateKey }).catch((err) => {
+              console.warn('[sportybet] post-scan Stage 4 auto-mint warn:', err);
+              return null;
+            });
+            sportybetSummary = mintRes
+              ? `desk built (${deskRes.verifiedCount} verified); Stage 4 codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`
+              : `desk built (${deskRes.verifiedCount} verified); Stage 4 auto-mint encountered error`;
+          } else {
+            sportybetSummary = `desk built (${deskRes.verifiedCount} verified); Stage 4 auto-mint deferred (probe ${effectiveProbe.status})`;
+          }
+        } else {
+          sportybetSummary = `desk built (${deskRes.verifiedCount} verified); auto-mint paused (${mintGate.reason ?? 'flag off'})`;
+        }
+      } else {
+        sportybetSummary = deskRes?.message ?? 'desk build unavailable';
+      }
+    }
+
+    if (codeVerif) {
+      sportybetSummary = `${sportybetSummary}; history verified (${codeVerif.totals.won} WON, ${codeVerif.totals.lost} LOST, ${codeVerif.totals.pending} PENDING)`;
+    }
 
     const alertSuffix =
       regressionAlerts.length > 0 ? ` Alerts: ${regressionAlerts.length} section regression(s).` : '';

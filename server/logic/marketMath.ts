@@ -366,10 +366,19 @@ export function classifyConfidenceAndDecision(params: {
       ? p - marketImpliedProbability
       : 0;
 
-  // 1. REJECTED: incoherent odds/value, weak probability, unverified low-evidence noise, or severe unbacked divergence
+  // 1. REJECTED: incoherent odds/value, deep negative EV, unverified noise, or severe unbacked divergence
+  const hasStrongLowerProbValue =
+    p >= 0.22 &&
+    ev !== null &&
+    ev >= 0.05 &&
+    hasCompleteStatisticalData &&
+    evidenceStrength >= 0.52 &&
+    !hasConflict &&
+    modelBookmakerGap <= 0.22;
+
   if (
-    p < 0.44 ||
-    (ev !== null && ev < -0.1) ||
+    (!hasStrongLowerProbValue && p < 0.44) ||
+    (ev !== null && ev < -0.08) ||
     evidenceStrength < 0.32 ||
     (hasConflict && p < 0.54) ||
     (modelBookmakerGap > 0.28 && !hasCompleteStatisticalData)
@@ -377,42 +386,46 @@ export function classifyConfidenceAndDecision(params: {
     return { confidence: 'REJECTED', decision: 'REJECTED' };
   }
 
-  // 2. HIGH RISK: unresolved conflict, thin empirical evidence, negative-value borderline odds, or volatile sub-56% risk profile
+  // 2. HIGH RISK: unresolved conflict, thin empirical evidence, ANY negative EV (zero negative-EV tolerance), or unbacked low-prob pick
   if (
     hasConflict ||
     evidenceStrength < 0.44 ||
-    p < 0.5 ||
-    (p < 0.56 && (ev === null || ev < 0.03)) ||
-    (ev !== null && ev < -0.055) ||
+    (ev !== null && ev < 0) ||
+    (!hasStrongLowerProbValue && p < 0.5) ||
+    (!hasStrongLowerProbValue && p < 0.56 && (ev === null || ev < 0.03)) ||
     modelBookmakerGap > 0.24
   ) {
     return { confidence: 'HIGH RISK', decision: 'RISKY' };
   }
 
-  // 3. VERY STRONG: high independent probability backed by complete statistical data, strong evidence, and clean market alignment
+  // 3. VERY STRONG: high independent probability backed by complete statistical data, strong evidence, and non-negative EV
   if (
     p >= 0.78 &&
     hasCompleteStatisticalData &&
     evidenceStrength >= 0.66 &&
-    (ev === null || ev >= -0.035) &&
+    (ev === null || ev >= 0) &&
     modelBookmakerGap <= 0.2
   ) {
     return { confidence: 'VERY STRONG', decision: 'PUBLISHED' };
   }
 
-  // 4. STRONG: solid probability & reliable statistical evidence with manageable variance
+  // 4. STRONG: solid probability & reliable statistical evidence with non-negative EV
   if (
     p >= 0.66 &&
     evidenceStrength >= 0.52 &&
     (hasCompleteStatisticalData || evidenceStrength >= 0.6) &&
-    (ev === null || ev >= -0.045) &&
+    (ev === null || ev >= 0) &&
     modelBookmakerGap <= 0.22
   ) {
     return { confidence: 'STRONG', decision: 'PUBLISHED' };
   }
 
-  // 5. MODERATE: require either a 56% estimate or a genuine positive-value edge.
-  if (p >= 0.56 || (p >= 0.5 && ev !== null && ev >= 0.03)) {
+  // 5. MODERATE: high-confidence threshold OR verified positive-EV market edge (no rigid universal 56% cutoff)
+  if (
+    (p >= 0.56 && (ev === null || ev >= 0)) ||
+    (p >= 0.5 && ev !== null && ev >= 0.03) ||
+    hasStrongLowerProbValue
+  ) {
     return { confidence: 'MODERATE', decision: 'PUBLISHED' };
   }
   return { confidence: 'HIGH RISK', decision: 'RISKY' };

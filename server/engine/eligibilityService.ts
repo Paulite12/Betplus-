@@ -5,8 +5,10 @@ import type {
   CandidateEvaluationRecord,
   EligibilityDisposition,
   EligibilityReasonCode,
+  EvidenceLevel,
   ModelValidationStatus,
   OddsSnapshotRecord,
+  QualificationTier,
   SportyBetApprovalStatus,
   SportyBetAvailabilityStatus,
 } from '../../src/types/prediction';
@@ -61,6 +63,7 @@ export interface EvaluateEligibilityInput {
   requireLiveOdds?: boolean;
   requireUserApproval?: boolean;
   requireFutureKickoff?: boolean;
+  minKickoffBufferMinutes?: number;
   policyVersion?: string;
   now?: Date;
 }
@@ -72,6 +75,8 @@ export interface EligibilityEvaluationResult {
   primaryReasonCode: EligibilityReasonCode;
   reason: string;
   tier: NormalizedConfidenceTier;
+  qualificationTier: QualificationTier;
+  evidenceLevel: EvidenceLevel;
   validationStatus: ModelValidationStatus;
   marketFamily: string;
   lineType: string;
@@ -125,6 +130,8 @@ function failResult(params: {
     primaryReasonCode: params.reasonCodes[0] ?? 'REJECTED',
     reason: params.reason,
     tier: params.tier ?? 'REJECTED',
+    qualificationTier: 'TIER_C',
+    evidenceLevel: 'L0',
     validationStatus: params.validationStatus ?? 'TESTED',
     marketFamily: params.marketFamily ?? 'Unknown',
     lineType: params.lineType ?? 'NONE',
@@ -143,7 +150,7 @@ function failResult(params: {
 
 /**
  * Single Fail-Closed Stage 4 Eligibility Gate.
- * Every selection path (evaluation, approval, ticket building, refresh, retry, code minting)
+ * Every selection path (evaluation, ticket building, refresh, retry, code minting)
  * MUST flow through this gate. Never trusts stored labels or free-text fields.
  */
 export function evaluateEligibility(input: EvaluateEligibilityInput): EligibilityEvaluationResult {
@@ -157,8 +164,9 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     boundApproval,
     stage4Quant,
     requireLiveOdds = true,
-    requireUserApproval = true,
+    requireUserApproval = Boolean(boundApproval),
     requireFutureKickoff = true,
+    minKickoffBufferMinutes = 0,
     policyVersion = ACTIVE_POLICY_VERSION,
     now = new Date(),
   } = input;
@@ -480,15 +488,71 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
+  // Check verified source claim contradictions (L0 / fail closed)
+  if ((prediction.claimVerification?.contradictedCount ?? 0) > 0) {
+    return failResult({
+      disposition: 'REJECTED',
+      reasonCodes: ['DISAGREEING_SOURCES'],
+      reason: `Source factual claim was contradicted by independent provider data (${prediction.claimVerification?.contradictedCount} contradiction(s)).`,
+      tier: storedTier,
+      validationStatus: valRecord.status,
+      marketFamily,
+      lineType: regEntry.resolvedLineType,
+      pRaw,
+      pCons,
+      pPrior,
+      shrinkageWeight,
+      dataQualityScore,
+      modelReliability,
+      policyVersion,
+    });
+  }
+
+  // Catch materially forged VERY STRONG / STRONG stored labels (e.g. VERY STRONG at 0.50),
+  // while permitting minNormalizedConfidenceTier to clamp borderline picks cleanly and permitting calibrated positive-EV < 56%.
+  const isForgedStoredTier =
+    (storedTier === 'VERY STRONG' && pRaw < ACTIVE_POLICY_RULES.strongProbFloor) ||
+    (storedTier === 'STRONG' && pRaw < ACTIVE_POLICY_RULES.moderateProbFloor);
+  if (isForgedStoredTier) {
+    return failResult({
+      disposition: 'REJECTED',
+      reasonCodes: ['CONFIDENCE_FLOOR_FAILED'],
+      reason: `Stored label "${storedTier}" is inconsistent with model pRaw ${(pRaw * 100).toFixed(1)}%.`,
+      tier: recalculatedRawTier,
+      validationStatus: valRecord.status,
+      marketFamily,
+      lineType: regEntry.resolvedLineType,
+      pRaw,
+      pCons,
+      pPrior,
+      shrinkageWeight,
+      dataQualityScore,
+      modelReliability,
+      policyVersion,
+    });
+  }
+
   const tier = minNormalizedConfidenceTier(storedTier, recalculatedRawTier);
+  const liveOrKnownOdds = rawLiveOdds ?? oddsSnapshot?.sportybetOdds ?? prediction.odds ?? null;
+  const approxEvCons =
+    liveOrKnownOdds !== null && Number.isFinite(liveOrKnownOdds) && liveOrKnownOdds > 1.0
+      ? pCons * liveOrKnownOdds - 1
+      : null;
+  const lowerProbPositiveEdge =
+    pCons >= 0.22 &&
+    approxEvCons !== null &&
+    approxEvCons >= 0 &&
+    dataQualityScore >= 0.55;
+
   if (
-    (tier !== 'VERY STRONG' && tier !== 'STRONG' && tier !== 'MODERATE') ||
-    pCons < ACTIVE_POLICY_RULES.minProbConsFloor
+    ((tier !== 'VERY STRONG' && tier !== 'STRONG' && tier !== 'MODERATE') ||
+      pCons < ACTIVE_POLICY_RULES.minProbConsFloor) &&
+    !lowerProbPositiveEdge
   ) {
     return failResult({
       disposition: 'REJECTED',
       reasonCodes: ['CONFIDENCE_FLOOR_FAILED'],
-      reason: `Conservative probability ${(pCons * 100).toFixed(1)}% (${tier}) failed minimum ${Math.round(ACTIVE_POLICY_RULES.minProbConsFloor * 100)}% floor.`,
+      reason: `Conservative probability ${(pCons * 100).toFixed(1)}% (${tier}) requires non-negative EV edge when below ${Math.round(ACTIVE_POLICY_RULES.minProbConsFloor * 100)}%.`,
       tier,
       validationStatus: valRecord.status,
       marketFamily,
@@ -526,14 +590,32 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  // 5. Kickoff Time Guard
+  const evidenceLevel: EvidenceLevel =
+    prediction.evidenceLevel ??
+    (dataQualityScore >= 0.72 && (evalMeta?.dataQuality ?? 'COMPLETE') === 'COMPLETE'
+      ? 'L3'
+      : dataQualityScore >= 0.55
+        ? 'L2'
+        : 'L1');
+  const qualificationTier: QualificationTier =
+    prediction.tier && prediction.tier !== 'TIER_C'
+      ? prediction.tier
+      : evidenceLevel === 'L3' || evidenceLevel === 'L2'
+        ? 'TIER_A'
+        : 'TIER_B';
+
+  // 5. Kickoff Time & Buffer Guard
   if (requireFutureKickoff) {
-    const kickoffCheck = hasKnownFutureKickoff(prediction.dateKey, prediction.startTime, now);
+    const checkDate =
+      minKickoffBufferMinutes > 0
+        ? new Date(now.getTime() + minKickoffBufferMinutes * 60_000)
+        : now;
+    const kickoffCheck = hasKnownFutureKickoff(prediction.dateKey, prediction.startTime, checkDate);
     if (!kickoffCheck.valid) {
       return failResult({
         disposition: 'REJECTED',
         reasonCodes: ['UNKNOWN_OR_STARTED_KICKOFF'],
-        reason: kickoffCheck.reason ?? 'Fixture kickoff time must be known and in the future.',
+        reason: kickoffCheck.reason ?? 'Fixture kickoff time must be known and clear pre-match buffer.',
         tier,
         validationStatus: valRecord.status,
         marketFamily,
@@ -589,8 +671,10 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
       disposition: 'RETAINED',
       reasonCodes: ['ELIGIBLE'],
       primaryReasonCode: 'ELIGIBLE',
-      reason: `Pre-verification checks passed (${tier}, pCons=${(pCons * 100).toFixed(1)}%).`,
+      reason: `Pre-verification checks passed (${tier}, ${qualificationTier}/${evidenceLevel}, pCons=${(pCons * 100).toFixed(1)}%).`,
       tier,
+      qualificationTier,
+      evidenceLevel,
       validationStatus: valRecord.status,
       marketFamily,
       lineType: regEntry.resolvedLineType,
@@ -752,8 +836,10 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     disposition: 'RETAINED',
     reasonCodes: ['ELIGIBLE'],
     primaryReasonCode: 'ELIGIBLE',
-    reason: `${tier} passed fail-closed checks (${(pCons * 100).toFixed(1)}% pCons, +${(evCons * 100).toFixed(1)}% EV at SportyBet ${effectiveLiveOdds.toFixed(2)}).`,
+    reason: `${tier} (${qualificationTier}/${evidenceLevel}) passed fail-closed checks (${(pCons * 100).toFixed(1)}% pCons, +${(evCons * 100).toFixed(1)}% EV at SportyBet ${effectiveLiveOdds.toFixed(2)}).`,
     tier,
+    qualificationTier,
+    evidenceLevel,
     validationStatus: valRecord.status,
     marketFamily,
     lineType: regEntry.resolvedLineType,

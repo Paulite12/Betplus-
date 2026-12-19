@@ -6,14 +6,22 @@ services:
     region: frankfurt
     branch: feature/supabase-postgres-migration
     dockerfilePath: ./Dockerfile
-    autoDeploy: true
-    healthCheckPath: /health
+    autoDeploy: false
+    healthCheckPath: /readyz
     envVars:
       - key: NODE_ENV
         value: production
+      - key: SCHEDULER_AUTHORITY
+        value: external
       - key: PGSSL_REJECT_UNAUTHORIZED
-        value: "false"
+        value: "true"
+      - key: PGSSL_CA
+        sync: false
       - key: SUPABASE_DB_URL
         sync: false
       - key: ADMIN_PASSCODE
+        sync: false
+      - key: SCHEDULER_TOKEN
+        sync: false
+      - key: CUSTOM_TICKET_SECRET
         sync: false

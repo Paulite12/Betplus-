@@ -24,6 +24,7 @@ import {
   getStatusStyle,
 } from '../utils/formatters';
 import { buildAdminHeaders, getStoredAdminPasscode, setStoredAdminPasscode } from '../utils/adminAuth';
+import { AdminSafetyControls } from './AdminSafetyControls';
 
 interface AdminConsoleProps {
   status: SystemStatusResponse;
@@ -33,7 +34,7 @@ interface AdminConsoleProps {
   onRefreshData: () => Promise<void>;
 }
 
-type AdminSubTab = 'operations' | 'raw-pool' | 'analysis' | 'settled' | 'sportybet';
+type AdminSubTab = 'operations' | 'safety' | 'raw-pool' | 'analysis' | 'settled' | 'sportybet';
 type AnalysisDecisionFilter = 'ALL' | 'PUBLISHED' | 'RISKY' | 'SOURCE_ONLY' | 'REJECTED' | 'OVERRIDES';
 
 export function AdminConsole({
@@ -433,6 +434,7 @@ export function AdminConsole({
           {(
             [
               { id: 'operations', label: 'Operations & Health' },
+              { id: 'safety', label: 'Safety & Stage 4 Controls' },
               { id: 'raw-pool', label: `Raw Collected Pool (${dateRawPredictions.length})` },
               { id: 'analysis', label: `Independent Analysis & Decisions (${datePredictions.length})` },
               { id: 'settled', label: `Settled Games (${settledGames.length})` },
@@ -1451,6 +1453,14 @@ export function AdminConsole({
             </section>
           </div>
         </div>
+      )}
+
+      {subTab === 'safety' && (
+        <AdminSafetyControls
+          dateKey={effectiveDate === 'today' ? status.lagosDateKey : effectiveDate}
+          adminPasscode={adminPasscode}
+          passcodeRequired={passcodeRequired}
+        />
       )}
     </div>
   );

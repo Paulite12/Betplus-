@@ -1,0 +1,40 @@
+name: BetPulse AI External Scheduler (Disabled by Default)
+
+on:
+  workflow_dispatch:
+    inputs:
+      time_budget_ms:
+        description: 'Soft worker time budget in ms (max 22000 for Render free timeout)'
+        required: false
+        default: '18000'
+      run_retention:
+        description: 'Run transient storage retention cleanup (true/false)'
+        required: false
+        default: 'false'
+  # Uncomment only after explicit user approval and setting APP_BASE_URL + SCHEDULER_TOKEN secrets:
+  # schedule:
+  #   - cron: '*/20 * * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || vars.BETPULSE_SCHEDULER_ENABLED == 'true'
+    steps:
+      - name: Trigger bounded /api/internal/tick
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+          SCHEDULER_TOKEN: ${{ secrets.SCHEDULER_TOKEN }}
+          TIME_BUDGET_MS: ${{ inputs.time_budget_ms || '18000' }}
+          RUN_RETENTION: ${{ inputs.run_retention || 'false' }}
+        run: |
+          if [ -z "$APP_BASE_URL" ] || [ -z "$SCHEDULER_TOKEN" ]; then
+            echo "APP_BASE_URL or SCHEDULER_TOKEN secret not configured; skipping tick."
+            exit 0
+          fi
+          curl -fsS -X POST "${APP_BASE_URL%/}/api/internal/tick" \
+            -H "Content-Type: application/json" \
+            -H "X-Scheduler-Token: ${SCHEDULER_TOKEN}" \
+            -d "{\"timeBudgetMs\":${TIME_BUDGET_MS},\"runRetention\":${RUN_RETENTION}}"

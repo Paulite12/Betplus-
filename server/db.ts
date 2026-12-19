@@ -47,15 +47,13 @@ import {
 import { isFinalPredictionStatus } from './engine/resultStatus';
 import { buildScanDiagnostics } from './engine/scanDiagnostics';
 import { ensureDurableJobsSchema } from './jobs/jobQueue';
-import { ensureStage3SchemaAndSeed } from './migrations/stage3Collection';
-import {
-  ACTIVE_POLICY_VERSION,
-  ensureStage4SchemaAndMigrate,
-} from './migrations/stage4BetBuilder';
+import { runAllMigrationsWithLock } from './migrations/runner';
+import { ensureStage4SchemaAndMigrate } from './migrations/stage4BetBuilder';
 
 import { isPostgresConfigured, postgresDb as db } from './postgresDb';
 import { ACTIVE_MODEL_VERSION } from './modelVersion';
-export { ACTIVE_MODEL_VERSION, ACTIVE_POLICY_VERSION };
+export { ACTIVE_MODEL_VERSION };
+export { ACTIVE_POLICY_VERSION } from './migrations/stage4BetBuilder';
 
 let dbInitPromise: Promise<void> | null = null;
 
@@ -63,12 +61,7 @@ export async function initDatabase(): Promise<void> {
   if (!isPostgresConfigured()) return;
   if (dbInitPromise) return dbInitPromise;
   dbInitPromise = (async () => {
-    await ensureDurableJobsSchema();
-    await ensureStage3SchemaAndSeed();
-    await db.exec(
-      `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS model_evaluation_json TEXT`
-    ).catch(() => undefined);
-    await ensureStage4SchemaAndMigrate();
+    await runAllMigrationsWithLock();
     const seedModelStmt = db.prepare(`
       INSERT OR IGNORE INTO model_versions (version, created_at, description, calibration_notes, parameters_json)
       VALUES (?, ?, ?, ?, ?)
@@ -402,6 +395,14 @@ export async function saveDailySnapshot(params: {
         pred.modelEvaluation ? JSON.stringify(pred.modelEvaluation) : null,
         targetRevision,
         1,
+        pred.evidenceLevel ?? null,
+        pred.tier ?? null,
+        pred.claimVerification ? JSON.stringify(pred.claimVerification) : null,
+        pred.pCons ?? null,
+        pred.evCons ?? null,
+        pred.uncertaintyLow ?? null,
+        pred.uncertaintyHigh ?? null,
+        pred.kickoffUtc ?? null,
       ]);
     }
 
@@ -426,7 +427,9 @@ export async function saveDailySnapshot(params: {
         supporting_evidence_json, risk_factors_json, analytical_explanation, main_risk_warning,
         status, actual_score, settled_at, settlement_notes, model_version, created_at,
         source_agreement, methodology, alternative_markets_json, external_signals_json,
-        model_evaluation_json, revision, is_latest_revision
+        model_evaluation_json, revision, is_latest_revision,
+        evidence_level, tier, claim_verification_json, p_cons, ev_cons,
+        uncertainty_low, uncertainty_high, kickoff_utc
       )`,
       Array.from(analyzedInsertMap.values()),
       `ON CONFLICT(id) DO NOTHING`
@@ -578,6 +581,23 @@ function mapAnalyzedRow(r: Record<string, unknown>): AnalyzedPrediction {
     })(),
     revision: Number(r.revision ?? 1),
     isLatestRevision: Number(r.is_latest_revision ?? 1) === 1,
+    evidenceLevel: (r.evidence_level ? String(r.evidence_level) : undefined) as AnalyzedPrediction['evidenceLevel'],
+    tier: (r.tier ? String(r.tier) : undefined) as AnalyzedPrediction['tier'],
+    claimVerification: (() => {
+      if (!r.claim_verification_json) return undefined;
+      try {
+        return JSON.parse(String(r.claim_verification_json));
+      } catch {
+        return undefined;
+      }
+    })(),
+    pCons: r.p_cons !== null && r.p_cons !== undefined ? Number(r.p_cons) : null,
+    evCons: r.ev_cons !== null && r.ev_cons !== undefined ? Number(r.ev_cons) : null,
+    uncertaintyLow:
+      r.uncertainty_low !== null && r.uncertainty_low !== undefined ? Number(r.uncertainty_low) : null,
+    uncertaintyHigh:
+      r.uncertainty_high !== null && r.uncertainty_high !== undefined ? Number(r.uncertainty_high) : null,
+    kickoffUtc: r.kickoff_utc ? String(r.kickoff_utc) : null,
   };
 }
 
@@ -1772,8 +1792,10 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         combined_odds, p_naive, p_joint, correlation_haircut, expected_value,
         shortfall_reason, explanation, policy_version, model_version, booking_code,
         share_url, booking_code_status, booking_code_verified_at, booking_code_error,
-        settlement_status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        settlement_status, created_at, updated_at,
+        evidence_quality, p_cons, ev_cons, p_all_lose, uncertainty_low, uncertainty_high,
+        expires_at, last_refreshed_at, refresh_cadence_minutes, drift_status, leg_set_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insLegStmt = db.prepare(
       `INSERT INTO betpulse_ticket_legs (
@@ -1817,7 +1839,18 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         t.bookingCodeError,
         t.settlementStatus,
         t.createdAt,
-        t.updatedAt
+        t.updatedAt,
+        t.evidenceQuality ?? null,
+        t.pCons ?? t.pJoint,
+        t.evCons ?? t.expectedValue,
+        t.pAllLose ?? null,
+        t.uncertaintyLow ?? null,
+        t.uncertaintyHigh ?? null,
+        t.expiresAt ?? null,
+        t.lastRefreshedAt ?? null,
+        t.refreshCadenceMinutes ?? null,
+        t.driftStatus ?? 'OK',
+        t.legSetHash ?? null
       );
       for (const leg of t.legs) {
         await insLegStmt.run(
@@ -1957,8 +1990,24 @@ async function hydrateStage4Tickets(
       combinedOdds: Number(r.combined_odds ?? 0),
       pNaive: Number(r.p_naive ?? 0),
       pJoint: Number(r.p_joint ?? 0),
+      pCons: r.p_cons !== null && r.p_cons !== undefined ? Number(r.p_cons) : Number(r.p_joint ?? 0),
+      pAllLose: r.p_all_lose !== null && r.p_all_lose !== undefined ? Number(r.p_all_lose) : undefined,
+      uncertaintyLow:
+        r.uncertainty_low !== null && r.uncertainty_low !== undefined ? Number(r.uncertainty_low) : undefined,
+      uncertaintyHigh:
+        r.uncertainty_high !== null && r.uncertainty_high !== undefined ? Number(r.uncertainty_high) : undefined,
       correlationHaircut: Number(r.correlation_haircut ?? 1),
       expectedValue: Number(r.expected_value ?? 0),
+      evCons: r.ev_cons !== null && r.ev_cons !== undefined ? Number(r.ev_cons) : Number(r.expected_value ?? 0),
+      evidenceQuality: r.evidence_quality ? String(r.evidence_quality) : undefined,
+      expiresAt: r.expires_at ? String(r.expires_at) : null,
+      lastRefreshedAt: r.last_refreshed_at ? String(r.last_refreshed_at) : null,
+      refreshCadenceMinutes:
+        r.refresh_cadence_minutes !== null && r.refresh_cadence_minutes !== undefined
+          ? Number(r.refresh_cadence_minutes)
+          : null,
+      driftStatus: (r.drift_status ? String(r.drift_status) : 'OK') as Stage4Ticket['driftStatus'],
+      legSetHash: r.leg_set_hash ? String(r.leg_set_hash) : null,
       shortfallReason: r.shortfall_reason ? String(r.shortfall_reason) : null,
       explanation: String(r.explanation ?? ''),
       policyVersion: String(r.policy_version),
@@ -2044,6 +2093,12 @@ export async function updateStage4TicketBookingFields(params: {
   bookingCodeStatus?: BookingCodeStatus;
   bookingCodeVerifiedAt?: string | null;
   bookingCodeError?: string | null;
+  driftStatus?: Stage4Ticket['driftStatus'];
+  lastRefreshedAt?: string | null;
+  expiresAt?: string | null;
+  refreshCadenceMinutes?: number | null;
+  evCons?: number;
+  expectedValue?: number;
 }): Promise<void> {
   if (!isPostgresConfigured()) return;
   await ensureStage4SchemaAndMigrate();
@@ -2060,6 +2115,12 @@ export async function updateStage4TicketBookingFields(params: {
         booking_code_status = ?,
         booking_code_verified_at = ?,
         booking_code_error = ?,
+        drift_status = ?,
+        last_refreshed_at = ?,
+        expires_at = ?,
+        refresh_cadence_minutes = ?,
+        ev_cons = ?,
+        expected_value = ?,
         updated_at = ?
        WHERE id = ?`
     )
@@ -2073,9 +2134,45 @@ export async function updateStage4TicketBookingFields(params: {
         ? params.bookingCodeVerifiedAt
         : existing.bookingCodeVerifiedAt,
       params.bookingCodeError !== undefined ? params.bookingCodeError : existing.bookingCodeError,
+      params.driftStatus ?? existing.driftStatus ?? 'OK',
+      params.lastRefreshedAt !== undefined ? params.lastRefreshedAt : (existing.lastRefreshedAt ?? null),
+      params.expiresAt !== undefined ? params.expiresAt : (existing.expiresAt ?? null),
+      params.refreshCadenceMinutes !== undefined
+        ? params.refreshCadenceMinutes
+        : (existing.refreshCadenceMinutes ?? null),
+      params.evCons ?? existing.evCons ?? existing.expectedValue,
+      params.expectedValue ?? existing.expectedValue,
       now,
       params.id
     );
+}
+
+export async function getStage4TicketsByDateAll(dateKey: string): Promise<Stage4Ticket[]> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM betpulse_tickets
+       WHERE date_key = ?
+       ORDER BY is_active DESC, risk_profile, target_tier, version DESC`
+    )
+    .all(dateKey)) as Array<Record<string, unknown>>;
+  return hydrateStage4Tickets(rows);
+}
+
+export async function updateStage4TicketSettlementStatus(params: {
+  id: string;
+  settlementStatus: PredictionStatus;
+}): Promise<void> {
+  if (!isPostgresConfigured()) return;
+  await ensureStage4SchemaAndMigrate();
+  await db
+    .prepare(
+      `UPDATE betpulse_tickets
+       SET settlement_status = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(params.settlementStatus, new Date().toISOString(), params.id);
 }
 
 export async function getModelValidationRegistryRows(): Promise<ModelValidationRegistryRow[]> {

@@ -173,6 +173,25 @@ export interface SourceAttribution {
   sourceWinProb: number | null;
 }
 
+export type EvidenceLevel = 'L0' | 'L1' | 'L2' | 'L3';
+export type QualificationTier = 'TIER_A' | 'TIER_B' | 'TIER_C';
+
+export interface VerifiedSourceClaim {
+  claimText: string;
+  category: 'FORM' | 'SCORING' | 'TABLE_RANK' | 'H2H' | 'INJURY_LINEUP' | 'OTHER';
+  status: 'VERIFIED' | 'CONTRADICTED' | 'UNVERIFIABLE';
+  evidenceNote: string;
+}
+
+export interface ClaimVerificationSummary {
+  verifiedCount: number;
+  contradictedCount: number;
+  unverifiableCount: number;
+  hasContradiction: boolean;
+  summary: string;
+  claims: VerifiedSourceClaim[];
+}
+
 export interface AnalyzedPrediction {
   id: string;
   dateKey: string;
@@ -217,6 +236,14 @@ export interface AnalyzedPrediction {
   }>;
   externalSignalsUsed?: string[];
   modelEvaluation?: ModelEvaluationMetadata;
+  evidenceLevel?: EvidenceLevel;
+  tier?: QualificationTier;
+  claimVerification?: ClaimVerificationSummary;
+  pCons?: number | null;
+  evCons?: number | null;
+  uncertaintyLow?: number | null;
+  uncertaintyHigh?: number | null;
+  kickoffUtc?: string | null;
   revision?: number;
   isLatestRevision?: boolean;
 }
@@ -454,8 +481,14 @@ export type SportyBetAvailabilityStatus =
   | 'UNVERIFIED';
 
 export type BookingCodeStatus =
+  | 'NONE'
+  | 'QUEUED'
+  | 'GENERATING'
   | 'VERIFIED'
   | 'GENERATED'
+  | 'STALE'
+  | 'EXPIRED'
+  | 'INVALID'
   | 'PENDING'
   | 'FAILED'
   | 'UNAVAILABLE';
@@ -1025,8 +1058,19 @@ export interface Stage4Ticket {
   combinedOdds: number;
   pNaive: number;
   pJoint: number;
+  pCons?: number;
+  pAllLose?: number;
+  uncertaintyLow?: number;
+  uncertaintyHigh?: number;
   correlationHaircut: number;
   expectedValue: number;
+  evCons?: number;
+  evidenceQuality?: string;
+  expiresAt?: string | null;
+  lastRefreshedAt?: string | null;
+  refreshCadenceMinutes?: number | null;
+  driftStatus?: 'OK' | 'DRIFTED' | 'DISQUALIFIED';
+  legSetHash?: string | null;
   shortfallReason: string | null;
   explanation: string;
   policyVersion: string;
@@ -1045,18 +1089,71 @@ export interface Stage4Ticket {
   updatedAt: string;
 }
 
+export interface RankedSingleCandidate {
+  predictionId: string;
+  sport: string;
+  competition: string;
+  fixture: string;
+  startTime: string;
+  market: string;
+  selection: string;
+  odds: number;
+  pRaw: number;
+  pCons: number;
+  evRaw: number;
+  evCons: number;
+  evidenceLevel: EvidenceLevel;
+  tier: QualificationTier;
+  compositeScore: number;
+  explanation: string;
+  mainRiskWarning: string;
+}
+
+export interface CustomTicketRecord {
+  id: string;
+  parentTicketId: string;
+  dateKey: string;
+  riskProfile: Stage4RiskProfile;
+  targetTier: Stage4TargetTier;
+  version: number;
+  status: 'ACTIVE' | 'EXPIRED' | 'INVALIDATED' | 'SINGLE_FALLBACK';
+  removedLegIds: string[];
+  legs: Stage4TicketLeg[];
+  metrics: {
+    combinedOdds: number;
+    pNaive: number;
+    pJoint: number;
+    pCons: number;
+    pAllLose: number;
+    correlationHaircut: number;
+    expectedValue: number;
+    evCons: number;
+    uncertaintyLow: number;
+    uncertaintyHigh: number;
+    riskLabel: string;
+  };
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ModelValidationRegistryRow {
   id: string;
   sport: string;
   competitionGroup: string;
   marketFamily: string;
+  selectionSide?: string;
+  lineBucket?: string;
   modelVersion: string;
   status: ModelValidationStatus;
   sampleSize: number;
   brierScore: number | null;
+  deViggedBaselineBrier?: number | null;
   logLoss: number | null;
   calibrationEce: number | null;
   skillVsBaseline: number | null;
+  bootstrapCiLow?: number | null;
+  bootstrapCiHigh?: number | null;
   settlementConfirmed: boolean;
   missingEvidenceSummary: string;
   updatedAt: string;
@@ -1073,5 +1170,6 @@ export interface MarketRegistryRow {
   notes: string;
   updatedAt: string;
 }
+
 
 

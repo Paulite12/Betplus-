@@ -17,6 +17,8 @@ import {
   isFixtureAlreadyStarted,
 } from '../logic/marketMath';
 import { gatherExternalResearch, type ExternalFixtureResearch } from './externalResearch';
+import { verifyCandidateClaims } from './claimVerifier';
+import { classifyEvidenceAndTier } from './evidenceClassifier';
 import type { ModelValidationStatus } from './modelCoverageMatrix';
 import {
   evaluateCandidateQuantitative,
@@ -227,6 +229,7 @@ export async function analyzeCandidates(
   const activeBatch: Array<{
     candidate: DeduplicatedCandidate;
     quant: QuantModelEvaluation;
+    claimVerification: ReturnType<typeof verifyCandidateClaims>;
   }> = [];
 
   const staleResults: AnalyzedPrediction[] = [];
@@ -254,6 +257,12 @@ export async function analyzeCandidates(
       candidate: cand,
       research,
     });
+    const claimVerification = verifyCandidateClaims(cand, research);
+    if (claimVerification.hasContradiction) {
+      for (const c of claimVerification.claims.filter((x) => x.status === 'CONTRADICTED')) {
+        quant.risks.push(`Source claim contradicted: ${c.evidenceNote}`);
+      }
+    }
     const impliedProbability = calculateImpliedProbability(cand.bestOdds);
 
     if (alreadySettledOnSite || alreadyStarted) {
@@ -325,11 +334,18 @@ export async function analyzeCandidates(
         alternativeMarketsEvaluated: [],
         externalSignalsUsed: quant.externalSignalsUsed,
         modelEvaluation: quant.modelEvaluation,
+        evidenceLevel: 'L0',
+        tier: 'TIER_C',
+        claimVerification: claimVerification.summary,
+        pCons: quant.stage4Quant?.pCons ?? null,
+        evCons: quant.stage4Quant?.evCons ?? null,
+        uncertaintyLow: quant.stage4Quant?.uncertaintyLow ?? null,
+        uncertaintyHigh: quant.stage4Quant?.uncertaintyHigh ?? null,
       });
       continue;
     }
 
-    activeBatch.push({ candidate: cand, quant });
+    activeBatch.push({ candidate: cand, quant, claimVerification });
   }
 
   // Sort purely by independent statistical evidence strength (not source website count);
@@ -401,7 +417,7 @@ export async function analyzeCandidates(
   const analyzedActive: AnalyzedPrediction[] = [];
 
   for (const item of activeBatch) {
-    const { candidate: cand, quant } = item;
+    const { candidate: cand, quant, claimVerification } = item;
     const aiRes = aiInsights.get(cand.candidateKey);
 
     // Gemini may explain risks or reject a candidate, but it cannot modify the model probability.
@@ -414,6 +430,7 @@ export async function analyzeCandidates(
     const expectedValue = calculateExpectedValue(estimatedProbability, chosenOdds);
     const hasConflict = Boolean(
       quant.marketConflictDetected ||
+        claimVerification.hasContradiction ||
         aiRes?.hasAnalyticalConflict ||
         aiRes?.hasUnresolvedRisk ||
         aiRes?.recommendedDecision === 'HIGH_RISK'
@@ -429,8 +446,8 @@ export async function analyzeCandidates(
     const valueClassification = classifyValue(estimatedProbability, chosenOdds, expectedValue);
 
     const { confidence, decision } = classifyConfidenceAndDecision({
-      estimatedProbability,
-      expectedValue,
+      estimatedProbability: quant.stage4Quant?.pCons ?? estimatedProbability,
+      expectedValue: quant.stage4Quant?.evCons ?? expectedValue,
       evidenceStrength: quant.evidenceStrength,
       hasConflict,
       isStaleOrInvalid: false,
@@ -439,6 +456,22 @@ export async function analyzeCandidates(
       isSportModelValidated: quant.isModelValidated,
       marketImpliedProbability: quant.marketImpliedFair,
       forceReject,
+    });
+
+    const hasEmpiricalStats = !quant.risks.some((r) =>
+      /no match-specific team statistics|limited to nba|limited to nhl|not yet validated/i.test(r)
+    );
+    const evidenceClass = classifyEvidenceAndTier({
+      isModelValidated: quant.isModelValidated,
+      hasMarketModelCoverage: quant.hasMarketModelCoverage,
+      hasCompleteStatisticalData: quant.hasCompleteStatisticalData,
+      hasEmpiricalTeamStats: hasEmpiricalStats,
+      dataQuality: quant.modelEvaluation.dataQuality,
+      dataFreshnessIsFresh: quant.modelEvaluation.dataFreshness.isFresh,
+      hasClaimContradiction: claimVerification.hasContradiction,
+      marketConflictDetected: quant.marketConflictDetected,
+      hasAnalyticalConflict: Boolean(aiRes?.hasAnalyticalConflict),
+      stage4Quant: quant.stage4Quant,
     });
 
     if (decision === 'REJECTED') {
@@ -572,6 +605,13 @@ export async function analyzeCandidates(
       })),
       externalSignalsUsed: quant.externalSignalsUsed,
       modelEvaluation: quant.modelEvaluation,
+      evidenceLevel: evidenceClass.evidenceLevel,
+      tier: decision === 'PUBLISHED' ? evidenceClass.qualificationTier : 'TIER_C',
+      claimVerification: claimVerification.summary,
+      pCons: quant.stage4Quant?.pCons ?? null,
+      evCons: quant.stage4Quant?.evCons ?? null,
+      uncertaintyLow: quant.stage4Quant?.uncertaintyLow ?? null,
+      uncertaintyHigh: quant.stage4Quant?.uncertaintyHigh ?? null,
     });
   }
 

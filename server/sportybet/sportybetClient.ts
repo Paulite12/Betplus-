@@ -8,6 +8,12 @@ import type {
 import { ODDS_SNAPSHOT_TTL_MS } from '../engine/eligibilityService';
 import { getLagosDateKey } from '../logic/marketMath';
 import {
+  getCircuitBreaker,
+  recordBreakerFailure,
+  recordBreakerSuccess,
+} from '../safety/controlPlane';
+import { SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE } from './capabilityProbe';
+import {
   formatStartTimeLagos,
   isSportyBetEligible,
   mapPredictionToSportyBetMarket,
@@ -16,6 +22,8 @@ import {
   type MatchedCandidate,
   type SportyBetRawEvent,
 } from './slipBuilder';
+
+export { SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE };
 
 export function toOddsSnapshotRecord(params: {
   dateKey: string;
@@ -109,7 +117,50 @@ export interface SportyBetRequestLogInput {
 
 type LogCallback = (entry: SportyBetRequestLogInput) => void;
 
-async function fetchSportyBetJson<T>(
+const MAX_SPORTYBET_CONCURRENCY = 2;
+const MIN_REQUEST_INTERVAL_MS = 100;
+let activeRequests = 0;
+let lastRequestStartMs = 0;
+const waitQueue: Array<() => void> = [];
+const inFlightRequests = new Map<string, Promise<{
+  ok: boolean;
+  httpStatus: number | null;
+  bizCode: number | null;
+  data: unknown;
+  error?: string;
+}>>();
+
+export function resetSportyBetClientStateForTests(): void {
+  inFlightRequests.clear();
+  activeRequests = 0;
+  lastRequestStartMs = 0;
+  waitQueue.length = 0;
+}
+
+async function acquireSportyBetSlot(): Promise<void> {
+  if (activeRequests >= MAX_SPORTYBET_CONCURRENCY) {
+    await new Promise<void>((resolve) => waitQueue.push(resolve));
+  }
+  activeRequests++;
+  const now = Date.now();
+  const waitMs = Math.max(0, lastRequestStartMs + MIN_REQUEST_INTERVAL_MS - now);
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  lastRequestStartMs = Date.now();
+}
+
+function releaseSportyBetSlot(): void {
+  activeRequests = Math.max(0, activeRequests - 1);
+  const next = waitQueue.shift();
+  if (next) next();
+}
+
+function isRetryableStatus(status: number | null): boolean {
+  return status === null || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+export async function fetchSportyBetJson<T>(
   pathAndQuery: string,
   options: {
     method?: 'GET' | 'POST';
@@ -117,62 +168,144 @@ async function fetchSportyBetJson<T>(
     timeoutMs?: number;
     operation: string;
     onLog?: LogCallback;
+    fetchImpl?: typeof fetch;
+    maxRetries?: number;
   }
 ): Promise<{ ok: boolean; httpStatus: number | null; bizCode: number | null; data: T | null; error?: string }> {
-  const url = `${SPORTYBET_BASE}${pathAndQuery}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10000);
-
-  try {
-    const res = await fetch(url, {
-      method: options.method ?? 'GET',
-      headers: SPORTYBET_HEADERS,
-      body: options.body ? JSON.stringify(options.body) : undefined,
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    let parsed: { bizCode?: number; message?: string; isAvailable?: boolean; data?: T } | null = null;
-    try {
-      parsed = JSON.parse(text) as { bizCode?: number; message?: string; isAvailable?: boolean; data?: T };
-    } catch {
-      parsed = null;
-    }
-
-    const bizCode = parsed?.bizCode ?? null;
-    const ok = res.ok && bizCode === 10000 && Boolean(parsed?.data);
-    const message = parsed?.message || (res.ok ? 'OK' : `HTTP ${res.status}`);
-
-    if (!ok) {
-      options.onLog?.({
-        operation: options.operation,
-        endpoint: pathAndQuery,
-        status: 'FAILED',
-        httpStatus: res.status,
-        bizCode,
-        message: `${res.status} / bizCode=${bizCode ?? 'none'}: ${message}`,
-      });
-    }
-
-    return {
-      ok,
-      httpStatus: res.status,
-      bizCode,
-      data: parsed?.data ?? null,
-      error: ok ? undefined : message,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Network error contacting SportyBet Nigeria';
+  const breaker = await getCircuitBreaker('sportybet_api');
+  if (breaker.state === 'OPEN') {
+    const errMsg = `SportyBet circuit breaker OPEN until ${breaker.cooldownUntil ?? 'cooldown'}: ${breaker.lastError ?? 'repeated upstream errors'}`;
     options.onLog?.({
       operation: options.operation,
       endpoint: pathAndQuery,
       status: 'FAILED',
       httpStatus: null,
       bizCode: null,
-      message: msg,
+      message: errMsg,
     });
-    return { ok: false, httpStatus: null, bizCode: null, data: null, error: msg };
+    return { ok: false, httpStatus: null, bizCode: null, data: null, error: errMsg };
+  }
+
+  const method = options.method ?? 'GET';
+  const bodyJson = options.body ? JSON.stringify(options.body) : '';
+  const coalesceKey = `${method}:${pathAndQuery}:${bodyJson}`;
+  const existingInFlight = inFlightRequests.get(coalesceKey);
+  if (existingInFlight) {
+    return (await existingInFlight) as {
+      ok: boolean;
+      httpStatus: number | null;
+      bizCode: number | null;
+      data: T | null;
+      error?: string;
+    };
+  }
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  const maxRetries = options.maxRetries ?? 2;
+
+  const execPromise = (async () => {
+    const url = `${SPORTYBET_BASE}${pathAndQuery}`;
+    let lastResult: { ok: boolean; httpStatus: number | null; bizCode: number | null; data: T | null; error?: string } = {
+      ok: false,
+      httpStatus: null,
+      bizCode: null,
+      data: null,
+      error: 'Unknown error',
+    };
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0) {
+        const baseBackoff = 100 * Math.pow(2, attempt - 1);
+        const jitter = Math.floor(Math.random() * 60);
+        await new Promise((r) => setTimeout(r, baseBackoff + jitter));
+      }
+
+      await acquireSportyBetSlot();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10000);
+      try {
+        const res = await fetchFn(url, {
+          method,
+          headers: SPORTYBET_HEADERS,
+          body: bodyJson || undefined,
+          signal: controller.signal,
+        });
+        const text = await res.text();
+        let parsed: { bizCode?: number; message?: string; isAvailable?: boolean; data?: T } | null = null;
+        try {
+          parsed = JSON.parse(text) as { bizCode?: number; message?: string; isAvailable?: boolean; data?: T };
+        } catch {
+          parsed = null;
+        }
+
+        const bizCode = parsed?.bizCode ?? null;
+        const ok = res.ok && bizCode === 10000 && Boolean(parsed?.data);
+        const message = parsed?.message || (res.ok ? 'OK' : `HTTP ${res.status}`);
+
+        if (ok) {
+          await recordBreakerSuccess('sportybet_api');
+          return { ok: true, httpStatus: res.status, bizCode, data: parsed?.data ?? null };
+        }
+
+        lastResult = {
+          ok: false,
+          httpStatus: res.status,
+          bizCode,
+          data: parsed?.data ?? null,
+          error: message,
+        };
+
+        const shouldStopRetrying = !isRetryableStatus(res.status) || attempt === maxRetries;
+        if (shouldStopRetrying) {
+          if (res.status === 403 || res.status === 429 || res.status >= 500) {
+            await recordBreakerFailure({
+              name: 'sportybet_api',
+              errorMessage: `HTTP ${res.status} on ${pathAndQuery}: ${message}`,
+              forceTrip: res.status === 403 || res.status === 429,
+            });
+          }
+          options.onLog?.({
+            operation: options.operation,
+            endpoint: pathAndQuery,
+            status: 'FAILED',
+            httpStatus: res.status,
+            bizCode,
+            message: `${res.status} / bizCode=${bizCode ?? 'none'}: ${message}`,
+          });
+          return lastResult;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error contacting SportyBet Nigeria';
+        lastResult = { ok: false, httpStatus: null, bizCode: null, data: null, error: msg };
+        if (attempt === maxRetries) {
+          await recordBreakerFailure({
+            name: 'sportybet_api',
+            errorMessage: `Transport error on ${pathAndQuery}: ${msg}`,
+          });
+          options.onLog?.({
+            operation: options.operation,
+            endpoint: pathAndQuery,
+            status: 'FAILED',
+            httpStatus: null,
+            bizCode: null,
+            message: msg,
+          });
+          return lastResult;
+        }
+      } finally {
+        clearTimeout(timer);
+        releaseSportyBetSlot();
+      }
+    }
+
+    return lastResult;
+  })();
+
+  inFlightRequests.set(coalesceKey, execPromise);
+  try {
+    return await execPromise;
   } finally {
-    clearTimeout(timer);
+    inFlightRequests.delete(coalesceKey);
   }
 }
 
@@ -538,6 +671,7 @@ export function evaluateShareResponseForBookingCode(params: {
   unavailableCount: number;
   outcomeCount: number;
   message: string;
+  invalidReason: string | null;
   updatedOddsByKey: Map<string, number>;
 } {
   const cleanCode = params.shareCode.trim().toUpperCase();
@@ -608,6 +742,10 @@ export function evaluateShareResponseForBookingCode(params: {
 
   const combinedOdds = activeCount > 0 ? Number(prodOdds.toFixed(2)) : null;
   const shareUrl = `https://www.sportybet.com/ng/?shareCode=${cleanCode}`;
+  const message = allMatch
+    ? `Verified on SportyBet Nigeria (${activeCount} active leg(s), combined odds ${combinedOdds?.toFixed(2)}).`
+    : mismatchDetail ||
+      `Booking code ${cleanCode} has ${unavailableCount} unavailable selection(s) or mismatched legs (${activeCount}/${expectedCount} active).`;
 
   return {
     valid: allMatch,
@@ -616,10 +754,8 @@ export function evaluateShareResponseForBookingCode(params: {
     combinedOdds,
     unavailableCount,
     outcomeCount: activeCount,
-    message: allMatch
-      ? `Verified on SportyBet Nigeria (${activeCount} active leg(s), combined odds ${combinedOdds?.toFixed(2)}).`
-      : mismatchDetail ||
-        `Booking code ${cleanCode} has ${unavailableCount} unavailable selection(s) or mismatched legs (${activeCount}/${expectedCount} active).`,
+    message,
+    invalidReason: allMatch ? null : message,
     updatedOddsByKey,
   };
 }

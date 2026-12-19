@@ -182,6 +182,26 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'a league': 'Football',
   'j1 league': 'Football',
   'k league 1': 'Football',
+  '1. lig': 'Football',
+  'tff 1. lig': 'Football',
+  'turkey 1. lig': 'Football',
+  '2. lig': 'Football',
+  '2. lig white group': 'Football',
+  '2. lig red group': 'Football',
+  'kategoria e pare': 'Football',
+  'kategoria superiore': 'Football',
+  'primavera': 'Football',
+  'primavera 1': 'Football',
+  'primavera 2': 'Football',
+  'ligat ha al': 'Football',
+  'ligat haal': 'Football',
+  'v.league': 'Football',
+  'v.league 1': 'Football',
+  'v.league 2': 'Football',
+  'primera nacional': 'Football',
+  'nifl premiership': 'Football',
+  'northern ireland premiership': 'Football',
+  'northern ireland championship': 'Football',
   'world cup': 'Football',
   'africa cup of nations': 'Football',
 
@@ -370,9 +390,12 @@ function lookupExactCompetition(rawCompetition: string): string | null {
   if (withoutCountry && RAW_COMPETITION_DICTIONARY[withoutCountry]) {
     return RAW_COMPETITION_DICTIONARY[withoutCountry];
   }
-  // Also strip leading tournament round/stage suffixes like " - Quarter-finals" or "(clay)"
+  // Also strip trailing tournament round/stage suffixes like " - Quarter-finals", " - Promotion", or "(clay)"
+  const rawAfterColon = rawCompetition.includes(':')
+    ? rawCompetition.split(':').slice(1).join(':')
+    : rawCompetition;
   const strippedParen = normalizeCompetitionName(
-    (withoutCountry || fullNorm).replace(/\([^)]*\)/g, '').replace(/\s+-\s+.+$/, '')
+    rawAfterColon.replace(/\([^)]*\)/g, '').replace(/\s+-\s+.+$/, '')
   );
   if (strippedParen && RAW_COMPETITION_DICTIONARY[strippedParen]) {
     return RAW_COMPETITION_DICTIONARY[strippedParen];

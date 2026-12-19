@@ -3,7 +3,10 @@ import type {
   AnalyzedPrediction,
   BoundSelectionApproval,
   CandidateEvaluationRecord,
+  EvidenceLevel,
   OddsSnapshotRecord,
+  QualificationTier,
+  RankedSingleCandidate,
   RejectedAlternativeRecord,
   SportyBetApprovalStatus,
   SportyBetAvailabilityStatus,
@@ -20,8 +23,10 @@ import {
   toCandidateEvaluationRecord,
   type EligibilityEvaluationResult,
 } from '../engine/eligibilityService';
+import { rankQualifiedSingles } from '../engine/evidenceClassifier';
 import type { PoissonMarketMatrix, Stage4QuantitativeMetrics } from '../engine/quantModels';
 import { resolveSelectionSide } from '../logic/marketMath';
+import { parseClockTime, zonedWallClockToUtcDate } from '../logic/timeWindow';
 import { ACTIVE_MODEL_VERSION } from '../modelVersion';
 import type { MatchedCandidate } from './slipBuilder';
 
@@ -47,38 +52,50 @@ export interface RiskProfileRule {
   minEvCons: number;
   minDataQualityScore: number;
   maxDivergenceDelta: number;
+  allowedTiers: QualificationTier[];
+  maxTierBLegs: number;
+  maxTierBShare: number;
 }
 
 export const RISK_PROFILE_CONFIG: Record<Stage4RiskProfile, RiskProfileRule> = {
   LOW_RISK: {
     profile: 'LOW_RISK',
     label: 'Low Risk',
-    description: 'High conservative floor (pCons >= 72%), up to 5 legs, tight model-data quality.',
+    description: 'Tier A only (pCons >= 72%, L2/L3 verified evidence), up to 5 legs, tight divergence cap.',
     minPCons: 0.72,
     maxLegs: 5,
     minEvCons: 0.0,
     minDataQualityScore: 0.65,
     maxDivergenceDelta: 0.16,
+    allowedTiers: ['TIER_A'],
+    maxTierBLegs: 0,
+    maxTierBShare: 0,
   },
   MODERATE_RISK: {
     profile: 'MODERATE_RISK',
     label: 'Moderate Risk',
-    description: 'Balanced multi-sport value (pCons >= 62%), up to 8 legs, positive conservative EV.',
+    description: 'Tier A primary with capped Tier B exposure (max 2 / <=40%), pCons >= 62%, up to 8 legs.',
     minPCons: 0.62,
     maxLegs: 8,
     minEvCons: 0.0,
     minDataQualityScore: 0.55,
     maxDivergenceDelta: 0.22,
+    allowedTiers: ['TIER_A', 'TIER_B'],
+    maxTierBLegs: 2,
+    maxTierBShare: 0.4,
   },
   CALCULATED_RISK: {
     profile: 'CALCULATED_RISK',
     label: 'Calculated Risk',
-    description: 'Broader positive-EV multi-sport portfolio (pCons >= 56%), up to 12 legs.',
-    minPCons: 0.56,
+    description: 'Broader calibrated positive-EV portfolio (Tier A + capped Tier B, calibrated +EV value legs >= 22% pCons), up to 12 legs.',
+    minPCons: 0.22,
     maxLegs: 12,
     minEvCons: 0.0,
-    minDataQualityScore: 0.50,
+    minDataQualityScore: 0.5,
     maxDivergenceDelta: 0.25,
+    allowedTiers: ['TIER_A', 'TIER_B'],
+    maxTierBLegs: 2,
+    maxTierBShare: 0.45,
   },
 };
 
@@ -145,9 +162,158 @@ export interface EvaluatedPoolCandidate {
   pRaw: number;
   pCons: number;
   evCons: number;
+  qualificationTier: QualificationTier;
+  evidenceLevel: EvidenceLevel;
   compositeScore: number;
   homeTeam: string;
   awayTeam: string;
+}
+
+export function resolveCandidateQualificationTier(
+  prediction: AnalyzedPrediction,
+  evalResult: EligibilityEvaluationResult
+): { qualificationTier: QualificationTier; evidenceLevel: EvidenceLevel } {
+  const evidenceLevel: EvidenceLevel =
+    prediction.evidenceLevel ??
+    (evalResult.dataQualityScore >= 0.75
+      ? 'L3'
+      : evalResult.dataQualityScore >= 0.58
+        ? 'L2'
+        : evalResult.dataQualityScore >= 0.45
+          ? 'L1'
+          : 'L0');
+
+  if (!evalResult.ok || (evalResult.evCons ?? -1) < 0 || prediction.tier === 'TIER_C') {
+    return { qualificationTier: 'TIER_C', evidenceLevel };
+  }
+  if (prediction.tier === 'TIER_A') {
+    return { qualificationTier: 'TIER_A', evidenceLevel };
+  }
+  if (prediction.tier === 'TIER_B') {
+    return { qualificationTier: 'TIER_B', evidenceLevel };
+  }
+  const pCons = evalResult.pCons ?? 0;
+  if (pCons >= 0.72 && evalResult.dataQualityScore >= 0.65 && evalResult.validationStatus === 'VALIDATED') {
+    return { qualificationTier: 'TIER_A', evidenceLevel };
+  }
+  return { qualificationTier: 'TIER_B', evidenceLevel };
+}
+
+export function computeLegSetHash(
+  legs: Array<
+    Pick<
+      Stage4TicketLeg,
+      'predictionId' | 'predictionRevision' | 'sportybetMarketId' | 'sportybetSpecifier' | 'sportybetOutcomeId'
+    >
+  >
+): string {
+  const canonical = [...legs]
+    .sort((a, b) => a.predictionId.localeCompare(b.predictionId))
+    .map(
+      (l) =>
+        `${l.predictionId}:r${l.predictionRevision}:${l.sportybetMarketId}:${l.sportybetSpecifier}:${l.sportybetOutcomeId}`
+    )
+    .join('|');
+  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+}
+
+export function computeAdaptiveRefreshSchedule(
+  legs: Array<Pick<Stage4TicketLeg, 'startTime'>>,
+  dateKey: string,
+  now: Date
+): {
+  refreshCadenceMinutes: number;
+  lastRefreshedAt: string;
+  expiresAt: string;
+} {
+  let minMinutesToKickoff: number | null = null;
+  for (const leg of legs) {
+    const parsed = parseClockTime(leg.startTime);
+    if (!parsed) continue;
+    const kickoffDate = zonedWallClockToUtcDate(dateKey, parsed.hour, parsed.minute, 'Africa/Lagos');
+    if (!kickoffDate) continue;
+    const mins = (kickoffDate.getTime() - now.getTime()) / 60_000;
+    if (minMinutesToKickoff === null || mins < minMinutesToKickoff) {
+      minMinutesToKickoff = mins;
+    }
+  }
+
+  let refreshCadenceMinutes = 180;
+  if (minMinutesToKickoff !== null) {
+    if (minMinutesToKickoff <= 60) {
+      refreshCadenceMinutes = 10;
+    } else if (minMinutesToKickoff <= 180) {
+      refreshCadenceMinutes = 30;
+    }
+  }
+
+  const lastRefreshedAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + refreshCadenceMinutes * 60_000).toISOString();
+  return { refreshCadenceMinutes, lastRefreshedAt, expiresAt };
+}
+
+export function computeTicketRiskTelemetry(
+  legs: Array<Pick<Stage4TicketLeg, 'predictionId' | 'pCons'>>,
+  pJoint: number,
+  evJoint: number,
+  poolByPredId: Map<string, EvaluatedPoolCandidate>
+): {
+  pCons: number;
+  evCons: number;
+  pAllLose: number;
+  uncertaintyLow: number;
+  uncertaintyHigh: number;
+  evidenceQuality: string;
+} {
+  if (legs.length === 0) {
+    return {
+      pCons: 0,
+      evCons: 0,
+      pAllLose: 0,
+      uncertaintyLow: 0,
+      uncertaintyHigh: 0,
+      evidenceQuality: 'NONE',
+    };
+  }
+  const pAllLoseRaw = legs.reduce(
+    (acc, l) => acc * (1 - Math.min(0.95, Math.max(0.01, l.pCons))),
+    1
+  );
+  const pAllLose = Number(Math.min(0.9999, Math.max(0.0001, pAllLoseRaw)).toFixed(4));
+
+  // Propagate per-leg uncertainty radius conservatively in log-probability space
+  let relVariance = 0;
+  const levels = new Set<EvidenceLevel>();
+  let hasTierB = false;
+  for (const leg of legs) {
+    const item = poolByPredId.get(leg.predictionId);
+    if (item) {
+      levels.add(item.evidenceLevel);
+      if (item.qualificationTier === 'TIER_B') hasTierB = true;
+    }
+    const unc = item?.prediction.modelEvaluation?.estimatedUncertainty ?? 0.04;
+    const rel = unc / Math.max(0.15, leg.pCons);
+    relVariance += rel * rel;
+  }
+  const halfWidth = Math.min(0.28, Math.max(0.015, pJoint * Math.sqrt(relVariance)));
+  const uncertaintyLow = Number(Math.max(0.0001, pJoint - halfWidth).toFixed(4));
+  const uncertaintyHigh = Number(Math.min(0.95, pJoint + halfWidth).toFixed(4));
+
+  const evidenceQuality =
+    levels.size === 1 && levels.has('L3') && !hasTierB
+      ? 'L3_VERIFIED'
+      : levels.has('L1') || hasTierB
+        ? 'MIXED_TIER_B'
+        : 'L2_L3_VERIFIED';
+
+  return {
+    pCons: pJoint,
+    evCons: evJoint,
+    pAllLose,
+    uncertaintyLow,
+    uncertaintyHigh,
+    evidenceQuality,
+  };
 }
 
 export interface JointProbabilityOutcome {
@@ -402,6 +568,7 @@ interface BeamState {
   indices: number[];
   usedFixtures: Set<string>;
   sportCounts: Map<string, number>;
+  tierBCount: number;
   combinedOdds: number;
   pNaive: number;
   pJoint: number;
@@ -410,6 +577,7 @@ interface BeamState {
   evJoint: number;
   avgDataQuality: number;
   diversityScore: number;
+  usagePenalty: number;
   beamScore: number;
 }
 
@@ -434,7 +602,15 @@ function scoreBeamForTier(params: {
     const qualComp = state.avgDataQuality * 0.6 + state.diversityScore * 0.35;
     const probFloorPen =
       state.pJoint < tierCfg.minJointProb ? (tierCfg.minJointProb - state.pJoint) * 6.0 : 0;
-    return (inBand ? 2.0 : 0) + legRatio * 2.4 + logOddsScore + evComp + qualComp - probFloorPen;
+    return (
+      (inBand ? 2.0 : 0) +
+      legRatio * 2.4 +
+      logOddsScore +
+      evComp +
+      qualComp -
+      probFloorPen -
+      state.usagePenalty
+    );
   }
 
   const oddsDistancePenalty =
@@ -459,7 +635,8 @@ function scoreBeamForTier(params: {
     diversityComponent +
     sizePenalty -
     oddsDistancePenalty -
-    jointProbFloorPenalty
+    jointProbFloorPenalty -
+    state.usagePenalty
   );
 }
 
@@ -471,7 +648,10 @@ function buildSingleTicketForProfileAndTier(params: {
   poissonMatricesByFixture?: Map<string, PoissonMarketMatrix>;
   maxSelectionsCap: number;
   version: number;
-  nowIso: string;
+  now: Date;
+  legUsageCounts?: Map<string, number>;
+  maxUsagePerLeg?: number;
+  enforceConcentrationCap?: boolean;
 }): Stage4Ticket {
   const {
     dateKey,
@@ -481,14 +661,18 @@ function buildSingleTicketForProfileAndTier(params: {
     poissonMatricesByFixture,
     maxSelectionsCap,
     version,
-    nowIso,
+    now,
+    legUsageCounts,
+    maxUsagePerLeg = Number.MAX_SAFE_INTEGER,
+    enforceConcentrationCap = false,
   } = params;
+  const nowIso = now.toISOString();
 
   const riskCfg = RISK_PROFILE_CONFIG[riskProfile];
   const tierCfg = TARGET_TIER_CONFIG[targetTier];
   const maxLegs = Math.max(1, Math.min(riskCfg.maxLegs, Math.min(25, maxSelectionsCap)));
 
-  // Split RETAINED candidates meeting risk profile floors vs out-of-profile / failed candidates
+  // Split RETAINED candidates meeting risk profile & Tier A/B rules vs excluded candidates
   const eligibleForProfile: EvaluatedPoolCandidate[] = [];
   const rejectedForTicket: Array<{
     cand: EvaluatedPoolCandidate;
@@ -504,6 +688,15 @@ function buildSingleTicketForProfileAndTier(params: {
         reasonText: item.evalResult.reason,
         reasonCodes: item.evalResult.reasonCodes,
         disposition: item.evalResult.disposition,
+      });
+      continue;
+    }
+    if (!riskCfg.allowedTiers.includes(item.qualificationTier)) {
+      rejectedForTicket.push({
+        cand: item,
+        reasonText: `${item.qualificationTier} selection is excluded from ${riskCfg.label} (${riskCfg.allowedTiers.join('/')} required).`,
+        reasonCodes: ['CONFIDENCE_FLOOR_FAILED'],
+        disposition: item.qualificationTier === 'TIER_C' ? 'REJECTED' : 'DOWNGRADED',
       });
       continue;
     }
@@ -535,17 +728,31 @@ function buildSingleTicketForProfileAndTier(params: {
       });
       continue;
     }
+    const usage = legUsageCounts?.get(item.prediction.id) ?? 0;
+    if (enforceConcentrationCap && usage >= maxUsagePerLeg) {
+      rejectedForTicket.push({
+        cand: item,
+        reasonText: `Selection reached cross-ticket concentration cap (${usage}/${maxUsagePerLeg} active tickets).`,
+        reasonCodes: ['ELIGIBLE'],
+        disposition: 'RETAINED',
+      });
+      continue;
+    }
 
     eligibleForProfile.push(item);
   }
 
-  // Sort strictly by quantitative quality + positive EV (zero Football preference!)
-  eligibleForProfile.sort((a, b) => b.compositeScore - a.compositeScore);
+  // Sort strictly by quantitative quality + positive EV + diversification priority
+  eligibleForProfile.sort((a, b) => {
+    const usageDiff =
+      (legUsageCounts?.get(a.prediction.id) ?? 0) - (legUsageCounts?.get(b.prediction.id) ?? 0);
+    if (Math.abs(b.compositeScore - a.compositeScore) < 0.08 && usageDiff !== 0) {
+      return usageDiff;
+    }
+    return b.compositeScore - a.compositeScore;
+  });
 
   const ticketId = makeTicketId(dateKey, riskProfile, targetTier, version);
-
-  // Deduplicate candidate list per fixture keeping top market per fixture to bound search width cleanly
-  // while remaining fair across all sports (beam operates on top 48 quantitative picks).
   const beamCandidates = eligibleForProfile.slice(0, 48);
 
   if (beamCandidates.length === 0) {
@@ -576,15 +783,26 @@ function buildSingleTicketForProfileAndTier(params: {
       combinedOdds: 0,
       pNaive: 0,
       pJoint: 0,
+      pCons: 0,
+      pAllLose: 0,
+      uncertaintyLow: 0,
+      uncertaintyHigh: 0,
       correlationHaircut: 1,
       expectedValue: 0,
-      shortfallReason: `No verified, user-approved multi-sport legs met ${riskCfg.label} standards (pCons >= ${Math.round(riskCfg.minPCons * 100)}%, non-negative EV, live SportyBet snapshot).`,
+      evCons: 0,
+      evidenceQuality: 'NONE',
+      expiresAt: nowIso,
+      lastRefreshedAt: nowIso,
+      refreshCadenceMinutes: 180,
+      driftStatus: 'OK',
+      legSetHash: computeLegSetHash([]),
+      shortfallReason: `No verified multi-sport legs met ${riskCfg.label} standards (${riskCfg.allowedTiers.join('/')} only, pCons >= ${Math.round(riskCfg.minPCons * 100)}%, non-negative EV, live SportyBet snapshot).`,
       explanation: `No qualifying selections available for ${riskCfg.label} · ${tierCfg.label}. Weak-leg padding is disabled.`,
       policyVersion: ACTIVE_POLICY_VERSION,
       modelVersion: ACTIVE_MODEL_VERSION,
       bookingCode: null,
       shareUrl: null,
-      bookingCodeStatus: 'UNAVAILABLE',
+      bookingCodeStatus: 'NONE',
       bookingCodeVerifiedAt: null,
       bookingCodeError: null,
       settlementStatus: 'PENDING',
@@ -619,10 +837,13 @@ function buildSingleTicketForProfileAndTier(params: {
       poissonMatricesByFixture
     );
     const evJoint = Number((jp.pJoint * c.liveOdds - 1).toFixed(4));
+    const tierBCount = c.qualificationTier === 'TIER_B' ? 1 : 0;
+    const usage = legUsageCounts?.get(c.prediction.id) ?? 0;
     const baseState = {
       indices: [i],
       usedFixtures: new Set([c.prediction.fixtureKey]),
       sportCounts: new Map([[c.prediction.sport.toLowerCase(), 1]]),
+      tierBCount,
       combinedOdds: Number(c.liveOdds.toFixed(2)),
       pNaive: jp.pNaive,
       pJoint: jp.pJoint,
@@ -631,6 +852,7 @@ function buildSingleTicketForProfileAndTier(params: {
       evJoint,
       avgDataQuality: c.evalResult.dataQualityScore,
       diversityScore: 1,
+      usagePenalty: enforceConcentrationCap ? usage * 0.02 : 0,
     };
     beam.push({
       ...baseState,
@@ -662,12 +884,18 @@ function buildSingleTicketForProfileAndTier(params: {
         const cand = beamCandidates[j];
         if (parent.usedFixtures.has(cand.prediction.fixtureKey)) continue;
 
+        const nextIndices = [...parent.indices, j];
+        const nextTierBCount = parent.tierBCount + (cand.qualificationTier === 'TIER_B' ? 1 : 0);
+        if (nextTierBCount > riskCfg.maxTierBLegs) continue;
+        if (nextIndices.length >= 3 && nextTierBCount / nextIndices.length > riskCfg.maxTierBShare + 1e-6) {
+          continue;
+        }
+
         const nextOdds = Number((parent.combinedOdds * cand.liveOdds).toFixed(2));
         if (targetTier !== 'MAX_REASONABLE' && nextOdds > tierCfg.maxOdds * 1.18) {
           continue;
         }
 
-        const nextIndices = [...parent.indices, j];
         const legsForJoint = nextIndices.map((idx) => {
           const item = beamCandidates[idx];
           return {
@@ -699,11 +927,16 @@ function buildSingleTicketForProfileAndTier(params: {
         const avgDataQuality =
           nextIndices.reduce((acc, idx) => acc + beamCandidates[idx].evalResult.dataQualityScore, 0) /
           nextIndices.length;
+        const usagePenalty =
+          enforceConcentrationCap
+            ? parent.usagePenalty + (legUsageCounts?.get(cand.prediction.id) ?? 0) * 0.02
+            : 0;
 
         const stateNoScore = {
           indices: nextIndices,
           usedFixtures: new Set([...parent.usedFixtures, cand.prediction.fixtureKey]),
           sportCounts,
+          tierBCount: nextTierBCount,
           combinedOdds: nextOdds,
           pNaive: jp.pNaive,
           pJoint: jp.pJoint,
@@ -712,6 +945,7 @@ function buildSingleTicketForProfileAndTier(params: {
           evJoint,
           avgDataQuality,
           diversityScore,
+          usagePenalty,
         };
         const candidateState: BeamState = {
           ...stateNoScore,
@@ -842,8 +1076,13 @@ function buildSingleTicketForProfileAndTier(params: {
     `pNaive=${(chosenState.pNaive * 100).toFixed(2)}% adjusted by ${chosenState.correlationHaircut.toFixed(3)}x haircut ` +
     `-> pJoint=${(chosenState.pJoint * 100).toFixed(2)}% (EV ${chosenState.evJoint >= 0 ? '+' : ''}${(chosenState.evJoint * 100).toFixed(1)}%).`;
 
+  const poolByPredId = new Map(evaluatedPool.map((item) => [item.prediction.id, item]));
+  const telemetry = computeTicketRiskTelemetry(legs, chosenState.pJoint, chosenState.evJoint, poolByPredId);
+  const refreshSchedule = computeAdaptiveRefreshSchedule(legs, dateKey, now);
+  const legSetHash = computeLegSetHash(legs);
+
   const allLegsApproved = legs.every((l) => {
-    const item = evaluatedPool.find((x) => x.prediction.id === l.predictionId);
+    const item = poolByPredId.get(l.predictionId);
     const st = item?.input.boundApproval?.approvalStatus ?? item?.input.approvalStatus ?? 'PENDING';
     return st === 'APPROVED';
   });
@@ -859,15 +1098,26 @@ function buildSingleTicketForProfileAndTier(params: {
     combinedOdds: chosenState.combinedOdds,
     pNaive: chosenState.pNaive,
     pJoint: chosenState.pJoint,
+    pCons: telemetry.pCons,
+    pAllLose: telemetry.pAllLose,
+    uncertaintyLow: telemetry.uncertaintyLow,
+    uncertaintyHigh: telemetry.uncertaintyHigh,
     correlationHaircut: chosenState.correlationHaircut,
     expectedValue: chosenState.evJoint,
+    evCons: telemetry.evCons,
+    evidenceQuality: telemetry.evidenceQuality,
+    expiresAt: refreshSchedule.expiresAt,
+    lastRefreshedAt: refreshSchedule.lastRefreshedAt,
+    refreshCadenceMinutes: refreshSchedule.refreshCadenceMinutes,
+    driftStatus: 'OK',
+    legSetHash,
     shortfallReason,
     explanation,
     policyVersion: ACTIVE_POLICY_VERSION,
     modelVersion: ACTIVE_MODEL_VERSION,
     bookingCode: null,
     shareUrl: null,
-    bookingCodeStatus: legs.length > 0 ? 'PENDING' : 'UNAVAILABLE',
+    bookingCodeStatus: legs.length > 0 ? 'NONE' : 'UNAVAILABLE',
     bookingCodeVerifiedAt: null,
     bookingCodeError: null,
     settlementStatus: 'PENDING',
@@ -893,6 +1143,7 @@ export function buildStage4Tickets(params: {
 }): {
   candidateEvaluations: CandidateEvaluationRecord[];
   tickets: Stage4Ticket[];
+  rankedSingles: RankedSingleCandidate[];
   retainedCount: number;
   rejectedCount: number;
 } {
@@ -947,13 +1198,16 @@ export function buildStage4Tickets(params: {
 
     const pRaw = evalResult.pRaw ?? p.estimatedProbability ?? 0;
     const pCons = evalResult.pCons ?? pRaw;
-    const evCons = evalResult.evCons ?? (Number.isFinite(liveOdds) && liveOdds > 1 ? pCons * liveOdds - 1 : -1);
+    const evCons =
+      evalResult.evCons ?? (Number.isFinite(liveOdds) && liveOdds > 1 ? pCons * liveOdds - 1 : -1);
+    const { qualificationTier, evidenceLevel } = resolveCandidateQualificationTier(p, evalResult);
     const compositeScore = Number(
       (
         Math.max(-0.5, Math.min(1.0, evCons)) * 1.8 +
         pCons * 1.15 +
         evalResult.dataQualityScore * 0.45 +
-        evalResult.modelReliability * 0.35
+        evalResult.modelReliability * 0.35 +
+        (qualificationTier === 'TIER_A' ? 0.12 : 0)
       ).toFixed(5)
     );
 
@@ -967,19 +1221,54 @@ export function buildStage4Tickets(params: {
       pRaw,
       pCons,
       evCons,
+      qualificationTier,
+      evidenceLevel,
       compositeScore,
       homeTeam: m.sportybetHomeTeam || p.homeTeam,
       awayTeam: m.sportybetAwayTeam || p.awayTeam,
     });
   }
 
+  const distinctTierAFixtures = new Set(
+    evaluatedPool
+      .filter((e) => e.evalResult.ok && e.qualificationTier === 'TIER_A')
+      .map((e) => e.prediction.fixtureKey)
+  ).size;
+  const distinctEligibleFixtures = new Set(
+    evaluatedPool
+      .filter((e) => e.evalResult.ok && e.qualificationTier !== 'TIER_C')
+      .map((e) => e.prediction.fixtureKey)
+  ).size;
+  const totalSlots = onlyRiskProfiles.length * onlyTargetTiers.length;
+  const maxUsagePerLeg = Math.max(2, Math.floor(totalSlots * 0.4));
+  const legUsageCounts = new Map<string, number>();
+
   const tickets: Stage4Ticket[] = [];
   for (const riskProfile of onlyRiskProfiles) {
+    const canDiversifyProfile =
+      riskProfile === 'LOW_RISK'
+        ? distinctTierAFixtures >= 8 && totalSlots >= 4
+        : distinctEligibleFixtures >= 8 && totalSlots >= 4;
+
     for (const targetTier of onlyTargetTiers) {
       const key = `${riskProfile}:${targetTier}` as const;
       const version = nextVersions[key] ?? 1;
-      tickets.push(
-        buildSingleTicketForProfileAndTier({
+      let built = buildSingleTicketForProfileAndTier({
+        dateKey,
+        riskProfile,
+        targetTier,
+        evaluatedPool,
+        poissonMatricesByFixture,
+        maxSelectionsCap,
+        version,
+        now,
+        legUsageCounts,
+        maxUsagePerLeg,
+        enforceConcentrationCap: canDiversifyProfile,
+      });
+
+      if (canDiversifyProfile && built.legs.length === 0) {
+        built = buildSingleTicketForProfileAndTier({
           dateKey,
           riskProfile,
           targetTier,
@@ -987,16 +1276,37 @@ export function buildStage4Tickets(params: {
           poissonMatricesByFixture,
           maxSelectionsCap,
           version,
-          nowIso,
-        })
-      );
+          now,
+          legUsageCounts,
+          maxUsagePerLeg,
+          enforceConcentrationCap: false,
+        });
+      }
+
+      for (const leg of built.legs) {
+        legUsageCounts.set(leg.predictionId, (legUsageCounts.get(leg.predictionId) ?? 0) + 1);
+      }
+      tickets.push(built);
     }
   }
 
-  const retainedCount = evaluatedPool.filter((e) => e.evalResult.ok).length;
+  const eligiblePredictionsForSingles = evaluatedPool
+    .filter((e) => e.evalResult.ok && e.qualificationTier !== 'TIER_C')
+    .map((e) => ({
+      ...e.prediction,
+      odds: e.liveOdds,
+      pCons: e.pCons,
+      evCons: e.evCons,
+      evidenceLevel: e.evidenceLevel,
+      tier: e.qualificationTier,
+    }));
+  const rankedSingles = rankQualifiedSingles(eligiblePredictionsForSingles, 30);
+
+  const retainedCount = evaluatedPool.filter((e) => e.evalResult.ok && e.qualificationTier !== 'TIER_C').length;
   return {
     candidateEvaluations,
     tickets,
+    rankedSingles,
     retainedCount,
     rejectedCount: evaluatedPool.length - retainedCount,
   };

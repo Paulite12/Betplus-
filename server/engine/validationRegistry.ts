@@ -9,6 +9,8 @@ export interface ValidationLookupResult {
   sport: string;
   competitionGroup: string;
   marketFamily: string;
+  selectionSide: string;
+  lineBucket: string;
   modelVersion: string;
   status: ModelValidationStatus;
   deskPublishAllowed: boolean;
@@ -22,8 +24,15 @@ const EVIDENCE_PATH = path.resolve(process.cwd(), 'server/data/backtestEvidence.
 let cachedBundle: BacktestEvidenceBundle | null = null;
 const runtimeEvidenceOverrides = new Map<string, BacktestMetricRow>();
 
-function evidenceKey(sport: string, competitionGroup: string, marketFamily: string, modelVersion: string): string {
-  return `${sport.toLowerCase()}::${competitionGroup.toLowerCase()}::${marketFamily.toLowerCase()}::${modelVersion.toLowerCase()}`;
+function evidenceKey(
+  sport: string,
+  competitionGroup: string,
+  marketFamily: string,
+  modelVersion: string,
+  selectionSide = 'ALL',
+  lineBucket = 'ALL'
+): string {
+  return `${sport.toLowerCase()}::${competitionGroup.toLowerCase()}::${marketFamily.toLowerCase()}::${selectionSide.toLowerCase()}::${lineBucket.toLowerCase()}::${modelVersion.toLowerCase()}`;
 }
 
 export function loadBacktestEvidenceBundle(forceReload: boolean = false): BacktestEvidenceBundle {
@@ -54,7 +63,14 @@ export function setRuntimeValidationEvidence(rows: BacktestMetricRow[]): void {
   runtimeEvidenceOverrides.clear();
   for (const r of rows) {
     runtimeEvidenceOverrides.set(
-      evidenceKey(r.sport, r.competitionGroup, r.marketFamily, r.modelVersion),
+      evidenceKey(
+        r.sport,
+        r.competitionGroup,
+        r.marketFamily,
+        r.modelVersion,
+        r.selectionSide ?? 'ALL',
+        r.lineBucket ?? 'ALL'
+      ),
       r
     );
   }
@@ -64,7 +80,17 @@ export function getAllValidationEvidenceRows(): BacktestMetricRow[] {
   const base = loadBacktestEvidenceBundle().rows;
   const merged = new Map<string, BacktestMetricRow>();
   for (const r of base) {
-    merged.set(evidenceKey(r.sport, r.competitionGroup, r.marketFamily, r.modelVersion), r);
+    merged.set(
+      evidenceKey(
+        r.sport,
+        r.competitionGroup,
+        r.marketFamily,
+        r.modelVersion,
+        r.selectionSide ?? 'ALL',
+        r.lineBucket ?? 'ALL'
+      ),
+      r
+    );
   }
   for (const [k, r] of runtimeEvidenceOverrides.entries()) {
     merged.set(k, r);
@@ -192,11 +218,27 @@ export function evaluateValidationRecord(params: {
     ? resolveMarketRegistryEntry(params.sport, marketRaw, params.selection ?? '')
     : null;
 
+  const selLow = (params.selection ?? '').toLowerCase();
+  const selectionSide = /\bdraw\b|\(x\)/i.test(selLow)
+    ? 'DRAW'
+    : /\bover\b/i.test(selLow)
+      ? 'OVER'
+      : /\bunder\b/i.test(selLow)
+        ? 'UNDER'
+        : selLow.includes('(1)') || /\bhome\b/i.test(selLow)
+          ? 'HOME'
+          : selLow.includes('(2)') || /\baway\b/i.test(selLow)
+            ? 'AWAY'
+            : 'ALL';
+  const lineBucket = regEntry?.resolvedLineType ?? 'ALL';
+
   if (regEntry && !regEntry.settlementConfirmed) {
     return {
       sport: params.sport,
       competitionGroup: scope.group,
       marketFamily: canonicalFamily,
+      selectionSide,
+      lineBucket,
       modelVersion: version,
       status: scope.fallbackStatus === 'UNSUPPORTED' ? 'UNSUPPORTED' : 'TESTED',
       deskPublishAllowed: false,
@@ -211,6 +253,8 @@ export function evaluateValidationRecord(params: {
       sport: params.sport,
       competitionGroup: scope.group,
       marketFamily: canonicalFamily,
+      selectionSide,
+      lineBucket,
       modelVersion: version,
       status: scope.fallbackStatus,
       deskPublishAllowed: false,
@@ -220,20 +264,42 @@ export function evaluateValidationRecord(params: {
     };
   }
 
-  // Exact match lookup in empirical evidence registry for active model version
+  // Exact match lookup in empirical evidence registry for active model version (granular bucket -> aggregate ALL fallback)
   const allRows = getAllValidationEvidenceRows();
-  const keyTarget = evidenceKey(params.sport, scope.group, canonicalFamily, version);
+  const granularKey = evidenceKey(params.sport, scope.group, canonicalFamily, version, selectionSide, lineBucket);
+  const aggregateKey = evidenceKey(params.sport, scope.group, canonicalFamily, version, 'ALL', 'ALL');
   const row =
     allRows.find(
       (r) =>
-        evidenceKey(r.sport, r.competitionGroup, r.marketFamily, r.modelVersion) === keyTarget
-    ) ?? null;
+        evidenceKey(
+          r.sport,
+          r.competitionGroup,
+          r.marketFamily,
+          r.modelVersion,
+          r.selectionSide ?? 'ALL',
+          r.lineBucket ?? 'ALL'
+        ) === granularKey
+    ) ??
+    allRows.find(
+      (r) =>
+        evidenceKey(
+          r.sport,
+          r.competitionGroup,
+          r.marketFamily,
+          r.modelVersion,
+          r.selectionSide ?? 'ALL',
+          r.lineBucket ?? 'ALL'
+        ) === aggregateKey
+    ) ??
+    null;
 
   if (!row) {
     return {
       sport: params.sport,
       competitionGroup: scope.group,
       marketFamily: canonicalFamily,
+      selectionSide,
+      lineBucket,
       modelVersion: version,
       status: 'TESTED',
       deskPublishAllowed: false,
@@ -248,6 +314,8 @@ export function evaluateValidationRecord(params: {
       sport: params.sport,
       competitionGroup: scope.group,
       marketFamily: canonicalFamily,
+      selectionSide,
+      lineBucket,
       modelVersion: version,
       status: 'TESTED',
       deskPublishAllowed: false,
@@ -268,6 +336,8 @@ export function evaluateValidationRecord(params: {
     sport: params.sport,
     competitionGroup: scope.group,
     marketFamily: canonicalFamily,
+    selectionSide,
+    lineBucket,
     modelVersion: version,
     status: deskAllowed ? row.validationStatus : 'TESTED',
     deskPublishAllowed: deskAllowed,

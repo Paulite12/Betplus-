@@ -85,6 +85,8 @@ export interface Stage4QuantitativeMetrics {
   divergenceFlagged: boolean;
   evRaw: number | null;
   evCons: number | null;
+  uncertaintyLow: number | null;
+  uncertaintyHigh: number | null;
 }
 
 export interface QuantModelEvaluation {
@@ -349,32 +351,8 @@ function estimateFootballStrengths(
     }
   }
 
-  // Refine only with independent bookmaker consensus. Prediction-site percentages
-  // are source opinions and must never feed BetPulse's own probability model.
-  const bm = research?.bookmakerConsensus;
-  const fairH = bm?.fairHomeProb;
-  const fairA = bm?.fairAwayProb;
-
-  if (fairH && fairA && fairH > 0.05 && fairA > 0.05) {
-    let expectedTotal = 2.62;
-    if (bm?.totalLine && bm.fairOverProb && bm.fairUnderProb) {
-      expectedTotal = bm.totalLine + (bm.fairOverProb - bm.fairUnderProb) * 0.85;
-    }
-    const shareHome = fairH / (fairH + fairA);
-    const marketLambdaH = expectedTotal * (0.2 + 0.65 * shareHome);
-    const marketLambdaA = Math.max(0.28, expectedTotal - marketLambdaH);
-
-    if (hasEmpiricalTeamStats) {
-      lambdaHome = lambdaHome * 0.68 + marketLambdaH * 0.32;
-      lambdaAway = lambdaAway * 0.68 + marketLambdaA * 0.32;
-    } else {
-      lambdaHome = marketLambdaH;
-      lambdaAway = marketLambdaA;
-    }
-    notes.push(
-      `Market total/1X2 cross-check blended: expected total ≈ ${(lambdaHome + lambdaAway).toFixed(2)} goals.`
-    );
-  }
+  // Independent model strictly excludes prediction-site percentages AND bookmaker odds/consensus.
+  // Bookmaker consensus is evaluated downstream purely for market benchmark comparison and EV.
 
   // Recent form momentum adjustment
   // Only independently fetched provider form counts as empirical form.
@@ -677,7 +655,7 @@ export function evaluateCandidateQuantitative(params: {
       }
     }
 
-    // Multi-bookmaker consensus sanity check (secondary weight, never sole driver)
+    // Multi-bookmaker consensus benchmark comparison ONLY (NEVER blended into BetPulse probability pRaw)
     if (!isCorrectScore && hasStandingsOrForm && hasMarketModelCoverage && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const selL = cand.selection.toLowerCase();
       const bmProb = selL.includes('(1)')
@@ -686,8 +664,7 @@ export function evaluateCandidateQuantitative(params: {
           ? bm.fairAwayProb
           : undefined;
       if (bmProb) {
-        weights.push({ prob: bmProb, w: 0.22 });
-        signals.push(`Multi-bookmaker fair market probability: ${(bmProb * 100).toFixed(1)}%.`);
+        signals.push(`Benchmark multi-bookmaker fair implied probability: ${(bmProb * 100).toFixed(1)}% (excluded from pRaw).`);
         if (poissonProb !== null && Math.abs(poissonProb - bmProb) > 0.2) {
           marketConflictDetected = true;
           risks.push(
@@ -813,24 +790,17 @@ export function evaluateCandidateQuantitative(params: {
       signals.push(...bballRes.signals);
     }
 
-    if (bballRes.hasSufficientStats && bm?.totalLine && bm.fairOverProb && cand.market.toLowerCase().includes('points')) {
-      const lineMatch = cand.selection.match(/(over|under)\s*(\d+(?:\.\d+)?)/i);
-      if (lineMatch) {
-        const targetLine = Number(lineMatch[2]);
-        const estMean = bm.totalLine + (bm.fairOverProb - 0.5) * 7.5;
-        const z = (estMean - targetLine) / 14.5;
-        const pOver = normalCdf(z);
-        const pModel = lineMatch[1].toLowerCase() === 'over' ? pOver : 1 - pOver;
-        weights.push({ prob: pModel, w: 0.25 });
-        signals.push(
-          `Basketball Pace-Total market cross-check (μ=${estMean.toFixed(1)}, σ=14.5) estimates ${(pModel * 100).toFixed(1)}%.`
-        );
-      }
-    } else if (bballRes.hasSufficientStats && bm?.fairHomeProb && cand.market === 'Match Winner') {
+    // Bookmaker consensus recorded purely as independent divergence benchmark (never alters pRaw)
+    if (bballRes.hasSufficientStats && bballRes.probability !== null && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const pBm = cand.selection.toLowerCase().includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
       if (pBm) {
-        weights.push({ prob: pBm, w: 0.25 });
-        signals.push(`Multi-bookmaker basketball moneyline consensus: ${(pBm * 100).toFixed(1)}%.`);
+        signals.push(`Benchmark basketball moneyline implied: ${(pBm * 100).toFixed(1)}% (excluded from pRaw).`);
+        if (Math.abs(bballRes.probability - pBm) > 0.2) {
+          marketConflictDetected = true;
+          risks.push(
+            `Basketball divergence alert: model (${(bballRes.probability * 100).toFixed(1)}%) differs from market consensus (${(pBm * 100).toFixed(1)}%).`
+          );
+        }
       }
     }
 
@@ -902,9 +872,14 @@ export function evaluateCandidateQuantitative(params: {
       weights.push({ prob: hockeyRes.probability, w: 0.65 });
       signals.push(...hockeyRes.signals);
     }
-    if (hockeyRes.hasSufficientStats && bm?.fairHomeProb && cand.market === 'Match Winner') {
+    if (hockeyRes.hasSufficientStats && hockeyRes.probability !== null && bm?.fairHomeProb && cand.market === 'Match Winner') {
       const pBm = cand.selection.toLowerCase().includes('(1)') ? bm.fairHomeProb : bm.fairAwayProb;
-      if (pBm) weights.push({ prob: pBm, w: 0.25 });
+      if (pBm && Math.abs(hockeyRes.probability - pBm) > 0.2) {
+        marketConflictDetected = true;
+        risks.push(
+          `Hockey divergence alert: model (${(hockeyRes.probability * 100).toFixed(1)}%) differs from market consensus (${(pBm * 100).toFixed(1)}%).`
+        );
+      }
     }
 
     if (!isModelValidated || !isNhlCompetition || !hockeyRes.hasSufficientStats || weights.length === 0) {
@@ -1229,18 +1204,36 @@ export function evaluateCandidateQuantitative(params: {
       Math.max(0.04, 0.04 + (1 - dataQualityScore) * 0.22 + (divergenceFlagged ? 0.08 : 0))
     ).toFixed(4)
   );
-  const pCons =
+  const minProbBound = cand.market.toLowerCase() === 'correct score' ? 0.0005 : 0.05;
+  const conservativeTarget = pRaw !== null ? Math.min(pRaw, pPrior) : pPrior;
+  const shrunkRaw =
     pRaw !== null
+      ? (1 - shrinkageWeight) * pRaw + shrinkageWeight * conservativeTarget
+      : null;
+  const penalizedRaw =
+    pRaw !== null && shrunkRaw !== null
+      ? pRaw > pPrior
+        ? shrunkRaw
+        : pRaw - shrinkageWeight * 0.28 * Math.min(pRaw, 0.25)
+      : null;
+  const pCons =
+    pRaw !== null && penalizedRaw !== null
       ? Number(
           Math.min(
+            pRaw,
             0.95,
-            Math.max(
-              cand.market.toLowerCase() === 'correct score' ? 0.0005 : 0.05,
-              (1 - shrinkageWeight) * pRaw + shrinkageWeight * pPrior
-            )
+            Math.max(minProbBound, penalizedRaw)
           ).toFixed(4)
         )
       : null;
+  const halfWidth = Number(
+    Math.min(0.18, Math.max(0.025, estimatedUncertainty ?? (1 - dataQualityScore) * 0.14)).toFixed(4)
+  );
+  const uncertaintyLow =
+    pCons !== null ? Number(Math.max(0.01, pCons - halfWidth).toFixed(4)) : null;
+  const uncertaintyHigh =
+    pRaw !== null ? Number(Math.min(0.99, Math.max(pCons ?? pRaw, pRaw + halfWidth * 0.65)).toFixed(4)) : null;
+
   const validOdds = cand.bestOdds && cand.bestOdds > 1.0 ? cand.bestOdds : null;
   const evRaw = pRaw !== null && validOdds !== null ? Number((pRaw * validOdds - 1).toFixed(4)) : null;
   const evCons = pCons !== null && validOdds !== null ? Number((pCons * validOdds - 1).toFixed(4)) : null;
@@ -1256,6 +1249,8 @@ export function evaluateCandidateQuantitative(params: {
     divergenceFlagged,
     evRaw,
     evCons,
+    uncertaintyLow,
+    uncertaintyHigh,
   };
 
   return {

@@ -41,6 +41,7 @@ import {
   getStoredAdminPasscode,
   setStoredAdminPasscode,
 } from '../utils/adminAuth';
+import { Stage4TicketsPanel } from './Stage4TicketsPanel';
 
 interface SportyBetDeskProps {
   lagosDateKey: string;
@@ -1776,6 +1777,11 @@ export function SportyBetDesk({
           </div>
         )}
       </section>
+
+      <Stage4TicketsPanel
+        dateKey={effectiveDate || lagosDateKey}
+        stage4Tickets={stage4Tickets}
+      />
 
       {/* 5-Section Category Filter Tabs */}
       <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white p-1.5 dark:border-slate-800 dark:bg-slate-900">

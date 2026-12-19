@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, type PoolClient, type QueryResult } from 'pg';
 import { translateSql } from './postgresSql';
@@ -5,10 +6,32 @@ import { translateSql } from './postgresSql';
 type TransactionContext = { client: PoolClient | null; depth: number };
 type RunResult = { lastInsertRowid: number | string | null; changes: number };
 
+export const FREE_TIER_DB_LIMIT_BYTES = 500 * 1024 * 1024; // Supabase free project 500 MB database cap
+export const FREE_TIER_STORAGE_WARN_RATIO = 0.7;
+
 let pool: Pool | null = null;
 
 export function isPostgresConfigured(): boolean {
   return Boolean(process.env.SUPABASE_DB_URL || process.env.DATABASE_URL);
+}
+
+export function resolvePostgresSslConfig(): {
+  rejectUnauthorized: boolean;
+  ca?: string;
+} {
+  const caRaw = process.env.PGSSL_CA?.trim();
+  let ca: string | undefined;
+  if (caRaw) {
+    if (caRaw.includes('BEGIN CERTIFICATE')) {
+      ca = caRaw.replace(/\\n/g, '\n');
+    } else if (fs.existsSync(caRaw)) {
+      ca = fs.readFileSync(caRaw, 'utf8');
+    }
+  }
+  const rejectUnauthorized = ca
+    ? process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false'
+    : process.env.PGSSL_REJECT_UNAUTHORIZED === 'true';
+  return ca ? { ca, rejectUnauthorized } : { rejectUnauthorized };
 }
 
 function getPool(): Pool {
@@ -20,10 +43,11 @@ function getPool(): Pool {
 
   pool = new Pool({
     connectionString,
-    ssl: { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED === 'true' },
+    ssl: resolvePostgresSslConfig(),
     max: Number(process.env.DB_POOL_MAX || 5),
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 12_000,
+    statement_timeout: Number(process.env.DB_STATEMENT_TIMEOUT_MS || 20_000),
     keepAlive: true,
     application_name: 'betpulse-api',
   });
@@ -71,6 +95,51 @@ export const postgresDb = {
   async exec(sql: string): Promise<void> {
     await execute(sql);
   },
+  async queryRaw(sql: string, params: unknown[] = []): Promise<QueryResult> {
+    return getPool().query(sql, params);
+  },
+  async withAdvisoryLock<T>(lockKey: number, work: () => Promise<T>): Promise<T> {
+    const existing = transactionStorage.getStore();
+    if (existing?.client) {
+      await existing.client.query('SELECT pg_advisory_lock($1)', [lockKey]);
+      try {
+        return await work();
+      } finally {
+        await existing.client.query('SELECT pg_advisory_unlock($1)', [lockKey]).catch(() => undefined);
+      }
+    }
+    const client = await getPool().connect();
+    try {
+      await client.query('SELECT pg_advisory_lock($1)', [lockKey]);
+      try {
+        return await work();
+      } finally {
+        await client.query('SELECT pg_advisory_unlock($1)', [lockKey]).catch(() => undefined);
+      }
+    } finally {
+      client.release();
+    }
+  },
+  async getStorageStats(): Promise<{
+    bytesUsed: number;
+    mbUsed: number;
+    limitMb: number;
+    usageRatio: number;
+    capacityWarning: boolean;
+  }> {
+    const row = await this.prepare(
+      'SELECT pg_database_size(current_database()) AS bytes_used'
+    ).get() as { bytes_used?: string | number } | undefined;
+    const bytesUsed = Number(row?.bytes_used ?? 0);
+    const usageRatio = bytesUsed / FREE_TIER_DB_LIMIT_BYTES;
+    return {
+      bytesUsed,
+      mbUsed: Number((bytesUsed / (1024 * 1024)).toFixed(2)),
+      limitMb: Math.round(FREE_TIER_DB_LIMIT_BYTES / (1024 * 1024)),
+      usageRatio: Number(usageRatio.toFixed(4)),
+      capacityWarning: usageRatio >= FREE_TIER_STORAGE_WARN_RATIO,
+    };
+  },
   async transaction<T>(work: () => Promise<T>): Promise<T> {
     const existing = transactionStorage.getStore();
     if (existing?.client) {
@@ -116,3 +185,4 @@ export const postgresDb = {
     }
   },
 };
+

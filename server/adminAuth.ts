@@ -90,3 +90,22 @@ export function sanitizePublicBackgroundJob(job: BackgroundJobRecord): Backgroun
     updatedAt: job.updatedAt,
   };
 }
+
+export function verifySchedulerToken(options: {
+  configuredToken: string | undefined;
+  providedHeader: string | undefined;
+  providedBearer?: string | undefined;
+}): { ok: boolean; reason?: 'NOT_CONFIGURED' | 'INVALID' } {
+  const configured = options.configuredToken?.trim() ?? '';
+  if (!configured) {
+    return { ok: false, reason: 'NOT_CONFIGURED' };
+  }
+  const bearer = (options.providedBearer ?? '').replace(/^Bearer\s+/i, '').trim();
+  const provided = (options.providedHeader ?? bearer).trim();
+  if (!provided) {
+    return { ok: false, reason: 'INVALID' };
+  }
+  const matches = crypto.timingSafeEqual(sha256Digest(provided), sha256Digest(configured));
+  return matches ? { ok: true } : { ok: false, reason: 'INVALID' };
+}
+

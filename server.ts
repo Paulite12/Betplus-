@@ -7,8 +7,10 @@ import {
   canBypassMissingAdminPasscode,
   getAdminAuthFailure,
   sanitizePublicBackgroundJob,
+  verifySchedulerToken,
 } from './server/adminAuth';
 import type {
+  PredictionStatus,
   ProviderStatus,
   SlipCategory,
   SourceId,
@@ -42,11 +44,21 @@ import {
   getSportyBetPerformance,
   getSportyBetSlipHistoryByDate,
   getSportyBetVerificationsByDate,
+  getStage4TicketsByDateAll,
   initDatabase,
   listArchiveDates,
   setSportyBetSelectionApproval,
+  updateStage4TicketSettlementStatus,
   upsertBoundSelectionApproval,
 } from './server/db';
+import {
+  buildAndFreezeDailyImmutableReport,
+  getDailyImmutableReport,
+  listPendingResultRetries,
+  listSettlementCorrections,
+  recordSettlementCorrection,
+} from './server/engine/settlementEngine';
+import { runStorageRetentionCleanup } from './server/ops/retentionAndPerf';
 import { listPredictionSources } from './server/collectors/sourceRegistry';
 import {
   getStage3CoverageByDate,
@@ -70,17 +82,46 @@ import {
   getNext7AmLagosIso,
   isValidDateKey,
 } from './server/logic/marketMath';
-import { isPostgresConfigured } from './server/postgresDb';
+import { isPostgresConfigured, postgresDb } from './server/postgresDb';
+import { inspectSchemaAndRlsStatus } from './server/migrations/runner';
+import { getFunnelDiagnosticsReport } from './server/engine/funnelDiagnostics';
+import { rankQualifiedSingles } from './server/engine/evidenceClassifier';
+import {
+  assertAutomationAllowed,
+  getSafetyControls,
+  listCircuitBreakers,
+  listRecentAuditEvents,
+  resetCircuitBreaker,
+  setKillSwitch,
+  updateFeatureFlags,
+  type CircuitBreakerName,
+  type FeatureFlagName,
+} from './server/safety/controlPlane';
 import {
   ensureTodayDataOnStartup,
   getSchedulerAuthority,
   isPipelineCurrentlyRunning,
   kickBackgroundWorker,
+  processNextBackgroundJob,
   startSchedulers,
   updateSchedulerConfig,
 } from './server/scheduler';
 import {
+  getLatestCapabilityProbe,
+  probeSportyBetCapability,
+  SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE,
+} from './server/sportybet/capabilityProbe';
+import {
+  createCustomTicketFromParent,
+  getCustomTicketWithSuggestions,
+  issueSignedAnonSessionToken,
+  listCustomTicketsForSession,
+  mutateCustomTicket,
+  verifySignedAnonSessionToken,
+} from './server/sportybet/customTickets';
+import {
   approveStage4Ticket,
+  autoMintBookingCodesForStage4Tickets,
   buildBoundApprovalsFromCleanItems,
   buildStage4TicketsForDate,
   evaluateCandidatesForDateStage4,
@@ -88,6 +129,7 @@ import {
   getSportyBetMaxSelectionsCap,
   getStage4TicketExplanation,
   refreshActiveSlipsOdds,
+  refreshStage4TicketsWithDriftDetection,
   retrySlipBookingCodeGeneration,
   setSportyBetMaxSelectionsCap,
   validateSportyBetApprovalItems,
@@ -212,8 +254,76 @@ function asyncHandler(
   };
 }
 
+function parseCookiesHeader(rawCookie: string | undefined): Record<string, string> {
+  if (!rawCookie) return {};
+  const out: Record<string, string> = {};
+  for (const part of rawCookie.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function getAnonCustomSession(req: Request): { valid: boolean; sessionId?: string; tokenHash?: string } {
+  const cookies = parseCookiesHeader(req.headers.cookie);
+  const raw = cookies.bp_custom_session || req.header('x-betpulse-session');
+  return verifySignedAnonSessionToken(raw);
+}
+
+function setAnonCustomSessionCookie(req: Request, res: Response, token: string): void {
+  const isHttps =
+    req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
+  const attrs = [
+    `bp_custom_session=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${3 * 24 * 3600}`,
+  ];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function verifySameOriginForMutation(req: Request): boolean {
+  const origin = req.header('origin');
+  const host = (req.header('x-forwarded-host') || req.header('host') || '').split(',')[0]?.trim().toLowerCase();
+  if (!origin) {
+    const referer = req.header('referer');
+    if (!referer) {
+      // Allow same-app fetch/CLI with X-Requested-With or non-browser direct calls cleanly; block mismatched Referer
+      return true;
+    }
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      return !host || refHost === host;
+    } catch {
+      return false;
+    }
+  }
+  if (origin === 'null') return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    return !host || originHost === host;
+  } catch {
+    return false;
+  }
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json());
 
   app.get('/health', async (_req: Request, res: Response) => {
@@ -228,6 +338,220 @@ async function startServer() {
       res.status(503).json({ ok: false, database: 'unavailable' });
     }
   });
+
+  app.get(
+    '/readyz',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const controls = await getSafetyControls();
+      const breakers = await listCircuitBreakers();
+      if (!isPostgresConfigured()) {
+        res.status(503).json({
+          ok: false,
+          database: 'unconfigured',
+          safeMode: controls.killSwitchActive,
+          controls,
+          breakers,
+        });
+        return;
+      }
+      try {
+        await initDatabase();
+        const migrationStatus = await inspectSchemaAndRlsStatus();
+        const ready =
+          migrationStatus.pendingVersions.length === 0 &&
+          migrationStatus.missingTables.length === 0;
+        res.status(ready ? 200 : 503).json({
+          ok: ready,
+          database: 'connected',
+          safeMode: controls.killSwitchActive,
+          appliedMigrations: migrationStatus.appliedVersions.length,
+          pendingMigrations: migrationStatus.pendingVersions,
+          missingTables: migrationStatus.missingTables,
+          rlsUnprotectedTables: migrationStatus.rlsUnprotectedTables,
+          storage: migrationStatus.storage ?? null,
+          controls,
+          breakers,
+        });
+      } catch (err) {
+        res.status(503).json({
+          ok: false,
+          database: 'unavailable',
+          error: err instanceof Error ? err.message : 'Readiness check failed',
+        });
+      }
+    })
+  );
+
+  app.get('/api/version', (_req: Request, res: Response) => {
+    let pkgVersion = '0.0.0';
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+      pkgVersion = String(pkg.version || '0.0.0');
+    } catch {
+      pkgVersion = '0.0.0';
+    }
+    const commitHash =
+      process.env.RENDER_GIT_COMMIT ||
+      process.env.GITHUB_SHA ||
+      process.env.APP_COMMIT_HASH ||
+      'unknown';
+    res.json({
+      name: 'betpulse-ai',
+      buildVersion: pkgVersion,
+      modelVersion: ACTIVE_MODEL_VERSION,
+      policyVersion: ACTIVE_POLICY_VERSION,
+      commitHash,
+      nodeVersion: process.version,
+      uptimeSeconds: Math.round(process.uptime()),
+    });
+  });
+
+  app.get(
+    '/api/diagnostics/funnel',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const dateKey = !rawDate || rawDate === 'today' ? getLagosDateKey() : rawDate;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid date parameter. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+      if (isPostgresConfigured()) {
+        await initDatabase();
+      }
+      res.json(await getFunnelDiagnosticsReport(dateKey));
+    })
+  );
+
+  app.get(
+    '/api/admin/safety',
+    requireAdminIfConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const [controls, breakers, auditLogs, storage] = await Promise.all([
+        getSafetyControls(),
+        listCircuitBreakers(),
+        listRecentAuditEvents(50),
+        isPostgresConfigured() ? postgresDb.getStorageStats().catch(() => null) : Promise.resolve(null),
+      ]);
+      res.json({ controls, breakers, auditLogs, storage });
+    })
+  );
+
+  app.post(
+    '/api/admin/safety/kill-switch',
+    requireAdminIfConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const active = Boolean(req.body?.active);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+      const controls = await setKillSwitch({
+        active,
+        reason,
+        actor: 'admin',
+      });
+      res.json({ ok: true, controls });
+    })
+  );
+
+  app.post(
+    '/api/admin/safety/flags',
+    requireAdminIfConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const validKeys: FeatureFlagName[] = [
+        'auto_desk_enabled',
+        'auto_booking_codes_enabled',
+        'public_tickets_enabled',
+        'refresh_enabled',
+      ];
+      const patch: Partial<Record<FeatureFlagName, boolean>> = {};
+      for (const k of validKeys) {
+        if (typeof req.body?.[k] === 'boolean') {
+          patch[k] = req.body[k];
+        }
+      }
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'Admin flag update';
+      const controls = await updateFeatureFlags({ patch, actor: 'admin', reason });
+      res.json({ ok: true, controls });
+    })
+  );
+
+  app.post(
+    '/api/admin/safety/circuit-breaker/reset',
+    requireAdminIfConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const name = String(req.body?.name || '').trim() as CircuitBreakerName;
+      const valid: CircuitBreakerName[] = [
+        'sportybet_api',
+        'source_scraper',
+        'results_verifier',
+        'ticket_engine',
+      ];
+      if (!valid.includes(name)) {
+        res.status(400).json({ error: 'Invalid circuit breaker name.' });
+        return;
+      }
+      const breaker = await resetCircuitBreaker({
+        name,
+        actor: 'admin',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      });
+      res.json({ ok: true, breaker });
+    })
+  );
+
+  app.post(
+    '/api/internal/tick',
+    asyncHandler(async (req: Request, res: Response) => {
+      const auth = verifySchedulerToken({
+        configuredToken: process.env.SCHEDULER_TOKEN,
+        providedHeader: req.header('x-scheduler-token'),
+        providedBearer: req.header('authorization'),
+      });
+      if (!auth.ok) {
+        res.status(auth.reason === 'NOT_CONFIGURED' ? 503 : 401).json({
+          error:
+            auth.reason === 'NOT_CONFIGURED'
+              ? 'SCHEDULER_TOKEN is not configured.'
+              : 'Invalid scheduler token.',
+        });
+        return;
+      }
+      if (!isPostgresConfigured()) {
+        res.status(503).json({ ok: false, error: 'Database not configured.' });
+        return;
+      }
+      await initDatabase();
+      const startedAt = Date.now();
+      const timeBudgetMs = Math.min(22_000, Math.max(2_000, Number(req.body?.timeBudgetMs ?? 12_000)));
+      let processedJobs = 0;
+      while (Date.now() - startedAt < timeBudgetMs) {
+        const ran = await processNextBackgroundJob();
+        if (!ran) break;
+        processedJobs++;
+        if (processedJobs >= 4) break;
+      }
+      const retentionResult =
+        req.body?.runRetention === true && Date.now() - startedAt < timeBudgetMs - 1500
+          ? await runStorageRetentionCleanup()
+          : null;
+      res.json({
+        ok: true,
+        processedJobs,
+        retentionResult,
+        elapsedMs: Date.now() - startedAt,
+        timestamp: new Date().toISOString(),
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/maintenance/retention',
+    requireAdminIfConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const result = await runStorageRetentionCleanup({
+        dryRun: req.body?.dryRun === true,
+      });
+      res.json(result);
+    })
+  );
 
   app.get(
     '/api/status',
@@ -1022,17 +1346,9 @@ async function startServer() {
         return;
       }
 
-      const approvals = await getSportyBetApprovalsByDate(rawDate);
-      const approvedCount = Array.from(approvals.values()).filter(
-        (a) => a.approvalStatus === 'APPROVED'
-      ).length;
-      if (approvedCount === 0) {
-        res.status(400).json({
-          ok: false,
-          awaitingApproval: true,
-          message:
-            'User approval required: verify candidates on SportyBet Nigeria and approve at least one qualifying selection before generating slips.',
-        });
+      const gate = await assertAutomationAllowed('AUTO_DESK');
+      if (!gate.allowed) {
+        res.status(423).json({ ok: false, error: gate.reason || 'Automated SportyBet desk is paused.' });
         return;
       }
 
@@ -1051,7 +1367,7 @@ async function startServer() {
         job: sanitizePublicBackgroundJob(job),
         message: deduplicated
           ? `Slip generation job for ${rawDate} is already queued/running.`
-          : `Queued live-price re-check & slip generation job for ${rawDate}.`,
+          : `Queued automated Tier A/B SportyBet check & slip generation job for ${rawDate}.`,
       });
     })
   );
@@ -1072,17 +1388,9 @@ async function startServer() {
         return;
       }
 
-      const approvals = await getSportyBetApprovalsByDate(rawDate);
-      const approvedCount = Array.from(approvals.values()).filter(
-        (a) => a.approvalStatus === 'APPROVED'
-      ).length;
-      if (approvedCount === 0) {
-        res.status(400).json({
-          ok: false,
-          awaitingApproval: true,
-          message:
-            'User approval required: approve at least one SportyBet-verified selection before regenerating slips.',
-        });
+      const gate = await assertAutomationAllowed('AUTO_DESK');
+      if (!gate.allowed) {
+        res.status(423).json({ ok: false, error: gate.reason || 'Automated SportyBet desk is paused.' });
         return;
       }
 
@@ -1240,6 +1548,86 @@ async function startServer() {
     })
   );
 
+  app.get(
+    '/api/sportybet/ranked-singles',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.query.date ? String(req.query.date) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid date parameter.' });
+        return;
+      }
+      const limit = Math.max(1, Math.min(50, Number(req.query.limit ?? 25) || 25));
+      const predictions = await getAnalyzedPredictionsByDate(dateKey);
+      const rankedSingles = rankQualifiedSingles(predictions, limit);
+      res.json({ ok: true, dateKey, count: rankedSingles.length, singles: rankedSingles });
+    })
+  );
+
+  app.post(
+    '/api/sportybet/refresh-stage4',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const result = await refreshStage4TicketsWithDriftDetection({
+        dateKey,
+        force: req.body?.force === true,
+      });
+      res.status(result.ok ? 200 : 423).json(result);
+    })
+  );
+
+  app.get(
+    '/api/sportybet/probe',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const probe = await getLatestCapabilityProbe();
+      res.json({
+        ok: probe.status === 'VERIFIED',
+        probe,
+        unofficialNotice: SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE,
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/sportybet/probe',
+    requireAdminIfConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const probe = await probeSportyBetCapability();
+      res.json({
+        ok: probe.status === 'VERIFIED',
+        probe,
+        unofficialNotice: SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE,
+      });
+    })
+  );
+
+  app.post(
+    '/api/sportybet/auto-mint',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const ticketIds = Array.isArray(req.body?.ticketIds)
+        ? req.body.ticketIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+        : undefined;
+      const result = await autoMintBookingCodesForStage4Tickets({
+        dateKey,
+        ticketIds,
+      });
+      res.status(result.ok ? 200 : 423).json(result);
+    })
+  );
+
   app.post(
     '/api/sportybet/generate-code',
     requireAdminIfConfigured,
@@ -1250,7 +1638,10 @@ async function startServer() {
         res.status(400).json({ error: 'ticketId is required.' });
         return;
       }
-      const result = await generateCodeForStage4Ticket({ ticketId });
+      const result = await generateCodeForStage4Ticket({
+        ticketId,
+        requireUserApproval: req.body?.requireUserApproval === true,
+      });
       res.status(result.ok ? 200 : result.ticket ? 400 : 404).json(result);
     })
   );
@@ -1295,6 +1686,110 @@ async function startServer() {
     })
   );
 
+  // ============================================================
+  // ANONYMOUS CUSTOM TICKET EDITING (HMAC SIGNED HTTPONLY SESSION)
+  // ============================================================
+
+  app.get(
+    '/api/tickets/custom',
+    asyncHandler(async (req: Request, res: Response) => {
+      const session = getAnonCustomSession(req);
+      if (!session.valid || !session.tokenHash) {
+        res.json({ ok: true, tickets: [] });
+        return;
+      }
+      const tickets = await listCustomTicketsForSession(session.tokenHash);
+      res.json({ ok: true, tickets });
+    })
+  );
+
+  app.post(
+    '/api/tickets/custom',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!verifySameOriginForMutation(req)) {
+        res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+        return;
+      }
+      const parentTicketId = String(req.body?.parentTicketId || '').trim();
+      if (!parentTicketId) {
+        res.status(400).json({ ok: false, error: 'parentTicketId is required.' });
+        return;
+      }
+
+      let session = getAnonCustomSession(req);
+      if (!session.valid || !session.tokenHash) {
+        const freshToken = issueSignedAnonSessionToken();
+        session = verifySignedAnonSessionToken(freshToken);
+        setAnonCustomSessionCookie(req, res, freshToken);
+      }
+
+      const result = await createCustomTicketFromParent({
+        tokenHash: session.tokenHash!,
+        parentTicketId,
+      });
+      res.status(result.statusCode).json(result);
+    })
+  );
+
+  app.get(
+    '/api/tickets/custom/:id',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const customId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const session = getAnonCustomSession(req);
+      if (!session.valid || !session.tokenHash) {
+        res.status(401).json({ ok: false, error: 'Valid custom ticket session required.' });
+        return;
+      }
+      const result = await getCustomTicketWithSuggestions({
+        customTicketId: customId,
+        tokenHash: session.tokenHash,
+      });
+      res.status(result.statusCode).json(result);
+    })
+  );
+
+  app.patch(
+    '/api/tickets/custom/:id',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!verifySameOriginForMutation(req)) {
+        res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+        return;
+      }
+      const customId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const session = getAnonCustomSession(req);
+      if (!session.valid || !session.tokenHash) {
+        res.status(401).json({ ok: false, error: 'Valid custom ticket session required.' });
+        return;
+      }
+      const action = req.body?.action;
+      if (action !== 'REMOVE_LEG' && action !== 'RESTORE_LEG' && action !== 'SWAP_LEG') {
+        res.status(400).json({ ok: false, error: 'action must be REMOVE_LEG, RESTORE_LEG, or SWAP_LEG.' });
+        return;
+      }
+      const expectedVersion = Number(req.body?.version);
+      if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+        res.status(400).json({ ok: false, error: 'Integer expected version >= 1 is required.' });
+        return;
+      }
+
+      const result = await mutateCustomTicket({
+        customTicketId: customId,
+        tokenHash: session.tokenHash,
+        expectedVersion,
+        action,
+        legId: typeof req.body?.legId === 'string' ? req.body.legId.trim() : undefined,
+        replacementPredictionId:
+          typeof req.body?.replacementPredictionId === 'string'
+            ? req.body.replacementPredictionId.trim()
+            : undefined,
+      });
+      res.status(result.statusCode).json(result);
+    })
+  );
+
   app.get(
     '/api/models/market-registry',
     asyncHandler(async (_req: Request, res: Response) => {
@@ -1312,6 +1807,129 @@ async function startServer() {
         policyVersion: ACTIVE_POLICY_VERSION,
         rows: MARKET_REGISTRY,
       });
+    })
+  );
+
+  // ============================================================
+  // P5: SETTLEMENT CORRECTIONS, RETRY QUEUE & IMMUTABLE REPORTS
+  // ============================================================
+
+  const ALLOWED_PREDICTION_STATUSES = new Set<PredictionStatus>([
+    'PENDING',
+    'WON',
+    'LOST',
+    'VOID',
+    'POSTPONED',
+    'ABANDONED',
+    'RESULT UNCONFIRMED',
+  ]);
+
+  app.get(
+    '/api/admin/results/retry-queue',
+    requireAdminIfConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const items = await listPendingResultRetries(100);
+      res.json({ ok: true, items });
+    })
+  );
+
+  app.get(
+    '/api/admin/settlement/corrections',
+    requireAdminIfConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const predictionId =
+        typeof req.query.predictionId === 'string' && req.query.predictionId.trim()
+          ? req.query.predictionId.trim()
+          : undefined;
+      const items = await listSettlementCorrections(predictionId);
+      res.json({ ok: true, items });
+    })
+  );
+
+  app.post(
+    '/api/admin/settlement/correct',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const predictionId = String(req.body?.predictionId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      const previousStatus = String(req.body?.previousStatus || 'RESULT UNCONFIRMED').trim() as PredictionStatus;
+      const newStatus = String(req.body?.newStatus || '').trim() as PredictionStatus;
+      const ticketId = req.body?.ticketId ? String(req.body.ticketId).trim() : null;
+      const previousScore = req.body?.previousScore ? String(req.body.previousScore).trim() : null;
+      const newScore = req.body?.newScore ? String(req.body.newScore).trim() : null;
+      const actor = String(req.body?.actor || 'admin').trim() || 'admin';
+
+      if (!predictionId || !reason) {
+        res.status(400).json({ ok: false, error: 'predictionId and reason are required.' });
+        return;
+      }
+      if (!ALLOWED_PREDICTION_STATUSES.has(previousStatus) || !ALLOWED_PREDICTION_STATUSES.has(newStatus)) {
+        res.status(400).json({ ok: false, error: 'Invalid previousStatus or newStatus.' });
+        return;
+      }
+
+      const correction = await recordSettlementCorrection({
+        predictionId,
+        ticketId,
+        previousStatus,
+        newStatus,
+        previousScore,
+        newScore,
+        reason,
+        actor,
+      });
+
+      if (ticketId) {
+        await updateStage4TicketSettlementStatus({
+          id: ticketId,
+          settlementStatus: newStatus,
+        });
+      }
+
+      res.json({ ok: true, correction });
+    })
+  );
+
+  app.get(
+    '/api/reports/immutable/:dateKey',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ ok: false, error: 'Invalid dateKey.' });
+        return;
+      }
+      const report = await getDailyImmutableReport(dateKey);
+      if (!report) {
+        res.status(404).json({ ok: false, error: `No finalized immutable report found for ${dateKey}.` });
+        return;
+      }
+      res.json({ ok: true, report });
+    })
+  );
+
+  app.post(
+    '/api/admin/reports/immutable/:dateKey/finalize',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawParam = Array.isArray(req.params.dateKey) ? req.params.dateKey[0] : req.params.dateKey;
+      const dateKey = rawParam === 'today' ? getLagosDateKey() : rawParam;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ ok: false, error: 'Invalid dateKey.' });
+        return;
+      }
+      const [predictions, tickets] = await Promise.all([
+        getAnalyzedPredictionsByDate(dateKey),
+        getStage4TicketsByDateAll(dateKey),
+      ]);
+      const result = await buildAndFreezeDailyImmutableReport({
+        dateKey,
+        predictions,
+        tickets,
+      });
+      res.json({ ok: true, ...result });
     })
   );
 
