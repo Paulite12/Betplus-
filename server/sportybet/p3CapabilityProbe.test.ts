@@ -167,13 +167,25 @@ test('P3: Sanitised SportyBet contract fixtures pass schema validation and rejec
   assert.equal(validateSharePayloadSchema({ bizCode: 10000, data: { outcomes: 'bad' } }).valid, false);
 });
 
-test('P3: capability probe records VERIFIED on valid contract and trips circuit breaker on HTTP 403/schema break', async () => {
+test('P3: capability probe requires full share-code round trip for VERIFIED and fails closed on mismatch/403', async () => {
   resetMemorySafetyStateForTests();
   resetMemoryCapabilityProbeForTests();
 
   const okProbe = await probeSportyBetCapability({
-    fetchImpl: (async (url: string | URL | Request) => {
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
       const s = String(url);
+      if (s.includes('/orders/share/')) {
+        return new Response(JSON.stringify(SPORTYBET_SHARE_VERIFY_FIXTURE), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (s.includes('/orders/share') && init?.method === 'POST') {
+        return new Response(JSON.stringify(SPORTYBET_SHARE_CREATE_FIXTURE), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       const body = s.includes('/factsCenter/event')
         ? SPORTYBET_EVENT_DETAIL_FIXTURE
         : SPORTYBET_UPCOMING_FIXTURE;
@@ -184,7 +196,54 @@ test('P3: capability probe records VERIFIED on valid contract and trips circuit 
   assert.equal(okProbe.status, 'VERIFIED');
   assert.equal(okProbe.schemaValid, true);
   assert.equal(okProbe.httpStatus, 200);
+  assert.equal(okProbe.fixtureSnapshot.roundTripCreateOk, true);
+  assert.equal(okProbe.fixtureSnapshot.roundTripRetrieveOk, true);
+  assert.equal(okProbe.fixtureSnapshot.roundTripMatchOk, true);
   assert.match(okProbe.unofficialNotice, /Unofficial SportyBet/i);
+
+  // If POST /orders/share fails, probe MUST NOT report VERIFIED
+  const createFailProbe = await probeSportyBetCapability({
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('/orders/share') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ bizCode: 19999, message: 'Unavailable' }), { status: 200 });
+      }
+      const body = s.includes('/factsCenter/event')
+        ? SPORTYBET_EVENT_DETAIL_FIXTURE
+        : SPORTYBET_UPCOMING_FIXTURE;
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as typeof fetch,
+  });
+  assert.equal(createFailProbe.status, 'FAILED');
+  assert.equal(createFailProbe.fixtureSnapshot.roundTripCreateOk, false);
+
+  // If GET /orders/share/{code} returns a mismatched selection, probe MUST fail
+  const mismatchProbe = await probeSportyBetCapability({
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('/orders/share/')) {
+        return new Response(
+          JSON.stringify({
+            bizCode: 10000,
+            data: {
+              shareCode: 'BPX94K2',
+              outcomes: [{ eventId: 'sr:match:WRONG', markets: [] }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/orders/share') && init?.method === 'POST') {
+        return new Response(JSON.stringify(SPORTYBET_SHARE_CREATE_FIXTURE), { status: 200 });
+      }
+      const body = s.includes('/factsCenter/event')
+        ? SPORTYBET_EVENT_DETAIL_FIXTURE
+        : SPORTYBET_UPCOMING_FIXTURE;
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as typeof fetch,
+  });
+  assert.equal(mismatchProbe.status, 'FAILED');
+  assert.equal(mismatchProbe.fixtureSnapshot.roundTripMatchOk, false);
 
   const failProbe = await probeSportyBetCapability({
     fetchImpl: (async () =>

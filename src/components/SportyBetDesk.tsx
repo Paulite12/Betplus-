@@ -1065,7 +1065,7 @@ export function SportyBetDesk({
               BETPULSE SPORTYBET BETTING DESK — {formatBannerDisplayDate(deskData?.displayDate || 'TODAY')}
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
-              Step 1 verifies model-qualified picks (<strong>VERY STRONG, STRONG, MODERATE</strong>) against live SportyBet Nigeria odds and re-checks value at SportyBet prices. Step 2 builds slips strictly from <strong>user-approved</strong> selections (<strong>HIGH RISK</strong>, <strong>SOURCE ONLY</strong>, and <strong>REJECTED</strong> are excluded).
+              Step 1 verifies model-qualified picks (<strong>VERY STRONG, STRONG, MODERATE</strong>) against live SportyBet Nigeria odds and re-checks value at SportyBet prices. Step 2 automatically builds Stage 4 tickets and mints shareable booking codes for positive-EV qualified selections when the live probe is verified (<strong>HIGH RISK</strong>, <strong>SOURCE ONLY</strong>, and <strong>REJECTED</strong> are excluded). Manual approval and rejection overrides remain available below.
             </p>
           </div>
 
@@ -1284,6 +1284,49 @@ export function SportyBetDesk({
           </div>
         )}
       </section>
+
+      {deskData?.deskDiagnostics && (
+        <section
+          data-testid="desk-diagnostics-banner"
+          className={`rounded-xl border px-5 py-3.5 text-xs ${
+            deskData.deskDiagnostics.reasons.length > 0
+              ? 'border-amber-200 bg-amber-50/70 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-100'
+              : 'border-emerald-200 bg-emerald-50/50 text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/20 dark:text-emerald-100'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]">
+            <span>
+              Auto Codes:{' '}
+              <strong>{deskData.deskDiagnostics.autoBookingCodesEnabled ? 'ON' : 'OFF'}</strong>
+            </span>
+            <span>
+              Probe:{' '}
+              <strong>{deskData.deskDiagnostics.probeStatus}</strong>
+            </span>
+            <span>
+              Breaker:{' '}
+              <strong>{deskData.deskDiagnostics.circuitBreakerState}</strong>
+            </span>
+            <span>
+              Qualified Picks:{' '}
+              <strong>{deskData.deskDiagnostics.qualifiedCandidatesCount}</strong>
+            </span>
+            <span>
+              Tickets / Codes:{' '}
+              <strong>
+                {deskData.deskDiagnostics.activeTicketsCount} / {deskData.deskDiagnostics.mintedCodesCount}
+              </strong>
+            </span>
+          </div>
+          {deskData.deskDiagnostics.reasons.length > 0 && (
+            <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs">
+              {deskData.deskDiagnostics.reasons.map((r, i) => (
+                <li key={i}>{r}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {/* Stage 4 Multi-Sport Ticket Builder Matrix (3 Risk Profiles x 4 Target Tiers) */}
       <section
@@ -1561,7 +1604,7 @@ export function SportyBetDesk({
               Selection Approval Queue ({verifiedCandidates.length} verified on SportyBet Nigeria)
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Selections never enter a slip without your approval. Compare source odds against live SportyBet odds and live EV before approving.
+              Positive-EV qualified selections enter automated Stage 4 tickets without mandatory approval when safety checks and the live SportyBet probe pass. Use these controls to inspect live EV or apply manual approval and rejection overrides.
             </p>
           </div>
           {verifiedCandidates.length > 0 && (

@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free
     region: frankfurt
-    branch: feature/supabase-postgres-migration
+    branch: main
     dockerfilePath: ./Dockerfile
     autoDeploy: false
     healthCheckPath: /readyz

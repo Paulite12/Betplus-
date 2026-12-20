@@ -202,6 +202,44 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'nifl premiership': 'Football',
   'northern ireland premiership': 'Football',
   'northern ireland championship': 'Football',
+  'jordan cup': 'Football',
+  'cymru north': 'Football',
+  'npl premier division': 'Football',
+  'northern premier league': 'Football',
+  'england national league': 'Football',
+  'vanarama national league': 'Football',
+  'hnl': 'Football',
+  'supersport hnl': 'Football',
+  'fa trophy': 'Football',
+  'caf confederation cup': 'Football',
+  'm league': 'Football',
+  'myanmar national league': 'Football',
+  'challenge league': 'Football',
+  'wsl': 'Football',
+  'england wsl': 'Football',
+  'serie d': 'Football',
+  'eredivisie women': 'Football',
+  'coppa italia women': 'Football',
+  '3. lig': 'Football',
+  '3. lig group 1': 'Football',
+  '3. lig group 2': 'Football',
+  '3. lig group 3': 'Football',
+  '3. lig group 4': 'Football',
+  'gamma ethniki': 'Football',
+  'swpl 1': 'Football',
+  'swpl 1 women': 'Football',
+  'laliga2': 'Football',
+  'la liga2': 'Football',
+  'copa de la reina': 'Football',
+  'copa de la reina women': 'Football',
+  'campeonato de portugal': 'Football',
+  'ligue professionnelle 1': 'Football',
+  'thai league 1': 'Football',
+  'cyprus league': 'Football',
+  'liga portugal 2': 'Football',
+  'girabola': 'Football',
+  'niger super ligue': 'Football',
+  'saudi arabia super cup': 'Football',
   'world cup': 'Football',
   'africa cup of nations': 'Football',
 
@@ -237,6 +275,20 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'ncaa basketball': 'Basketball',
   'ncaab': 'Basketball',
   'march madness': 'Basketball',
+  'kbsl women': 'Basketball',
+  'blno': 'Basketball',
+  'qbl': 'Basketball',
+  'divizia a': 'Basketball',
+  'nb i. a': 'Basketball',
+  'basket liga': 'Basketball',
+  'basket liga women': 'Basketball',
+  'wbl1 women': 'Basketball',
+  'segunda feb': 'Basketball',
+  'serie a2 women': 'Basketball',
+  'pro a': 'Basketball',
+  'lnb': 'Basketball',
+  'lega a': 'Basketball',
+  'basket league': 'Basketball',
 
   // Ice Hockey
   'nhl': 'Ice Hockey',
@@ -258,6 +310,10 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'elitehockey ligaen': 'Ice Hockey',
   'iihf world championship': 'Ice Hockey',
   'stanley cup': 'Ice Hockey',
+  'optibet hokeja liga': 'Ice Hockey',
+  'maxa liga': 'Ice Hockey',
+  'ehl': 'Ice Hockey',
+  'elite league': 'Ice Hockey',
 
   // Tennis
   'atp': 'Tennis',
@@ -390,15 +446,25 @@ function lookupExactCompetition(rawCompetition: string): string | null {
   if (withoutCountry && RAW_COMPETITION_DICTIONARY[withoutCountry]) {
     return RAW_COMPETITION_DICTIONARY[withoutCountry];
   }
-  // Also strip trailing tournament round/stage suffixes like " - Quarter-finals", " - Promotion", or "(clay)"
+  // Also handle doubled country prefixes (e.g. "Northern Ireland: NORTHERN IRELAND: NIFL Premiership")
+  // and trailing tournament round/stage suffixes like " - Quarter-finals", " - Promotion", or "(clay)"
   const rawAfterColon = rawCompetition.includes(':')
     ? rawCompetition.split(':').slice(1).join(':')
     : rawCompetition;
-  const strippedParen = normalizeCompetitionName(
-    rawAfterColon.replace(/\([^)]*\)/g, '').replace(/\s+-\s+.+$/, '')
-  );
-  if (strippedParen && RAW_COMPETITION_DICTIONARY[strippedParen]) {
-    return RAW_COMPETITION_DICTIONARY[strippedParen];
+  const rawAfterLastColon = rawCompetition.includes(':')
+    ? rawCompetition.split(':').slice(-1)[0]
+    : rawCompetition;
+  for (const candidate of [rawAfterColon, rawAfterLastColon]) {
+    const normCand = normalizeCompetitionName(candidate);
+    if (normCand && RAW_COMPETITION_DICTIONARY[normCand]) {
+      return RAW_COMPETITION_DICTIONARY[normCand];
+    }
+    const strippedParen = normalizeCompetitionName(
+      candidate.replace(/\([^)]*\)/g, '').replace(/\s+-\s+.+$/, '')
+    );
+    if (strippedParen && RAW_COMPETITION_DICTIONARY[strippedParen]) {
+      return RAW_COMPETITION_DICTIONARY[strippedParen];
+    }
   }
   return null;
 }

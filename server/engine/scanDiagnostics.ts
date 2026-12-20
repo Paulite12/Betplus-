@@ -562,6 +562,18 @@ export function buildScanDiagnostics(params: {
             detail:
               'Correct Score computes verified Dixon-Coles 0..9x0..9 scoreline probabilities in TESTED status and remains excluded from SportyBet Desk.',
           });
+        } else if (
+          raw.market.trim().toLowerCase() === 'both teams to score' &&
+          analyzed?.decision === 'SOURCE_ONLY'
+        ) {
+          addReason({
+            code: 'UNVALIDATED_SPORT_MODEL',
+            label: 'Football BTTS model is TESTED (skill <= 0 vs baseline; excluded from Desk)',
+            category: 'UNSUPPORTED_MARKET',
+            stage: 5,
+            detail:
+              'Both Teams To Score is held at TESTED status (out-of-sample Brier skill <= 0) and excluded from SportyBet Desk until improved.',
+          });
         } else if (!marketSupported) {
           addReason({
             code: 'UNSUPPORTED_FOOTBALL_MARKET',

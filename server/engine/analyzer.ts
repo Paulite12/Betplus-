@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import type {
   AnalyzedPrediction,
   ConfidenceLevel,
@@ -83,7 +83,7 @@ async function runGeminiBatchEvaluation(
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       contents: `Independently evaluate each sports prediction on its EXACT original market and selection (${batch.length} candidates).
 Apply strict sport-specific reasoning:
 - Football: goals/xG proxies, attacking & defensive rates, home/away splits, Elo strength gap, competition context, fixture congestion/rotation.
@@ -103,7 +103,6 @@ Evidence-Based 5-Tier Classification & Integrity Rules:
 Candidates JSON:
 ${JSON.stringify(payload)}`,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         systemInstruction:
           'You are an institutional quantitative sports analyst evaluating exact original betting markets across five evidence-based risk tiers. Return strictly structured JSON without inventing facts or hyping outcomes.',
         responseMimeType: 'application/json',

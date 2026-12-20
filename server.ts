@@ -98,6 +98,7 @@ import {
   type FeatureFlagName,
 } from './server/safety/controlPlane';
 import {
+  ensureScheduledTickJobs,
   ensureTodayDataOnStartup,
   getSchedulerAuthority,
   isPipelineCurrentlyRunning,
@@ -520,6 +521,8 @@ async function startServer() {
       }
       await initDatabase();
       const startedAt = Date.now();
+      const now = new Date();
+      const scheduled = await ensureScheduledTickJobs(now);
       const timeBudgetMs = Math.min(22_000, Math.max(2_000, Number(req.body?.timeBudgetMs ?? 12_000)));
       let processedJobs = 0;
       while (Date.now() - startedAt < timeBudgetMs) {
@@ -534,10 +537,11 @@ async function startServer() {
           : null;
       res.json({
         ok: true,
+        scheduled,
         processedJobs,
         retentionResult,
         elapsedMs: Date.now() - startedAt,
-        timestamp: new Date().toISOString(),
+        timestamp: now.toISOString(),
       });
     })
   );
@@ -1076,6 +1080,9 @@ async function startServer() {
         candidateEvaluations,
         stage4Tickets,
         maxSelectionsCap,
+        safetyControls,
+        latestProbe,
+        breakers,
       ] = await Promise.all([
         getActiveSportyBetSlipsByDate(dateKey),
         getSportyBetSlipHistoryByDate(dateKey),
@@ -1085,6 +1092,9 @@ async function startServer() {
         getCandidateEvaluationsByDate(dateKey),
         getActiveStage4TicketsByDate(dateKey),
         getSportyBetMaxSelectionsCap(),
+        getSafetyControls(),
+        getLatestCapabilityProbe(),
+        listCircuitBreakers(),
       ]);
 
       const verifiedList = verifications.filter(
@@ -1108,6 +1118,39 @@ async function startServer() {
       }
       const pendingApprovalCount = Math.max(0, verifiedList.length - approvedCount - rejectedCount);
 
+      const sbBreaker = breakers.find((b) => b.name === 'sportybet_api');
+      const qualifiedCandidatesCount = candidateEvaluations.filter((c) => c.disposition === 'RETAINED').length;
+      const mintedCodesCount = stage4Tickets.filter((t) => Boolean(t.bookingCode)).length;
+      const diagReasons: string[] = [];
+      if (safetyControls.killSwitchActive) {
+        diagReasons.push(`Kill switch is active${safetyControls.killSwitchReason ? `: ${safetyControls.killSwitchReason}` : ''}.`);
+      }
+      if (!safetyControls.flags.auto_desk_enabled) {
+        diagReasons.push('Auto Desk flag (auto_desk_enabled) is OFF.');
+      }
+      if (!safetyControls.flags.auto_booking_codes_enabled) {
+        diagReasons.push('Auto booking codes flag (auto_booking_codes_enabled) is OFF.');
+      }
+      if (latestProbe.status !== 'VERIFIED') {
+        diagReasons.push(
+          `SportyBet capability probe is ${latestProbe.status}${latestProbe.errorMessage ? `: ${latestProbe.errorMessage}` : ' (round-trip code test has not passed yet).'}`
+        );
+      }
+      if (sbBreaker && sbBreaker.state !== 'CLOSED') {
+        diagReasons.push(
+          `Circuit breaker sportybet_api is ${sbBreaker.state}${sbBreaker.lastError ? `: ${sbBreaker.lastError}` : '.'}`
+        );
+      }
+      if (verifications.length === 0) {
+        diagReasons.push('No candidates have been verified against live SportyBet odds for this date yet.');
+      } else if (verifiedCount === 0) {
+        diagReasons.push('No verified SportyBet markets matched today\'s qualified picks.');
+      } else if (stage4Tickets.length === 0 && qualifiedCandidatesCount === 0) {
+        diagReasons.push('No qualified picks met conservative positive-EV thresholds for ticket building.');
+      } else if (stage4Tickets.length > 0 && mintedCodesCount === 0 && diagReasons.length === 0) {
+        diagReasons.push('Active tickets exist, but no booking codes have been minted yet. Run verification/minting or check SportyBet response logs.');
+      }
+
       const payload: SportyBetDeskResponse = {
         dateKey,
         displayDate: formatLagosDisplayDate(dateKey),
@@ -1120,6 +1163,22 @@ async function startServer() {
         candidateEvaluations,
         stage4Tickets,
         activePolicyVersion: ACTIVE_POLICY_VERSION,
+        deskDiagnostics: {
+          autoBookingCodesEnabled: safetyControls.flags.auto_booking_codes_enabled,
+          autoDeskEnabled: safetyControls.flags.auto_desk_enabled,
+          killSwitchActive: safetyControls.killSwitchActive,
+          killSwitchReason: safetyControls.killSwitchReason,
+          probeStatus: latestProbe.status,
+          probeError: latestProbe.errorMessage,
+          probeCheckedAt: latestProbe.checkedAt,
+          circuitBreakerState: sbBreaker?.state ?? 'CLOSED',
+          circuitBreakerError: sbBreaker?.lastError ?? null,
+          qualifiedCandidatesCount,
+          verifiedCandidatesCount: verifiedCount,
+          activeTicketsCount: stage4Tickets.length,
+          mintedCodesCount,
+          reasons: diagReasons,
+        },
         summary: {
           totalChecked: verifications.length,
           verifiedCount,

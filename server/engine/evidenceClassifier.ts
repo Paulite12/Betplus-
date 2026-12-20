@@ -6,6 +6,7 @@ import type {
   RankedSingleCandidate,
 } from '../../src/types/prediction';
 import type { Stage4QuantitativeMetrics } from './quantModels';
+import type { SourceCalibrationEstimate } from './sourceCalibration';
 
 export interface EvidenceClassificationInput {
   isModelValidated: boolean;
@@ -18,11 +19,13 @@ export interface EvidenceClassificationInput {
   marketConflictDetected: boolean;
   hasAnalyticalConflict?: boolean;
   stage4Quant?: Stage4QuantitativeMetrics;
+  sourceCalibration?: SourceCalibrationEstimate | null;
 }
 
 export interface EvidenceClassificationResult {
   evidenceLevel: EvidenceLevel;
   qualificationTier: QualificationTier;
+  calibrationLabel?: 'source-calibrated' | 'model-validated';
   reason: string;
 }
 
@@ -40,12 +43,32 @@ export function classifyEvidenceAndTier(
     marketConflictDetected,
     hasAnalyticalConflict = false,
     stage4Quant,
+    sourceCalibration,
   } = input;
 
   const pRaw = stage4Quant?.pRaw ?? null;
   const evCons = stage4Quant?.evCons ?? null;
   const dqScore = stage4Quant?.dataQualityScore ?? 0;
   const divergenceFlagged = Boolean(stage4Quant?.divergenceFlagged);
+
+  // Source-calibrated Tier B path: when no validated quantitative model covers this
+  // sport/market/league, allow Tier B ONLY from BetPulse's own settled history with
+  // confirmed settlement rule, minimum sample, shrinkage toward de-vigged SportyBet odds,
+  // and non-negative lower-bound EV.
+  if (
+    (!isModelValidated || !hasMarketModelCoverage) &&
+    !hasClaimContradiction &&
+    sourceCalibration?.eligible &&
+    sourceCalibration.settlementConfirmed &&
+    sourceCalibration.sportybetMappingAvailable
+  ) {
+    return {
+      evidenceLevel: 'L1',
+      qualificationTier: 'TIER_B',
+      calibrationLabel: 'source-calibrated',
+      reason: sourceCalibration.reason,
+    };
+  }
 
   if (
     !isModelValidated ||

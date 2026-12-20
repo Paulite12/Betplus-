@@ -718,6 +718,7 @@ const FOOTBALL_SUPPORTED_MARKETS = new Set([
   'draw no bet',
   'team total',
   'handicap',
+  'result & total goals',
 ]);
 
 export function getSportCoverageSpec(sport: string): SportCoverageSpec | null {

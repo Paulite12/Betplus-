@@ -666,28 +666,37 @@ interface EspnStandingEntry {
 }
 
 const ESPN_FOOTBALL_LEAGUES: Array<{ slug: string; name: string; keywords: string[] }> = [
-  { slug: 'eng.1', name: 'Premier League', keywords: ['premier league', 'england: premier'] },
-  { slug: 'eng.2', name: 'Championship', keywords: ['championship', 'england: championship'] },
-  { slug: 'ger.1', name: 'Bundesliga', keywords: ['germany: bundesliga', 'bundesliga'] },
+  { slug: 'eng.1', name: 'Premier League', keywords: ['england: premier', 'english premier', 'epl'] },
+  { slug: 'eng.2', name: 'Championship', keywords: ['england: championship', 'efl championship'] },
+  { slug: 'eng.3', name: 'League One', keywords: ['england: league one', 'efl league one', 'league one'] },
+  { slug: 'eng.4', name: 'League Two', keywords: ['england: league two', 'efl league two', 'league two'] },
+  { slug: 'eng.5', name: 'National League', keywords: ['england: national league', 'national league'] },
+  { slug: 'ger.1', name: 'Bundesliga', keywords: ['germany: bundesliga'] },
   { slug: 'ger.2', name: '2. Bundesliga', keywords: ['2. bundesliga', '2 bundesliga'] },
-  { slug: 'ita.1', name: 'Serie A', keywords: ['serie a', 'italy: serie a'] },
-  { slug: 'ita.2', name: 'Serie B', keywords: ['serie b', 'italy: serie b'] },
-  { slug: 'esp.1', name: 'La Liga', keywords: ['la liga', 'laliga', 'spain: laliga'] },
+  { slug: 'ita.1', name: 'Serie A', keywords: ['italy: serie a', 'serie a'] },
+  { slug: 'ita.2', name: 'Serie B', keywords: ['italy: serie b', 'serie b'] },
+  { slug: 'esp.1', name: 'La Liga', keywords: ['spain: laliga', 'la liga', 'laliga'] },
   { slug: 'esp.2', name: 'LaLiga 2', keywords: ['laliga2', 'laliga 2', 'segunda'] },
-  { slug: 'fra.1', name: 'Ligue 1', keywords: ['ligue 1', 'france: ligue 1'] },
-  { slug: 'fra.2', name: 'Ligue 2', keywords: ['ligue 2', 'france: ligue 2'] },
-  { slug: 'ned.1', name: 'Eredivisie', keywords: ['eredivisie', 'netherlands'] },
+  { slug: 'fra.1', name: 'Ligue 1', keywords: ['france: ligue 1', 'ligue 1'] },
+  { slug: 'fra.2', name: 'Ligue 2', keywords: ['france: ligue 2', 'ligue 2'] },
+  { slug: 'fra.coupe_de_france', name: 'Coupe de France', keywords: ['coupe de france'] },
+  { slug: 'ned.1', name: 'Eredivisie', keywords: ['eredivisie'] },
+  { slug: 'ned.2', name: 'Eerste Divisie', keywords: ['eerste divisie'] },
   { slug: 'por.1', name: 'Primeira Liga', keywords: ['primeira', 'liga portugal', 'portugal'] },
   { slug: 'aut.1', name: 'Austrian Bundesliga', keywords: ['austria'] },
   { slug: 'bel.1', name: 'Belgian Pro League', keywords: ['belgium', 'jupiler', 'pro league'] },
-  { slug: 'sco.1', name: 'Scottish Premiership', keywords: ['scotland', 'premiership'] },
-  { slug: 'tur.1', name: 'Super Lig', keywords: ['turkey', 'super lig'] },
-  { slug: 'gre.1', name: 'Greek Super League', keywords: ['greece', 'super league'] },
+  { slug: 'sco.1', name: 'Scottish Premiership', keywords: ['scotland: premiership', 'scottish premiership'] },
+  { slug: 'sco.2', name: 'Scottish Championship', keywords: ['scotland: championship', 'scottish championship'] },
+  { slug: 'tur.1', name: 'Super Lig', keywords: ['turkey: super lig', 'super lig'] },
+  { slug: 'gre.1', name: 'Greek Super League', keywords: ['greece: super league', 'greek super league'] },
   { slug: 'den.1', name: 'Danish Superliga', keywords: ['denmark', 'superliga'] },
-  { slug: 'sui.1', name: 'Swiss Super League', keywords: ['switzerland', 'swiss'] },
+  { slug: 'sui.1', name: 'Swiss Super League', keywords: ['switzerland: super league', 'swiss super league'] },
   { slug: 'rus.1', name: 'Russian Premier League', keywords: ['russia'] },
-  { slug: 'uefa.champions', name: 'UEFA Champions League', keywords: ['champions league'] },
-  { slug: 'uefa.europa', name: 'UEFA Europa League', keywords: ['europa league'] },
+  { slug: 'arg.2', name: 'Primera Nacional', keywords: ['primera nacional'] },
+  { slug: 'uefa.champions', name: 'UEFA Champions League', keywords: ['uefa champions league'] },
+  { slug: 'uefa.europa', name: 'UEFA Europa League', keywords: ['uefa europa league', 'europa league'] },
+  { slug: 'caf.champions', name: 'CAF Champions League', keywords: ['caf champions league'] },
+  { slug: 'caf.confed', name: 'CAF Confederation Cup', keywords: ['caf confederation cup'] },
 ];
 
 export interface EspnTargetDescriptor {
@@ -782,7 +791,7 @@ async function fetchEspnMultiSportResearch(
   standingsByLeague: Map<string, Map<string, EspnStandingEntry>>;
 }> {
   const yyyymmdd = dateKey.replace(/-/g, '');
-  const targets = selectEspnTargets(candidates, 18);
+  const targets = selectEspnTargets(candidates, 28);
 
   const matches: EspnMatchItem[] = [];
   const standingsByLeague = new Map<string, Map<string, EspnStandingEntry>>();

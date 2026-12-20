@@ -315,7 +315,9 @@ export class EverydayWinningTipsAdapter implements SourceAdapter {
       let adapterSectionSport = ctx.section.explicitSport ?? null;
       if (
         adapterSectionSport === 'Table Tennis' &&
-        /\b(itf|atp|wta|wimbledon|roland garros|australian open|us open)\b/i.test(competitionText)
+        /\b(itf|atp|wta|wimbledon|roland garros|australian open|us open|challenger\s+(?:men|women)\s*-\s*(?:singles|doubles))\b/i.test(
+          competitionText
+        )
       ) {
         adapterSectionSport = null;
       }
@@ -337,7 +339,7 @@ export class EverydayWinningTipsAdapter implements SourceAdapter {
         pageUrl: ctx.url,
         sectionLabel: ctx.section.label,
         breadcrumbs,
-        rawSportLabel: ctx.section.explicitSport ?? null,
+        rawSportLabel: adapterSectionSport,
         adapterSectionSport,
         competitionText,
         homeTeamText,

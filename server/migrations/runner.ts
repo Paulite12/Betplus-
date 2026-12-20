@@ -4,12 +4,22 @@ import { ensureStage3SchemaAndSeed, rollbackStage3Migration } from './stage3Coll
 import { ensureStage4SchemaAndMigrate, rollbackStage4Migration } from './stage4BetBuilder';
 import {
   ALL_PUBLIC_TABLES,
+  AUTO_BOOKING_CODES_MIGRATION_VERSION,
   BASELINE_MIGRATION_VERSION,
   STAGE4_COMPLETE_MIGRATION_VERSION,
   STAGE4_COMPLETE_ROLLBACK_STATEMENTS,
+  ensureBaselineCoreSchema,
   ensureStage4CompleteUpgrade,
   getMigrationCatalog,
 } from './stage4CompleteUpgrade';
+
+export const FRESH_DB_MIGRATION_ORDER = [
+  'baseline_core_schema',
+  'durable_jobs_schema',
+  'stage3_collection_schema',
+  'stage4_bet_builder_schema',
+  'stage4_complete_upgrade_and_rls',
+] as const;
 
 const MIGRATION_ADVISORY_LOCK_KEY = 48192041;
 
@@ -40,11 +50,16 @@ export async function runAllMigrationsWithLock(): Promise<MigrationStatusReport>
   }
 
   await db.withAdvisoryLock(MIGRATION_ADVISORY_LOCK_KEY, async () => {
-    await ensureStage4CompleteUpgrade();
+    // Strict fresh-database dependency order:
+    // 1. Core baseline tables (no ALTERs on Stage 3/4 tables)
+    // 2. Durable jobs / approvals / diagnostics tables
+    // 3. Stage 3 collection tables + seeds
+    // 4. Stage 4 bet builder tables + seeds (creates betpulse_tickets, model_validation_registry)
+    // 5. Stage 4 Complete ALTER extensions, safety plane, auto-booking migration, and RLS across ALL tables
+    await ensureBaselineCoreSchema();
     await ensureDurableJobsSchema();
     await ensureStage3SchemaAndSeed();
     await ensureStage4SchemaAndMigrate();
-    // Run RLS & new columns/tables one more time after Stage 3/4 so every table has RLS enabled
     await ensureStage4CompleteUpgrade();
   });
 
@@ -73,7 +88,11 @@ export async function inspectSchemaAndRlsStatus(): Promise<MigrationStatusReport
     return {
       configured: false,
       appliedVersions: [],
-      pendingVersions: [BASELINE_MIGRATION_VERSION, STAGE4_COMPLETE_MIGRATION_VERSION],
+      pendingVersions: [
+        BASELINE_MIGRATION_VERSION,
+        STAGE4_COMPLETE_MIGRATION_VERSION,
+        AUTO_BOOKING_CODES_MIGRATION_VERSION,
+      ],
       missingTables: [...ALL_PUBLIC_TABLES],
       rlsUnprotectedTables: [...ALL_PUBLIC_TABLES],
     };

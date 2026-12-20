@@ -210,6 +210,13 @@ export async function probeSportyBetCapability(
 
     let detailSchemaValid = true;
     let detailError: string | null = null;
+    let probeSelection: {
+      eventId: string;
+      marketId: string;
+      specifier: string;
+      outcomeId: string;
+    } | null = null;
+
     if (firstEvent?.eventId) {
       const detailRes = await fetchFn(
         `${SPORTYBET_PROBE_BASE}/factsCenter/event?eventId=${encodeURIComponent(firstEvent.eventId)}&productId=3`,
@@ -220,11 +227,41 @@ export async function probeSportyBetCapability(
       detailSchemaValid = detailRes.ok && dv.valid;
       if (!detailSchemaValid) {
         detailError = `Event detail schema check failed: ${dv.errors.join('; ') || `HTTP ${detailRes.status}`}`;
+      } else {
+        // Pick one harmless active pre-match selection (never places a bet or submits a stake)
+        const dMarkets = (
+          detailJson as {
+            data?: {
+              eventId?: string;
+              markets?: Array<{
+                id?: string;
+                specifier?: string;
+                status?: number;
+                banned?: boolean;
+                outcomes?: Array<{ id?: string; isActive?: number; odds?: string | number }>;
+              }>;
+            };
+          }
+        )?.data?.markets ?? [];
+        const preferred =
+          dMarkets.find((m) => String(m.id) === '1' && (m.status ?? 0) === 0 && !m.banned) ??
+          dMarkets.find((m) => (m.status ?? 0) === 0 && !m.banned && (m.outcomes ?? []).some((o) => o.isActive === 1));
+        const activeOutcome = preferred?.outcomes?.find(
+          (o) => o.isActive === 1 && Number(o.odds) > 1.0 && Boolean(o.id)
+        );
+        if (preferred?.id && activeOutcome?.id) {
+          probeSelection = {
+            eventId: firstEvent.eventId,
+            marketId: String(preferred.id),
+            specifier: preferred.specifier ?? '',
+            outcomeId: String(activeOutcome.id),
+          };
+        }
       }
     }
 
-    const latencyMs = Math.round(performance.now() - startMs);
     if (!detailSchemaValid) {
+      const latencyMs = Math.round(performance.now() - startMs);
       const rec: CapabilityProbeRecord = {
         id: probeId,
         status: 'UNVERIFIED',
@@ -235,6 +272,7 @@ export async function probeSportyBetCapability(
         fixtureSnapshot: {
           tournamentCount: dataObj?.tournaments?.length ?? 0,
           sampleEventId: firstEvent?.eventId ?? null,
+          roundTripTested: false,
         },
         errorMessage: detailError,
         checkedAt,
@@ -244,21 +282,202 @@ export async function probeSportyBetCapability(
       return rec;
     }
 
+    // Round-trip step 3 & 4: generate a shareable booking code and retrieve it back.
+    // VERIFIED is granted ONLY when both generation AND exact-selection retrieval pass.
+    if (!probeSelection) {
+      const latencyMs = Math.round(performance.now() - startMs);
+      const rec: CapabilityProbeRecord = {
+        id: probeId,
+        status: 'UNVERIFIED',
+        endpoint: '/orders/share',
+        httpStatus: res.status,
+        latencyMs,
+        schemaValid: true,
+        fixtureSnapshot: {
+          tournamentCount: dataObj?.tournaments?.length ?? 0,
+          sampleEventId: firstEvent?.eventId ?? null,
+          roundTripTested: false,
+          roundTripReason: 'No active pre-match outcome available to run booking-code round-trip test.',
+        },
+        errorMessage: 'No active pre-match selection found for booking-code round-trip verification.',
+        checkedAt,
+        unofficialNotice: SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE,
+      };
+      await saveCapabilityProbeRecord(rec);
+      return rec;
+    }
+
+    const sharePayload = {
+      selections: [
+        {
+          eventId: probeSelection.eventId,
+          marketId: probeSelection.marketId,
+          specifier: probeSelection.specifier || undefined,
+          outcomeId: probeSelection.outcomeId,
+        },
+      ],
+    };
+
+    const createRes = await fetchFn(`${SPORTYBET_PROBE_BASE}/orders/share`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(sharePayload),
+      signal: controller.signal,
+    });
+    const createJson = (await createRes.json().catch(() => null)) as {
+      bizCode?: number;
+      data?: { shareCode?: string; unavailableOutcomes?: unknown[] };
+    } | null;
+    const shareCode =
+      typeof createJson?.data?.shareCode === 'string'
+        ? createJson.data.shareCode.trim().toUpperCase()
+        : '';
+    const createOk =
+      createRes.ok &&
+      createJson?.bizCode === 10000 &&
+      /^[A-Z0-9]{4,16}$/.test(shareCode) &&
+      (createJson?.data?.unavailableOutcomes?.length ?? 0) === 0;
+
+    if (!createOk) {
+      const latencyMs = Math.round(performance.now() - startMs);
+      const errMsg = !createRes.ok
+        ? `Round-trip POST /orders/share failed with HTTP ${createRes.status}`
+        : `Round-trip POST /orders/share failed (bizCode=${createJson?.bizCode ?? 'none'}, shareCode="${shareCode || 'missing'}")`;
+      await recordBreakerFailure({
+        name: 'sportybet_api',
+        errorMessage: errMsg,
+        forceTrip: createRes.status === 403 || createRes.status === 429,
+      });
+      const rec: CapabilityProbeRecord = {
+        id: probeId,
+        status: 'FAILED',
+        endpoint: '/orders/share',
+        httpStatus: createRes.status,
+        latencyMs,
+        schemaValid: false,
+        fixtureSnapshot: {
+          sampleEventId: probeSelection.eventId,
+          roundTripTested: true,
+          roundTripCreateOk: false,
+          roundTripRetrieveOk: false,
+          roundTripMatchOk: false,
+        },
+        errorMessage: errMsg,
+        checkedAt,
+        unofficialNotice: SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE,
+      };
+      await saveCapabilityProbeRecord(rec);
+      await recordAuditEvent({
+        eventType: 'SPORTYBET_PROBE_FAILED',
+        actor: 'system:probe',
+        reason: errMsg,
+        details: { step: 'CREATE_SHARE_CODE', httpStatus: createRes.status, latencyMs },
+      });
+      return rec;
+    }
+
+    const retrieveRes = await fetchFn(
+      `${SPORTYBET_PROBE_BASE}/orders/share/${encodeURIComponent(shareCode)}`,
+      { method: 'GET', headers, signal: controller.signal }
+    );
+    const retrieveJson = (await retrieveRes.json().catch(() => null)) as {
+      bizCode?: number;
+      data?: {
+        outcomes?: Array<{
+          eventId?: string;
+          markets?: Array<{
+            id?: string;
+            specifier?: string;
+            banned?: boolean;
+            status?: number;
+            outcomes?: Array<{ id?: string; isActive?: number; odds?: string | number }>;
+          }>;
+        }>;
+      };
+    } | null;
+
+    const retrieveOk = retrieveRes.ok && retrieveJson?.bizCode === 10000;
+    let roundTripMatchOk = false;
+    if (retrieveOk) {
+      const events = retrieveJson?.data?.outcomes ?? [];
+      roundTripMatchOk = events.some(
+        (ev) =>
+          ev.eventId === probeSelection!.eventId &&
+          (ev.markets ?? []).some(
+            (mkt) =>
+              String(mkt.id) === probeSelection!.marketId &&
+              (mkt.specifier ?? '') === probeSelection!.specifier &&
+              !mkt.banned &&
+              (mkt.status ?? 0) === 0 &&
+              (mkt.outcomes ?? []).some(
+                (o) =>
+                  String(o.id) === probeSelection!.outcomeId &&
+                  o.isActive === 1 &&
+                  Number(o.odds) > 1.0
+              )
+          )
+      );
+    }
+
+    const latencyMs = Math.round(performance.now() - startMs);
+    if (!retrieveOk || !roundTripMatchOk) {
+      const errMsg = !retrieveOk
+        ? `Round-trip GET /orders/share/${shareCode} failed (HTTP ${retrieveRes.status}, bizCode=${retrieveJson?.bizCode ?? 'none'})`
+        : `Round-trip GET /orders/share/${shareCode} did not return matching active selection (${probeSelection.eventId}/${probeSelection.marketId}/${probeSelection.outcomeId})`;
+      await recordBreakerFailure({
+        name: 'sportybet_api',
+        errorMessage: errMsg,
+        forceTrip: retrieveRes.status === 403 || retrieveRes.status === 429,
+      });
+      const rec: CapabilityProbeRecord = {
+        id: probeId,
+        status: 'FAILED',
+        endpoint: `/orders/share/${shareCode}`,
+        httpStatus: retrieveRes.status,
+        latencyMs,
+        schemaValid: false,
+        fixtureSnapshot: {
+          sampleEventId: probeSelection.eventId,
+          sampleShareCode: shareCode,
+          roundTripTested: true,
+          roundTripCreateOk: true,
+          roundTripRetrieveOk: retrieveOk,
+          roundTripMatchOk,
+        },
+        errorMessage: errMsg,
+        checkedAt,
+        unofficialNotice: SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE,
+      };
+      await saveCapabilityProbeRecord(rec);
+      await recordAuditEvent({
+        eventType: 'SPORTYBET_PROBE_FAILED',
+        actor: 'system:probe',
+        reason: errMsg,
+        details: { step: 'VERIFY_SHARE_CODE', shareCode, httpStatus: retrieveRes.status, latencyMs },
+      });
+      return rec;
+    }
+
     await recordBreakerSuccess('sportybet_api');
     const rec: CapabilityProbeRecord = {
       id: probeId,
       status: 'VERIFIED',
-      endpoint: SPORTYBET_PROBE_PATH,
-      httpStatus: res.status,
+      endpoint: '/orders/share (round-trip)',
+      httpStatus: retrieveRes.status,
       latencyMs,
       schemaValid: true,
       fixtureSnapshot: {
         tournamentCount: dataObj?.tournaments?.length ?? 0,
-        sampleEventId: firstEvent?.eventId ?? null,
+        sampleEventId: probeSelection.eventId,
         sampleFixture:
           firstEvent?.homeTeamName && firstEvent?.awayTeamName
             ? `${firstEvent.homeTeamName} vs ${firstEvent.awayTeamName}`
             : null,
+        sampleShareCode: shareCode,
+        roundTripTested: true,
+        roundTripCreateOk: true,
+        roundTripRetrieveOk: true,
+        roundTripMatchOk: true,
       },
       errorMessage: null,
       checkedAt,
@@ -268,8 +487,8 @@ export async function probeSportyBetCapability(
     await recordAuditEvent({
       eventType: 'SPORTYBET_PROBE_VERIFIED',
       actor: 'system:probe',
-      reason: `SportyBet capability probe VERIFIED (${latencyMs}ms).`,
-      details: { httpStatus: res.status, latencyMs },
+      reason: `SportyBet capability probe round-trip VERIFIED (${shareCode}, ${latencyMs}ms).`,
+      details: { httpStatus: retrieveRes.status, shareCode, latencyMs },
     });
     return rec;
   } catch (err) {

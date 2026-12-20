@@ -33,7 +33,7 @@ export function normalizeTeamName(name: string): string {
   const protectedSpecial = folded.replace(/\b(barcelona)\s+(sc)\b|\b(sc)\s+(barcelona)\b/g, 'barcelona sportingclubec');
 
   return protectedSpecial
-    .replace(/\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club|vfl|vfb|tsg|fsv|bsc)\b/g, ' ')
+    .replace(/\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club|vfl|vfb|tsg|fsv|bsc|sv|vvv|kv|ksv|rsb)\b/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .replace(/\s+/g, ' ');
@@ -105,6 +105,30 @@ const TEAM_ALIASES: Array<[RegExp, string]> = [
   [/\bpreston(?:\s+north\s+end)?\b/g, 'preston north end'],
   [/\b(?:istanbul\s+)?basaksehir\b/g, 'istanbul basaksehir'],
   [/\b(?:buyuksehir\s+belediye\s+)?erzurum(?:\s+bb|spor)?\b/g, 'erzurumspor'],
+  [/\b(?:fc\s+)?(?:koln|cologne)\b/g, 'koln'],
+  [/\bhamburg(?:er)?(?:\s+sv)?\b/g, 'hamburger sv'],
+  [/\bqpr\b|\bqueens\s+park\s+rangers\b/g, 'queens park rangers'],
+  [/\bmk\s+dons\b|\bmilton\s+keynes\s+dons\b/g, 'milton keynes dons'],
+  [/\b(?:fortuna\s+)?sittard\b/g, 'fortuna sittard'],
+  [/\b(?:waasland\s+)?beveren\b/g, 'beveren'],
+  [/\b(?:borussia\s+)?dortmund\b/g, 'borussia dortmund'],
+  [/\bracing\s+(?:cff|(?:club\s+)?de\s+france)\b/g, 'racing cff'],
+  [/\bunion\s+cosnoise\b|\bcosne\b/g, 'cosne'],
+  [/\baj\s+auxerre\b/g, 'auxerre'],
+  [/\b(?:sg\s+)?dynamo\s+dresden\b/g, 'dynamo dresden'],
+  [/\bhertha(?:\s+berlin|\s+bsc)?\b/g, 'hertha berlin'],
+  [/\b(?:arminia\s+)?bielefeld\b/g, 'arminia bielefeld'],
+  [/\bpaderborn(?:\s+07)?\b/g, 'paderborn'],
+  [/\bblackburn(?:\s+rovers)?\b/g, 'blackburn rovers'],
+  [/\bcharlton(?:\s+athletic)?\b/g, 'charlton athletic'],
+  [/\bcardiff(?:\s+city)?\b/g, 'cardiff city'],
+  [/\bbolton(?:\s+wanderers)?\b/g, 'bolton wanderers'],
+  [/\blincoln(?:\s+city)?\b/g, 'lincoln city'],
+  [/\bstoke(?:\s+city)?\b/g, 'stoke city'],
+  [/\bayr(?:\s+united)?\b/g, 'ayr united'],
+  [/\bcrawley(?:\s+town)?\b/g, 'crawley town'],
+  [/\bnewport(?:\s+county)?\b/g, 'newport county'],
+  [/\boldham(?:\s+athletic)?\b/g, 'oldham athletic'],
   // Bare "Inter" is Internazionale only when nothing else follows ("Inter Miami" must not alias).
   [/\binter(?:\s+milan|\s+milano)?\b(?!\s+[a-z])|\binternazionale\b/g, 'internazionale'],
   [/\bac\s+milan\b|\bmilan\b/g, 'milan'],

@@ -238,6 +238,8 @@ export interface AnalyzedPrediction {
   modelEvaluation?: ModelEvaluationMetadata;
   evidenceLevel?: EvidenceLevel;
   tier?: QualificationTier;
+  calibrationLabel?: 'source-calibrated' | 'model-validated';
+  sourceCalibration?: SourceCalibrationMeta | null;
   claimVerification?: ClaimVerificationSummary;
   pCons?: number | null;
   evCons?: number | null;
@@ -246,6 +248,25 @@ export interface AnalyzedPrediction {
   kickoffUtc?: string | null;
   revision?: number;
   isLatestRevision?: boolean;
+}
+
+export interface SourceCalibrationMeta {
+  label: 'source-calibrated';
+  segmentKey: string;
+  sourceId: string;
+  sampleSize: number;
+  wins: number;
+  losses: number;
+  rawHitRate: number;
+  priorDeVigProbability: number;
+  shrinkageK: number;
+  posteriorMean: number;
+  ciLow: number;
+  ciHigh: number;
+  evAtLowerBound: number | null;
+  evAtMean: number | null;
+  settlementConfirmed: boolean;
+  sportybetMappingAvailable: boolean;
 }
 
 export interface DailyReport {
@@ -616,6 +637,22 @@ export interface SportyBetDeskResponse {
   candidateEvaluations?: CandidateEvaluationRecord[];
   stage4Tickets?: Stage4Ticket[];
   activePolicyVersion?: string;
+  deskDiagnostics?: {
+    autoBookingCodesEnabled: boolean;
+    autoDeskEnabled: boolean;
+    killSwitchActive: boolean;
+    killSwitchReason: string;
+    probeStatus: 'VERIFIED' | 'UNVERIFIED' | 'FAILED';
+    probeError: string | null;
+    probeCheckedAt: string | null;
+    circuitBreakerState: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+    circuitBreakerError: string | null;
+    qualifiedCandidatesCount: number;
+    verifiedCandidatesCount: number;
+    activeTicketsCount: number;
+    mintedCodesCount: number;
+    reasons: string[];
+  };
   summary: {
     totalChecked: number;
     verifiedCount: number;

@@ -23,6 +23,7 @@ import {
   getDailyReport,
   getRawPredictionsByDate,
   getSetting,
+  getSportyBetVerificationsByDate,
   insertScanLog,
   listArchiveDates,
   saveDailySnapshot,
@@ -42,6 +43,7 @@ import {
   failOrRetryBackgroundJob,
   getActiveBackgroundJob,
   heartbeatBackgroundJob,
+  listRecentBackgroundJobs,
   recoverStaleRunningJobs,
 } from './jobs/jobQueue';
 import { formatLagosDisplayDate, getLagosDateKey } from './logic/marketMath';
@@ -772,10 +774,29 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
         });
         return;
       }
+      let finalSummary = res.message;
+      const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');
+      if (mintGate.allowed) {
+        const probe = await getLatestCapabilityProbe();
+        const probeAgeMs = Date.now() - Date.parse(probe.checkedAt || '');
+        const effectiveProbe =
+          probe.status === 'VERIFIED' && Number.isFinite(probeAgeMs) && probeAgeMs < 6 * 3600_000
+            ? probe
+            : await probeSportyBetCapability();
+        if (effectiveProbe.status === 'VERIFIED') {
+          const mintRes = await autoMintBookingCodesForStage4Tickets({ dateKey: job.dateKey }).catch((err) => {
+            console.warn('[sportybet] SPORTYBET_BUILD auto-mint warn:', err);
+            return null;
+          });
+          if (mintRes) {
+            finalSummary = `${res.message} | Stage 4 codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`;
+          }
+        }
+      }
       await completeBackgroundJob({
         jobId: job.id,
         workerId: WORKER_ID,
-        summary: res.message,
+        summary: finalSummary,
         checkpointPatch: {
           details: { verifiedCount: res.verifiedCount, slipCount: res.slips.length },
         },
@@ -784,6 +805,7 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[worker] Job ${job.jobType} (${job.id}) failed:`, msg);
     await failOrRetryBackgroundJob({
       jobId: job.id,
       workerId: WORKER_ID,
@@ -927,6 +949,50 @@ export async function startSchedulers(): Promise<void> {
     },
     { timezone: 'Africa/Lagos' }
   );
+
+  // Non-blocking startup self-check: verify SportyBet capability probe and refresh empty Desk once per date.
+  setTimeout(() => {
+    void (async () => {
+      try {
+        const probe = await getLatestCapabilityProbe();
+        const probeAgeMs = Date.now() - Date.parse(probe.checkedAt || '');
+        if (probe.status !== 'VERIFIED' || !Number.isFinite(probeAgeMs) || probeAgeMs >= 6 * 3600_000) {
+          const freshProbe = await probeSportyBetCapability();
+          console.log(`[scheduler] Startup SportyBet capability probe: ${freshProbe.status}`);
+        }
+        const lagosDateKey = getLagosDateKey();
+        const verifications = await getSportyBetVerificationsByDate(lagosDateKey);
+        const deskGate = await assertAutomationAllowed('AUTO_DESK');
+        if (deskGate.allowed && verifications.length === 0) {
+          console.log(`[scheduler] Empty SportyBet Desk for ${lagosDateKey}; enqueueing refresh scan...`);
+          await enqueueBackgroundJob({
+            jobType: 'DAILY_SCAN',
+            dateKey: lagosDateKey,
+            idempotencyKey: `daily-scan:${lagosDateKey}:stage4-v24-refresh`,
+            payload: { triggerType: 'STARTUP_REFRESH' },
+            maxAttempts: 2,
+          });
+          kickBackgroundWorker();
+        } else {
+          const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');
+          const latestProbe = await getLatestCapabilityProbe();
+          if (mintGate.allowed && latestProbe.status === 'VERIFIED') {
+            const mintRes = await autoMintBookingCodesForStage4Tickets({ dateKey: lagosDateKey }).catch((err) => {
+              console.warn('[scheduler] Startup Stage 4 auto-mint warn:', err);
+              return null;
+            });
+            if (mintRes && (mintRes.mintedCount > 0 || mintRes.reusedCount > 0)) {
+              console.log(
+                `[scheduler] Startup Stage 4 auto-mint: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`
+              );
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[scheduler] Startup self-check warn:', err instanceof Error ? err.message : err);
+      }
+    })();
+  }, 3000);
 }
 
 export async function updateSchedulerConfig(params: {
@@ -991,4 +1057,124 @@ export async function ensureTodayDataOnStartup(): Promise<void> {
       .then(() => kickBackgroundWorker())
       .catch((e) => console.warn('[startup] Delayed results check enqueue warn:', e));
   }, 5000);
+}
+
+export interface LagosDailySlotStatus {
+  due: boolean;
+  dateKey: string;
+  idempotencyKey: string;
+  lagosHour: number;
+  lagosMinute: number;
+}
+
+export function isDailyScanDueForLagosSlot(
+  now: Date = new Date(),
+  options: { scanHour?: number; hasScanForSlot?: boolean } = {}
+): LagosDailySlotStatus {
+  const scanHour = options.scanHour ?? 7;
+  const dateKey = getLagosDateKey(now);
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Lagos',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const lagosHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+  const lagosMinute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  const idempotencyKey = `daily-scan:${dateKey}:slot-${String(scanHour).padStart(2, '0')}00`;
+  const due = lagosHour >= scanHour && !options.hasScanForSlot;
+  return { due, dateKey, idempotencyKey, lagosHour, lagosMinute };
+}
+
+export async function ensureScheduledTickJobs(now: Date = new Date()): Promise<{
+  dateKey: string;
+  slotIdempotencyKey: string;
+  scanEnqueued: boolean;
+  scanJobId: string | null;
+  deskBuildEnqueued: boolean;
+  deskBuildJobId: string | null;
+  reason: string;
+}> {
+  const dateKey = getLagosDateKey(now);
+  const initialSlot = isDailyScanDueForLagosSlot(now, { scanHour: 7, hasScanForSlot: false });
+
+  const recentJobs = await listRecentBackgroundJobs(40).catch(() => []);
+  const hasSlotScan = recentJobs.some(
+    (j) =>
+      j.jobType === 'DAILY_SCAN' &&
+      j.dateKey === dateKey &&
+      (j.idempotencyKey === initialSlot.idempotencyKey ||
+        j.status === 'SUCCEEDED' ||
+        j.status === 'RUNNING' ||
+        j.status === 'QUEUED')
+  );
+
+  const slot = isDailyScanDueForLagosSlot(now, { scanHour: 7, hasScanForSlot: hasSlotScan });
+
+  let scanEnqueued = false;
+  let scanJobId: string | null = null;
+  let deskBuildEnqueued = false;
+  let deskBuildJobId: string | null = null;
+  const notes: string[] = [];
+
+  if (slot.due) {
+    const { job, deduplicated } = await enqueueBackgroundJob({
+      jobType: 'DAILY_SCAN',
+      dateKey: slot.dateKey,
+      idempotencyKey: slot.idempotencyKey,
+      payload: { triggerType: 'SCHEDULED_7AM', triggeredBy: 'tick' },
+      maxAttempts: 2,
+    });
+    scanEnqueued = !deduplicated;
+    scanJobId = job.id;
+    notes.push(
+      deduplicated
+        ? `Daily scan slot already queued (${job.id}).`
+        : `Enqueued 07:00 Africa/Lagos scan (${job.id}).`
+    );
+  } else if (hasSlotScan) {
+    notes.push(`Daily scan already queued/run for ${dateKey} slot.`);
+  } else {
+    notes.push(`Before 07:00 Africa/Lagos (${String(slot.lagosHour).padStart(2, '0')}:${String(slot.lagosMinute).padStart(2, '0')} WAT).`);
+  }
+
+  const hasSucceededScanToday = recentJobs.some(
+    (j) => j.jobType === 'DAILY_SCAN' && j.dateKey === dateKey && j.status === 'SUCCEEDED'
+  );
+  const hasActiveDeskBuild = recentJobs.some(
+    (j) =>
+      j.jobType === 'SPORTYBET_BUILD' &&
+      j.dateKey === dateKey &&
+      (j.status === 'QUEUED' || j.status === 'RUNNING')
+  );
+  if (hasSucceededScanToday && !hasActiveDeskBuild && !scanEnqueued) {
+    const deskGate = await assertAutomationAllowed('AUTO_DESK');
+    if (deskGate.allowed) {
+      const hourBucket = Math.floor(now.getTime() / (30 * 60_000));
+      const { job: buildJob, deduplicated: buildDedup } = await enqueueBackgroundJob({
+        jobType: 'SPORTYBET_BUILD',
+        dateKey,
+        idempotencyKey: `sportybet-build:${dateKey}:tick-${hourBucket}`,
+        payload: { triggeredBy: 'tick' },
+        maxAttempts: 2,
+      });
+      deskBuildEnqueued = !buildDedup;
+      deskBuildJobId = buildJob.id;
+      notes.push(
+        buildDedup
+          ? `SPORTYBET_BUILD already queued for current window (${buildJob.id}).`
+          : `Enqueued SPORTYBET_BUILD + auto-mint (${buildJob.id}).`
+      );
+    }
+  }
+
+  return {
+    dateKey,
+    slotIdempotencyKey: slot.idempotencyKey,
+    scanEnqueued,
+    scanJobId,
+    deskBuildEnqueued,
+    deskBuildJobId,
+    reason: notes.join(' '),
+  };
 }

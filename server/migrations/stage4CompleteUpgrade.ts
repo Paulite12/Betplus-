@@ -4,6 +4,7 @@ import { STAGE4_MIGRATION_VERSION, STAGE4_UP_STATEMENTS } from './stage4BetBuild
 
 export const BASELINE_MIGRATION_VERSION = '20261201_baseline_core_schema_v1';
 export const STAGE4_COMPLETE_MIGRATION_VERSION = '20261218_stage4_complete_upgrade_v1';
+export const AUTO_BOOKING_CODES_MIGRATION_VERSION = '20261220_enable_auto_booking_codes_existing_row_v1';
 
 export const ALL_PUBLIC_TABLES = [
   'schema_migrations',
@@ -296,7 +297,7 @@ export const STAGE4_COMPLETE_UP_STATEMENTS: string[] = [
     kill_switch_active INTEGER NOT NULL DEFAULT 0,
     kill_switch_reason TEXT NOT NULL DEFAULT '',
     auto_desk_enabled INTEGER NOT NULL DEFAULT 1,
-    auto_booking_codes_enabled INTEGER NOT NULL DEFAULT 0,
+    auto_booking_codes_enabled INTEGER NOT NULL DEFAULT 1,
     public_tickets_enabled INTEGER NOT NULL DEFAULT 1,
     refresh_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
@@ -426,9 +427,12 @@ export function buildRlsHardeningStatements(tables: readonly string[] = ALL_PUBL
   return stmts;
 }
 
-export async function ensureStage4CompleteUpgrade(): Promise<void> {
+/**
+ * Step 1 of fresh PostgreSQL boot: creates core baseline tables only,
+ * with zero ALTER TABLE references to Stage 3/4 tables that do not exist yet.
+ */
+export async function ensureBaselineCoreSchema(): Promise<void> {
   if (!isPostgresConfigured()) return;
-
   for (const stmt of BASELINE_UP_STATEMENTS) {
     await db.exec(stmt);
   }
@@ -443,6 +447,13 @@ export async function ensureStage4CompleteUpgrade(): Promise<void> {
       'Complete baseline PostgreSQL schema covering all core predictions, logs, verifications, and slips tables.',
       now
     );
+}
+
+export async function ensureStage4CompleteUpgrade(): Promise<void> {
+  if (!isPostgresConfigured()) return;
+
+  await ensureBaselineCoreSchema();
+  const now = new Date().toISOString();
 
   for (const stmt of STAGE4_COMPLETE_UP_STATEMENTS) {
     await db.exec(stmt);
@@ -458,16 +469,74 @@ export async function ensureStage4CompleteUpgrade(): Promise<void> {
       now
     );
 
-  // Seed default safety control row if missing
+  // Seed default safety control row if missing (auto_booking_codes_enabled = 1)
   await db
     .prepare(
       `INSERT INTO safety_controls (
         id, kill_switch_active, kill_switch_reason,
         auto_desk_enabled, auto_booking_codes_enabled, public_tickets_enabled, refresh_enabled, updated_at
-      ) VALUES ('global', 0, '', 1, 0, 1, 1, ?)
+      ) VALUES ('global', 0, '', 1, 1, 1, 1, ?)
       ON CONFLICT (id) DO NOTHING`
     )
     .run(now);
+
+  // Legacy one-time guard (preserved for compatibility with already-applied DBs)
+  const autoMintMigVersion = '20261219_enable_auto_booking_codes_default';
+  const existingAutoMintMig = await db
+    .prepare(`SELECT version FROM schema_migrations WHERE version = ?`)
+    .get(autoMintMigVersion);
+  if (!existingAutoMintMig) {
+    await db
+      .prepare(
+        `UPDATE safety_controls
+         SET auto_booking_codes_enabled = 1, updated_at = ?
+         WHERE id = 'global'
+           AND auto_booking_codes_enabled = 0
+           AND kill_switch_active = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM safety_audit_logs
+             WHERE event_type IN ('FLAG_UPDATED', 'CIRCUIT_BREAKER_OPENED', 'KILL_SWITCH_ENABLED')
+           )`
+      )
+      .run(now);
+    await db
+      .prepare(
+        `INSERT INTO schema_migrations (version, description, applied_at)
+         VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING`
+      )
+      .run(
+        autoMintMigVersion,
+        'Enable auto_booking_codes_enabled default once when never explicitly paused or tripped.',
+        now
+      );
+  }
+
+  // Dedicated versioned migration: turn auto_booking_codes_enabled ON for existing 'global' row
+  // once (respecting active kill switch). Subsequent manual admin pauses are never overwritten.
+  const existingRowMig = await db
+    .prepare(`SELECT version FROM schema_migrations WHERE version = ?`)
+    .get(AUTO_BOOKING_CODES_MIGRATION_VERSION);
+  if (!existingRowMig) {
+    await db
+      .prepare(
+        `UPDATE safety_controls
+         SET auto_booking_codes_enabled = 1, updated_at = ?
+         WHERE id = 'global'
+           AND auto_booking_codes_enabled = 0
+           AND kill_switch_active = 0`
+      )
+      .run(now);
+    await db
+      .prepare(
+        `INSERT INTO schema_migrations (version, description, applied_at)
+         VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING`
+      )
+      .run(
+        AUTO_BOOKING_CODES_MIGRATION_VERSION,
+        'Set auto_booking_codes_enabled = 1 for the existing global safety_controls row when kill switch is inactive.',
+        now
+      );
+  }
 
   // Enable RLS across all application tables
   for (const stmt of buildRlsHardeningStatements()) {
@@ -500,6 +569,16 @@ export async function getMigrationCatalog() {
       description: 'Stage 4 complete upgrade, safety control plane & RLS',
       upStatements: STAGE4_COMPLETE_UP_STATEMENTS,
       downStatements: STAGE4_COMPLETE_ROLLBACK_STATEMENTS,
+    },
+    {
+      version: AUTO_BOOKING_CODES_MIGRATION_VERSION,
+      description: 'Enable auto_booking_codes_enabled ON for existing global safety_controls row',
+      upStatements: [
+        `UPDATE safety_controls SET auto_booking_codes_enabled = 1 WHERE id = 'global' AND auto_booking_codes_enabled = 0 AND kill_switch_active = 0`,
+      ],
+      downStatements: [
+        `UPDATE safety_controls SET auto_booking_codes_enabled = 0 WHERE id = 'global'`,
+      ],
     },
   ];
 }

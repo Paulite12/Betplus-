@@ -23,6 +23,11 @@ import { ACTIVE_POLICY_VERSION, ACTIVE_POLICY_RULES } from '../migrations/stage4
 import { ACTIVE_MODEL_VERSION } from '../modelVersion';
 import { canonicalizeMarketFamily, resolveMarketRegistryEntry } from './marketRegistry';
 import type { Stage4QuantitativeMetrics } from './quantModels';
+import {
+  MIN_SOURCE_CALIBRATION_SAMPLE,
+  SOURCE_CALIBRATED_LABEL,
+  type SourceCalibrationEstimate,
+} from './sourceCalibration';
 import { evaluateValidationRecord } from './validationRegistry';
 
 export { ACTIVE_POLICY_VERSION, ACTIVE_POLICY_RULES };
@@ -60,6 +65,7 @@ export interface EvaluateEligibilityInput {
   approvalStatus?: SportyBetApprovalStatus | null;
   boundApproval?: BoundSelectionApproval | null;
   stage4Quant?: Stage4QuantitativeMetrics | null;
+  sourceCalibration?: SourceCalibrationEstimate | null;
   requireLiveOdds?: boolean;
   requireUserApproval?: boolean;
   requireFutureKickoff?: boolean;
@@ -89,6 +95,7 @@ export interface EligibilityEvaluationResult {
   evRaw: number | null;
   evCons: number | null;
   liveEv: number | null;
+  calibrationLabel?: 'source-calibrated' | 'model-validated';
   policyVersion: string;
 }
 
@@ -163,6 +170,7 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     approvalStatus,
     boundApproval,
     stage4Quant,
+    sourceCalibration,
     requireLiveOdds = true,
     requireUserApproval = Boolean(boundApproval),
     requireFutureKickoff = true,
@@ -214,11 +222,23 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  if (prediction.decision === 'SOURCE_ONLY') {
+  const hasValidSourceCalibration = Boolean(
+    sourceCalibration?.eligible &&
+      sourceCalibration.label === SOURCE_CALIBRATED_LABEL &&
+      sourceCalibration.sampleSize >= MIN_SOURCE_CALIBRATION_SAMPLE &&
+      sourceCalibration.settlementConfirmed &&
+      sourceCalibration.sportybetMappingAvailable
+  );
+
+  // Evidence-tier decision pre-gate (replaces the old decision === 'PUBLISHED' string check).
+  // Never trusts a bare decision label: TIER_C fails closed even if decision says 'PUBLISHED',
+  // while TIER_A / TIER_B (or qualifying source-calibrated Tier B) proceed to full raw evidence checks.
+  const declaredTier = prediction.tier ?? null;
+  if (declaredTier === 'TIER_C' && !hasValidSourceCalibration) {
     return failResult({
-      disposition: 'SOURCE_ONLY',
+      disposition: prediction.decision === 'SOURCE_ONLY' ? 'SOURCE_ONLY' : 'REJECTED',
       reasonCodes: ['DECISION_NOT_PUBLISHED'],
-      reason: `Decision "SOURCE_ONLY" is visible only for transparency and excluded from SportyBet slips.`,
+      reason: `Evidence tier "TIER_C" is excluded from SportyBet slips (decision="${prediction.decision}", ${storedTier}).`,
       tier: storedTier,
       marketFamily,
       lineType: regEntry.resolvedLineType,
@@ -226,11 +246,15 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  if (prediction.decision !== 'PUBLISHED') {
+  if (
+    !declaredTier &&
+    prediction.decision !== 'PUBLISHED' &&
+    !hasValidSourceCalibration
+  ) {
     return failResult({
-      disposition: 'REJECTED',
+      disposition: prediction.decision === 'SOURCE_ONLY' ? 'SOURCE_ONLY' : 'REJECTED',
       reasonCodes: ['DECISION_NOT_PUBLISHED'],
-      reason: `Decision "${prediction.decision}" (${storedTier}) is excluded from SportyBet slips.`,
+      reason: `No qualifying evidence tier (${prediction.decision}, ${storedTier}) for SportyBet slips.`,
       tier: storedTier,
       marketFamily,
       lineType: regEntry.resolvedLineType,
@@ -251,9 +275,10 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
   }
 
   if (
-    !prediction.methodology ||
-    !prediction.methodology.trim() ||
-    /Not Yet Validated|Unvalidated|Source[- ]Only|Placeholder/i.test(prediction.methodology)
+    !hasValidSourceCalibration &&
+    (!prediction.methodology ||
+      !prediction.methodology.trim() ||
+      /Not Yet Validated|Unvalidated|Source[- ]Only|Placeholder/i.test(prediction.methodology))
   ) {
     return failResult({
       disposition: 'REJECTED',
@@ -267,6 +292,7 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
   }
 
   if (
+    !hasValidSourceCalibration &&
     prediction.decisionReason &&
     /not model-qualified|SOURCE-ONLY|Not Yet Validated|Unvalidated/i.test(prediction.decisionReason)
   ) {
@@ -331,7 +357,9 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     modelVersion: prediction.modelVersion,
   });
 
-  if (!valRecord.deskPublishAllowed) {
+  const useSourceCalibratedTierB = !valRecord.deskPublishAllowed && hasValidSourceCalibration;
+
+  if (!valRecord.deskPublishAllowed && !useSourceCalibratedTierB) {
     const disposition: EligibilityDisposition =
       valRecord.status === 'SOURCE_ONLY' || valRecord.status === 'UNSUPPORTED'
         ? 'SOURCE_ONLY'
@@ -355,7 +383,7 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
 
   // 4. Data Quality & Probability / Tier Recalculation (Zero Trust on Stored Labels)
   const evalMeta = prediction.modelEvaluation;
-  if (evalMeta) {
+  if (evalMeta && !useSourceCalibratedTierB) {
     if (
       evalMeta.dataQuality === 'MISSING' ||
       evalMeta.dataQuality === 'SYNTHETIC_BLOCKED' ||
@@ -376,8 +404,9 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     }
   }
 
-  const rawProbCandidate =
-    stage4Quant?.pRaw ?? evalMeta?.modelProbability ?? prediction.estimatedProbability;
+  const rawProbCandidate = useSourceCalibratedTierB
+    ? sourceCalibration!.posteriorMean
+    : stage4Quant?.pRaw ?? evalMeta?.modelProbability ?? prediction.estimatedProbability;
 
   if (
     rawProbCandidate === null ||
@@ -398,25 +427,31 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  const pPrior = stage4Quant?.pPrior ?? defaultPriorForMarket(prediction.market, prediction.ourSelection);
-  const dataQualityScore =
-    stage4Quant?.dataQualityScore ??
-    (evalMeta?.dataQuality === 'PARTIAL' ? 0.65 : 0.88);
-  const shrinkageWeight =
-    stage4Quant?.shrinkageWeight ??
-    (evalMeta?.dataQuality === 'PARTIAL' ? 0.10 : 0.04);
+  const pPrior = useSourceCalibratedTierB
+    ? sourceCalibration!.priorDeVigProbability
+    : stage4Quant?.pPrior ?? defaultPriorForMarket(prediction.market, prediction.ourSelection);
+  const dataQualityScore = useSourceCalibratedTierB
+    ? 0.56
+    : stage4Quant?.dataQualityScore ??
+      (evalMeta?.dataQuality === 'PARTIAL' ? 0.65 : 0.88);
+  const shrinkageWeight = useSourceCalibratedTierB
+    ? Number((sourceCalibration!.shrinkageK / (sourceCalibration!.sampleSize + sourceCalibration!.shrinkageK)).toFixed(4))
+    : stage4Quant?.shrinkageWeight ??
+      (evalMeta?.dataQuality === 'PARTIAL' ? 0.10 : 0.04);
   const pRaw = Number(rawProbCandidate.toFixed(4));
-  const pCons =
-    stage4Quant?.pCons ??
-    Number(
-      Math.min(
-        0.95,
-        Math.max(0.05, (1 - shrinkageWeight) * pRaw + shrinkageWeight * pPrior)
-      ).toFixed(4)
-    );
-  const modelReliability =
-    stage4Quant?.modelReliability ??
-    Number((0.55 + dataQualityScore * 0.45).toFixed(4));
+  const pCons = useSourceCalibratedTierB
+    ? sourceCalibration!.ciLow
+    : stage4Quant?.pCons ??
+      Number(
+        Math.min(
+          0.95,
+          Math.max(0.05, (1 - shrinkageWeight) * pRaw + shrinkageWeight * pPrior)
+        ).toFixed(4)
+      );
+  const modelReliability = useSourceCalibratedTierB
+    ? Number(Math.min(0.85, 0.5 + sourceCalibration!.sampleSize / 200).toFixed(4))
+    : stage4Quant?.modelReliability ??
+      Number((0.55 + dataQualityScore * 0.45).toFixed(4));
 
   const divergenceDelta =
     stage4Quant?.divergenceDelta ??
@@ -448,7 +483,10 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  if (storedTier === 'HIGH RISK' || storedTier === 'SOURCE ONLY' || storedTier === 'REJECTED') {
+  if (
+    !useSourceCalibratedTierB &&
+    (storedTier === 'HIGH RISK' || storedTier === 'SOURCE ONLY' || storedTier === 'REJECTED')
+  ) {
     return failResult({
       disposition: storedTier === 'SOURCE ONLY' ? 'SOURCE_ONLY' : 'REJECTED',
       reasonCodes: ['CONFIDENCE_FLOOR_FAILED'],
@@ -511,8 +549,9 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
   // Catch materially forged VERY STRONG / STRONG stored labels (e.g. VERY STRONG at 0.50),
   // while permitting minNormalizedConfidenceTier to clamp borderline picks cleanly and permitting calibrated positive-EV < 56%.
   const isForgedStoredTier =
-    (storedTier === 'VERY STRONG' && pRaw < ACTIVE_POLICY_RULES.strongProbFloor) ||
-    (storedTier === 'STRONG' && pRaw < ACTIVE_POLICY_RULES.moderateProbFloor);
+    !useSourceCalibratedTierB &&
+    ((storedTier === 'VERY STRONG' && pRaw < ACTIVE_POLICY_RULES.strongProbFloor) ||
+      (storedTier === 'STRONG' && pRaw < ACTIVE_POLICY_RULES.moderateProbFloor));
   if (isForgedStoredTier) {
     return failResult({
       disposition: 'REJECTED',
@@ -532,7 +571,9 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  const tier = minNormalizedConfidenceTier(storedTier, recalculatedRawTier);
+  const tier: NormalizedConfidenceTier = useSourceCalibratedTierB
+    ? 'MODERATE'
+    : minNormalizedConfidenceTier(storedTier, recalculatedRawTier);
   const liveOrKnownOdds = rawLiveOdds ?? oddsSnapshot?.sportybetOdds ?? prediction.odds ?? null;
   const approxEvCons =
     liveOrKnownOdds !== null && Number.isFinite(liveOrKnownOdds) && liveOrKnownOdds > 1.0
@@ -590,19 +631,24 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  const evidenceLevel: EvidenceLevel =
-    prediction.evidenceLevel ??
-    (dataQualityScore >= 0.72 && (evalMeta?.dataQuality ?? 'COMPLETE') === 'COMPLETE'
-      ? 'L3'
-      : dataQualityScore >= 0.55
-        ? 'L2'
-        : 'L1');
-  const qualificationTier: QualificationTier =
-    prediction.tier && prediction.tier !== 'TIER_C'
+  const evidenceLevel: EvidenceLevel = useSourceCalibratedTierB
+    ? 'L1'
+    : prediction.evidenceLevel ??
+      (dataQualityScore >= 0.72 && (evalMeta?.dataQuality ?? 'COMPLETE') === 'COMPLETE'
+        ? 'L3'
+        : dataQualityScore >= 0.55
+          ? 'L2'
+          : 'L1');
+  const qualificationTier: QualificationTier = useSourceCalibratedTierB
+    ? 'TIER_B'
+    : prediction.tier && prediction.tier !== 'TIER_C'
       ? prediction.tier
       : evidenceLevel === 'L3' || evidenceLevel === 'L2'
         ? 'TIER_A'
         : 'TIER_B';
+  const calibrationLabel: 'source-calibrated' | 'model-validated' = useSourceCalibratedTierB
+    ? SOURCE_CALIBRATED_LABEL
+    : 'model-validated';
 
   // 5. Kickoff Time & Buffer Guard
   if (requireFutureKickoff) {
@@ -687,6 +733,7 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
       evRaw: null,
       evCons: null,
       liveEv: null,
+      calibrationLabel,
       policyVersion,
     };
   }
@@ -852,6 +899,7 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     evRaw,
     evCons,
     liveEv: evCons,
+    calibrationLabel,
     policyVersion,
   };
 }

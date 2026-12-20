@@ -186,6 +186,9 @@ export function resolveCandidateQualificationTier(
   if (!evalResult.ok || (evalResult.evCons ?? -1) < 0 || prediction.tier === 'TIER_C') {
     return { qualificationTier: 'TIER_C', evidenceLevel };
   }
+  if (evalResult.calibrationLabel === 'source-calibrated') {
+    return { qualificationTier: 'TIER_B', evidenceLevel: 'L1' };
+  }
   if (prediction.tier === 'TIER_A') {
     return { qualificationTier: 'TIER_A', evidenceLevel };
   }

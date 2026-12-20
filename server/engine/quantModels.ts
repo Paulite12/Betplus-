@@ -1083,10 +1083,10 @@ export function evaluateCandidateQuantitative(params: {
   const awayFormAvailable = Boolean(stCtx?.awayRecentForm && stCtx.awayRecentForm.length > 0);
   const hasBothTeamsForm = homeFormAvailable && awayFormAvailable;
 
-  // This score represents match-specific statistical/verification evidence only.
-  // Odds, bookmaker consensus and calibration are useful separate inputs, not empirical team evidence.
+  // Derived strictly from the market & validation registries — zero hard-coded sport list.
+  const settlementPreCheck = auditMarketSettlementSupport(cand.sport, cand.market, cand.selection);
   const hasValidatedEvidence =
-    isModelValidated && hasMarketModelCoverage && ['football', 'basketball', 'ice hockey'].includes(sportLow);
+    isModelValidated && hasMarketModelCoverage && settlementPreCheck.status === 'SUPPORTED';
   const evidenceStrength = hasValidatedEvidence ? Math.min(
     0.98,
     0.16 +
