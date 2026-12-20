@@ -1,5 +1,12 @@
+import type { AnalyzedPrediction, BlockedSportMarketReadiness } from '../../src/types/prediction';
+import { getSettledPredictionsForCalibration } from '../db';
 import { isPostgresConfigured, postgresDb as db } from '../postgresDb';
 import { getLagosDateKey } from '../logic/marketMath';
+import {
+  buildBlockedSportMarketReadiness,
+  loadCachedSourceCalibrationTable,
+  type SourceCalibrationSegmentStats,
+} from './sourceCalibration';
 
 export interface FunnelMetricsReport {
   dateKey: string;
@@ -38,6 +45,7 @@ export interface FunnelMetricsReport {
     sourceOnly: number;
     rejected: number;
   }>;
+  blockedReadiness: BlockedSportMarketReadiness[];
 }
 
 export async function getFunnelDiagnosticsReport(
@@ -76,6 +84,7 @@ export async function getFunnelDiagnosticsReport(
       },
       dropReasons: [],
       sportBreakdown: [],
+      blockedReadiness: [],
     };
   }
 
@@ -98,7 +107,7 @@ export async function getFunnelDiagnosticsReport(
       .catch(() => []) as Promise<Array<Record<string, unknown>>>,
     db
       .prepare(
-        `SELECT id, sport, decision, status, tier, evidence_level FROM analyzed_predictions WHERE date_key = ? AND is_latest_revision = 1`
+        `SELECT id, sport, competition, market, our_selection, decision, status, tier, evidence_level FROM analyzed_predictions WHERE date_key = ? AND is_latest_revision = 1`
       )
       .all(dateKey)
       .catch(() => []) as Promise<Array<Record<string, unknown>>>,
@@ -248,6 +257,22 @@ export async function getFunnelDiagnosticsReport(
     (t) => t.booking_code_status === 'VERIFIED'
   ).length;
 
+  const calibrationTable = await loadCachedSourceCalibrationTable(
+    getSettledPredictionsForCalibration
+  ).catch(() => new Map<string, SourceCalibrationSegmentStats>());
+
+  const blockedReadiness = buildBlockedSportMarketReadiness({
+    predictions: analyzedRows.map((a) => ({
+      sport: String(a.sport || 'Unknown'),
+      competition: String(a.competition || ''),
+      market: String(a.market || 'Unknown'),
+      ourSelection: String(a.our_selection || ''),
+      decision: String(a.decision || 'SOURCE_ONLY') as AnalyzedPrediction['decision'],
+      tier: a.tier ? (String(a.tier) as AnalyzedPrediction['tier']) : 'TIER_C',
+    })),
+    calibrationTable,
+  });
+
   return {
     dateKey,
     generatedAt,
@@ -270,5 +295,6 @@ export async function getFunnelDiagnosticsReport(
     },
     dropReasons: Array.from(dropMap.values()).sort((a, b) => b.count - a.count),
     sportBreakdown: Array.from(sportMap.values()).sort((a, b) => b.collected - a.collected),
+    blockedReadiness,
   };
 }

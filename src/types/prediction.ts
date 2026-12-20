@@ -265,6 +265,21 @@ export interface SourceCalibrationMeta {
   ciHigh: number;
   evAtLowerBound: number | null;
   evAtMean: number | null;
+  parentPoolRate?: number | null;
+  parentSampleSize?: number;
+  multipleComparisonsM?: number;
+  zCritical?: number;
+  ciLow95?: number;
+  ciHigh95?: number;
+  adjustedCiLow?: number;
+  evAtLowerBound95?: number | null;
+  evAtAdjustedLowerBound?: number | null;
+  forwardSampleSize?: number;
+  forwardHitRate?: number | null;
+  demoted?: boolean;
+  demotionReason?: string | null;
+  splitSamplePassed?: boolean;
+  backfilledCount?: number;
   settlementConfirmed: boolean;
   sportybetMappingAvailable: boolean;
 }
@@ -625,6 +640,29 @@ export interface SportyBetSelectionApproval {
   updatedAt: string;
 }
 
+export interface BlockedSportMarketReadiness {
+  sport: string;
+  marketFamily: string;
+  candidateCount: number;
+  settledCount: number;
+  minRequired: number;
+  progressLabel: string;
+  wins: number;
+  losses: number;
+  settlementConfirmed: boolean;
+  settlementProviderAvailable: boolean;
+  sportybetMappingAvailable: boolean;
+  modelValidated: boolean;
+  missingPieces: string[];
+  missingPieceSummary: string;
+  readinessStatus:
+    | 'CALIBRATED_READY'
+    | 'NEEDS_SETTLED_HISTORY'
+    | 'MISSING_MAPPING'
+    | 'MISSING_SETTLEMENT'
+    | 'MISSING_MODEL';
+}
+
 export interface SportyBetDeskResponse {
   dateKey: string;
   displayDate: string;
@@ -652,6 +690,7 @@ export interface SportyBetDeskResponse {
     activeTicketsCount: number;
     mintedCodesCount: number;
     reasons: string[];
+    blockedReadiness?: BlockedSportMarketReadiness[];
   };
   summary: {
     totalChecked: number;

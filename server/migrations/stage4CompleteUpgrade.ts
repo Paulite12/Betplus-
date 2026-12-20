@@ -5,6 +5,7 @@ import { STAGE4_MIGRATION_VERSION, STAGE4_UP_STATEMENTS } from './stage4BetBuild
 export const BASELINE_MIGRATION_VERSION = '20261201_baseline_core_schema_v1';
 export const STAGE4_COMPLETE_MIGRATION_VERSION = '20261218_stage4_complete_upgrade_v1';
 export const AUTO_BOOKING_CODES_MIGRATION_VERSION = '20261220_enable_auto_booking_codes_existing_row_v1';
+export const BACKFILL_AUDIT_MIGRATION_VERSION = '20261220_backfill_audit_and_tagging_v1';
 
 export const ALL_PUBLIC_TABLES = [
   'schema_migrations',
@@ -49,6 +50,7 @@ export const ALL_PUBLIC_TABLES = [
   'settlement_corrections',
   'result_retry_queue',
   'daily_immutable_reports',
+  'backfill_audit_log',
 ] as const;
 
 export const BASELINE_UP_STATEMENTS: string[] = [
@@ -272,6 +274,8 @@ export const STAGE4_COMPLETE_UP_STATEMENTS: string[] = [
   `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS uncertainty_low DOUBLE PRECISION`,
   `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS uncertainty_high DOUBLE PRECISION`,
   `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS kickoff_utc TEXT`,
+  `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS is_backfilled INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS backfill_batch_id TEXT`,
   `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS evidence_quality TEXT`,
   `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS p_cons DOUBLE PRECISION`,
   `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS ev_cons DOUBLE PRECISION`,
@@ -385,6 +389,25 @@ export const STAGE4_COMPLETE_UP_STATEMENTS: string[] = [
     payload_json TEXT NOT NULL,
     finalized_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS backfill_audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    prediction_id TEXT NOT NULL,
+    date_key TEXT NOT NULL,
+    sport TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL,
+    prev_status TEXT,
+    prev_actual_score TEXT,
+    prev_settled_at TEXT,
+    prev_settlement_notes TEXT,
+    new_status TEXT NOT NULL,
+    new_actual_score TEXT,
+    provider TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    reverted_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_backfill_audit_batch ON backfill_audit_log (batch_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_backfill_audit_pred ON backfill_audit_log (prediction_id)`,
   // Enforce append-only semantics on safety_audit_logs at the DB level
   `CREATE OR REPLACE FUNCTION prevent_safety_audit_mutation()
    RETURNS trigger AS $$
@@ -401,6 +424,7 @@ export const STAGE4_COMPLETE_UP_STATEMENTS: string[] = [
 export const STAGE4_COMPLETE_ROLLBACK_STATEMENTS: string[] = [
   `DROP TRIGGER IF EXISTS trg_safety_audit_no_update ON safety_audit_logs`,
   `DROP FUNCTION IF EXISTS prevent_safety_audit_mutation()`,
+  `DROP TABLE IF EXISTS backfill_audit_log`,
   `DROP TABLE IF EXISTS daily_immutable_reports`,
   `DROP TABLE IF EXISTS result_retry_queue`,
   `DROP TABLE IF EXISTS settlement_corrections`,
@@ -578,6 +602,20 @@ export async function getMigrationCatalog() {
       ],
       downStatements: [
         `UPDATE safety_controls SET auto_booking_codes_enabled = 0 WHERE id = 'global'`,
+      ],
+    },
+    {
+      version: BACKFILL_AUDIT_MIGRATION_VERSION,
+      description: 'Tag backfilled analyzed_predictions rows and track reversible backfill_audit_log batches',
+      upStatements: [
+        `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS is_backfilled INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE analyzed_predictions ADD COLUMN IF NOT EXISTS backfill_batch_id TEXT`,
+        `CREATE TABLE IF NOT EXISTS backfill_audit_log (id BIGSERIAL PRIMARY KEY, batch_id TEXT NOT NULL, prediction_id TEXT NOT NULL, date_key TEXT NOT NULL, sport TEXT NOT NULL DEFAULT '', action_type TEXT NOT NULL, prev_status TEXT, prev_actual_score TEXT, prev_settled_at TEXT, prev_settlement_notes TEXT, new_status TEXT NOT NULL, new_actual_score TEXT, provider TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, reverted_at TEXT)`,
+      ],
+      downStatements: [
+        `DROP TABLE IF EXISTS backfill_audit_log`,
+        `ALTER TABLE analyzed_predictions DROP COLUMN IF EXISTS backfill_batch_id`,
+        `ALTER TABLE analyzed_predictions DROP COLUMN IF EXISTS is_backfilled`,
       ],
     },
   ];

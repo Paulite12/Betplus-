@@ -28,6 +28,7 @@ import {
   type NormalizedConfidenceTier,
 } from '../logic/marketMath';
 import { ACTIVE_POLICY_VERSION, evaluateEligibility } from '../engine/eligibilityService';
+import type { SourceCalibrationEstimate } from '../engine/sourceCalibration';
 
 export interface SportyBetRawOutcome {
   id: string;
@@ -631,6 +632,7 @@ export interface ValidateSportyBetSelectionParams {
   oddsSnapshotId?: string | null;
   approvalStatus?: SportyBetApprovalStatus | null;
   boundApproval?: BoundSelectionApproval | null;
+  sourceCalibration?: SourceCalibrationEstimate | null;
   requireLiveOdds?: boolean;
   requireUserApproval?: boolean;
   requireFutureKickoff?: boolean;
@@ -665,6 +667,7 @@ export function validateSportyBetSlipSelection(
     oddsSnapshotId: params.oddsSnapshotId,
     approvalStatus: params.approvalStatus,
     boundApproval: params.boundApproval,
+    sourceCalibration: params.sourceCalibration ?? null,
     requireLiveOdds: params.requireLiveOdds,
     requireUserApproval: params.requireUserApproval,
     requireFutureKickoff: params.requireFutureKickoff,

@@ -27,6 +27,7 @@ import {
   getNextSlipVersionMap,
   getNextStage4TicketVersionMap,
   getSetting,
+  getSettledPredictionsForCalibration,
   getSportyBetAllTimeHistory,
   getSportyBetApprovalsByDate,
   getSportyBetHistorySlipsForVerification,
@@ -52,6 +53,11 @@ import {
   isOddsSnapshotFresh,
   toCandidateEvaluationRecord,
 } from '../engine/eligibilityService';
+import {
+  evaluateSourceCalibratedTierB,
+  loadCachedSourceCalibrationTable,
+  type SourceCalibrationSegmentStats,
+} from '../engine/sourceCalibration';
 import { rankQualifiedSingles } from '../engine/evidenceClassifier';
 import { runResultsVerification } from '../engine/resultsTracker';
 import { assertAutomationAllowed, recordAuditEvent } from '../safety/controlPlane';
@@ -217,18 +223,34 @@ export async function verifySportyBetCandidatesForDate(dateKey?: string): Promis
   const verifByPred = new Map<string, SportyBetVerificationRecord>(
     verificationRecords.map((v) => [v.predictionId, v])
   );
-  const boundApprovals = await getBoundSelectionApprovalsByDate(targetDateKey);
+  const [boundApprovals, calibrationTable] = await Promise.all([
+    getBoundSelectionApprovalsByDate(targetDateKey),
+    loadCachedSourceCalibrationTable(getSettledPredictionsForCalibration).catch(
+      () => new Map<string, SourceCalibrationSegmentStats>()
+    ),
+  ]);
   const now = new Date();
   const evalRecords: CandidateEvaluationRecord[] = predictions.map((pred) => {
     const snap = snapByPred.get(pred.id) ?? null;
     const verif = verifByPred.get(pred.id);
+    const liveOdds = snap?.sportybetOdds ?? verif?.sportybetOdds ?? null;
+    const sourceCalibration = evaluateSourceCalibratedTierB({
+      sourceIds: pred.sourceIds,
+      sport: pred.sport,
+      competition: pred.competition,
+      market: pred.market,
+      selection: pred.ourSelection,
+      odds: liveOdds ?? pred.odds,
+      calibrationTable,
+    });
     const evalRes = evaluateEligibility({
       prediction: pred,
-      liveOdds: snap?.sportybetOdds ?? verif?.sportybetOdds ?? null,
+      liveOdds,
       availabilityStatus: snap?.availabilityStatus ?? verif?.availabilityStatus ?? null,
       oddsSnapshot: snap,
       oddsSnapshotId: snap?.id ?? null,
       boundApproval: boundApprovals.get(pred.id) ?? null,
+      sourceCalibration,
       requireLiveOdds: true,
       requireUserApproval: false,
       requireFutureKickoff: true,
@@ -312,9 +334,12 @@ export async function buildDailySportyBetDesk(params: {
     await saveOddsSnapshots(verification.oddsSnapshots);
   }
 
-  const [approvals, boundApprovals] = await Promise.all([
+  const [approvals, boundApprovals, calibrationTable] = await Promise.all([
     getSportyBetApprovalsByDate(dateKey),
     getBoundSelectionApprovalsByDate(dateKey),
+    loadCachedSourceCalibrationTable(getSettledPredictionsForCalibration).catch(
+      () => new Map<string, SourceCalibrationSegmentStats>()
+    ),
   ]);
   const snapByPred = new Map<string, OddsSnapshotRecord>(
     verification.oddsSnapshots.map((s) => [s.predictionId, s])
@@ -322,14 +347,25 @@ export async function buildDailySportyBetDesk(params: {
   const now = new Date();
   const evalRecords: CandidateEvaluationRecord[] = predictions.map((pred) => {
     const snap = snapByPred.get(pred.id) ?? null;
+    const liveOdds = snap?.sportybetOdds ?? null;
+    const sourceCalibration = evaluateSourceCalibratedTierB({
+      sourceIds: pred.sourceIds,
+      sport: pred.sport,
+      competition: pred.competition,
+      market: pred.market,
+      selection: pred.ourSelection,
+      odds: liveOdds ?? pred.odds,
+      calibrationTable,
+    });
     const evalRes = evaluateEligibility({
       prediction: pred,
-      liveOdds: snap?.sportybetOdds ?? null,
+      liveOdds,
       availabilityStatus: snap?.availabilityStatus ?? null,
       oddsSnapshot: snap,
       oddsSnapshotId: snap?.id ?? null,
       approvalStatus: approvals.get(pred.id)?.approvalStatus ?? null,
       boundApproval: boundApprovals.get(pred.id) ?? null,
+      sourceCalibration,
       requireLiveOdds: true,
       requireUserApproval: false,
       requireFutureKickoff: true,
@@ -360,6 +396,15 @@ export async function buildDailySportyBetDesk(params: {
             liveOdds: m.sportybetOdds,
             availabilityStatus: m.availabilityStatus,
             oddsSnapshot: snapByPred.get(m.prediction.id) ?? null,
+            sourceCalibration: evaluateSourceCalibratedTierB({
+              sourceIds: m.prediction.sourceIds,
+              sport: m.prediction.sport,
+              competition: m.prediction.competition,
+              market: m.prediction.market,
+              selection: m.prediction.ourSelection,
+              odds: m.sportybetOdds ?? m.prediction.odds,
+              calibrationTable,
+            }),
             requireLiveOdds: true,
             requireUserApproval: false,
             requireFutureKickoff: true,
@@ -1154,6 +1199,7 @@ export function validateSportyBetApprovalItems(params: {
   predMap: Map<string, AnalyzedPrediction>;
   verifMap: Map<string, SportyBetVerificationRecord>;
   snapshotMap?: Map<string, OddsSnapshotRecord>;
+  calibrationTable?: Map<string, SourceCalibrationSegmentStats>;
   now?: Date;
 }):
   | { ok: true; cleanItems: CleanSportyBetApprovalItem[] }
@@ -1254,6 +1300,18 @@ export function validateSportyBetApprovalItems(params: {
         };
       }
 
+      const sourceCalibration = params.calibrationTable
+        ? evaluateSourceCalibratedTierB({
+            sourceIds: pred.sourceIds,
+            sport: pred.sport,
+            competition: pred.competition,
+            market: pred.market,
+            selection: pred.ourSelection,
+            odds: effOdds,
+            calibrationTable: params.calibrationTable,
+          })
+        : null;
+
       const check = evaluateEligibility({
         prediction: pred,
         liveOdds: effOdds,
@@ -1261,6 +1319,7 @@ export function validateSportyBetApprovalItems(params: {
         oddsSnapshot: snap,
         oddsSnapshotId: snap?.id ?? null,
         approvalStatus: 'APPROVED',
+        sourceCalibration,
         requireLiveOdds: true,
         requireUserApproval: false,
         requireFutureKickoff: true,
@@ -1341,6 +1400,7 @@ export interface Stage4DeskDeps {
   generateAndVerifySportyBetBookingCode: typeof generateAndVerifySportyBetBookingCode;
   insertSportyBetRequestLog: typeof insertSportyBetRequestLog;
   getSportyBetMaxSelectionsCap: typeof getSportyBetMaxSelectionsCap;
+  getSettledPredictionsForCalibration: typeof getSettledPredictionsForCalibration;
   now: () => Date;
 }
 
@@ -1366,6 +1426,7 @@ const DEFAULT_STAGE4_DEPS: Stage4DeskDeps = {
   generateAndVerifySportyBetBookingCode,
   insertSportyBetRequestLog,
   getSportyBetMaxSelectionsCap,
+  getSettledPredictionsForCalibration,
   now: () => new Date(),
 };
 
@@ -1421,12 +1482,15 @@ export async function evaluateCandidatesForDateStage4(
   const now = d.now();
   const nowIso = now.toISOString();
 
-  const [predictions, verifications, snapshots, boundApprovals, legacyApprovals] = await Promise.all([
+  const [predictions, verifications, snapshots, boundApprovals, legacyApprovals, calibrationTable] = await Promise.all([
     d.getAnalyzedPredictionsByDate(targetDateKey),
     d.getSportyBetVerificationsByDate(targetDateKey),
     d.getLatestOddsSnapshotsByDate(targetDateKey),
     d.getBoundSelectionApprovalsByDate(targetDateKey),
     d.getSportyBetApprovalsByDate(targetDateKey),
+    loadCachedSourceCalibrationTable(d.getSettledPredictionsForCalibration, {
+      forceRefresh: Boolean(deps.getSettledPredictionsForCalibration),
+    }).catch(() => new Map<string, SourceCalibrationSegmentStats>()),
   ]);
 
   if (predictions.length === 0) {
@@ -1448,14 +1512,25 @@ export async function evaluateCandidatesForDateStage4(
   for (const pred of predictions) {
     const snap = snapshots.get(pred.id) ?? null;
     const verif = verifByPred.get(pred.id);
+    const liveOdds = snap?.sportybetOdds ?? verif?.sportybetOdds ?? null;
+    const sourceCalibration = evaluateSourceCalibratedTierB({
+      sourceIds: pred.sourceIds,
+      sport: pred.sport,
+      competition: pred.competition,
+      market: pred.market,
+      selection: pred.ourSelection,
+      odds: liveOdds ?? pred.odds,
+      calibrationTable,
+    });
     const res = evaluateEligibility({
       prediction: pred,
-      liveOdds: snap?.sportybetOdds ?? verif?.sportybetOdds ?? null,
+      liveOdds,
       availabilityStatus: snap?.availabilityStatus ?? verif?.availabilityStatus ?? null,
       oddsSnapshot: snap,
       oddsSnapshotId: snap?.id ?? null,
       approvalStatus: legacyApprovals.get(pred.id)?.approvalStatus ?? null,
       boundApproval: boundApprovals.get(pred.id) ?? null,
+      sourceCalibration,
       requireLiveOdds: true,
       requireUserApproval: false,
       requireFutureKickoff: true,
@@ -1573,11 +1648,14 @@ export async function buildStage4TicketsForDate(
     snapshots = new Map(liveVerif.oddsSnapshots.map((s) => [s.predictionId, s]));
   }
 
-  const [boundApprovals, legacyApprovals, versionRows, capSetting] = await Promise.all([
+  const [boundApprovals, legacyApprovals, versionRows, capSetting, calibrationTable] = await Promise.all([
     d.getBoundSelectionApprovalsByDate(dateKey),
     d.getSportyBetApprovalsByDate(dateKey),
     d.getNextStage4TicketVersionMap(dateKey),
     params.maxSelectionsCap !== undefined ? Promise.resolve(params.maxSelectionsCap) : d.getSportyBetMaxSelectionsCap(),
+    loadCachedSourceCalibrationTable(d.getSettledPredictionsForCalibration, {
+      forceRefresh: Boolean(deps.getSettledPredictionsForCalibration),
+    }).catch(() => new Map<string, SourceCalibrationSegmentStats>()),
   ]);
 
   const verifByPred = new Map(verifications.map((v) => [v.predictionId, v]));
@@ -1618,6 +1696,7 @@ export async function buildStage4TicketsForDate(
   const built = buildStage4Tickets({
     dateKey,
     candidates: candidateInputs,
+    calibrationTable,
     maxSelectionsCap: capSetting,
     requireUserApproval: params.requireUserApproval ?? false,
     nextVersions,
@@ -1777,6 +1856,11 @@ export async function refreshStage4TicketsWithDriftDetection(
   const profilesToRebuild = new Set<Stage4RiskProfile>();
   const tiersToRebuild = new Set<Stage4TargetTier>();
 
+  const refreshCalibrationTable = await loadCachedSourceCalibrationTable(
+    d.getSettledPredictionsForCalibration,
+    { forceRefresh: Boolean(deps.getSettledPredictionsForCalibration) }
+  ).catch(() => new Map<string, SourceCalibrationSegmentStats>());
+
   for (const ticket of dueTickets) {
     let ticketDrift: Stage4Ticket['driftStatus'] = 'OK';
     let reasons: string[] = [];
@@ -1792,12 +1876,23 @@ export async function refreshStage4TicketsWithDriftDetection(
         break;
       }
 
+      const sourceCalibration = evaluateSourceCalibratedTierB({
+        sourceIds: pred.sourceIds,
+        sport: pred.sport,
+        competition: pred.competition,
+        market: pred.market,
+        selection: pred.ourSelection,
+        odds: snap.sportybetOdds,
+        calibrationTable: refreshCalibrationTable,
+      });
+
       const check = evaluateEligibility({
         prediction: pred,
         liveOdds: snap.sportybetOdds,
         availabilityStatus: snap.availabilityStatus,
         oddsSnapshot: snap,
         oddsSnapshotId: snap.id,
+        sourceCalibration,
         requireLiveOdds: true,
         requireUserApproval: false,
         requireFutureKickoff: true,
@@ -1915,9 +2010,12 @@ export async function approveStage4Ticket(
   }
 
   const now = d.now();
-  const [predictions, snapshots] = await Promise.all([
+  const [predictions, snapshots, approveCalTable] = await Promise.all([
     d.getAnalyzedPredictionsByDate(ticket.dateKey),
     d.getLatestOddsSnapshotsByDate(ticket.dateKey),
+    loadCachedSourceCalibrationTable(d.getSettledPredictionsForCalibration, {
+      forceRefresh: Boolean(deps.getSettledPredictionsForCalibration),
+    }).catch(() => new Map<string, SourceCalibrationSegmentStats>()),
   ]);
   const predMap = new Map(predictions.map((p) => [p.id, p]));
 
@@ -1938,6 +2036,15 @@ export async function approveStage4Ticket(
           message: `Snapshot changed or missing for ${leg.fixture} (expected ${leg.oddsSnapshotId}). Rebuild ticket with fresh live odds before approving.`,
         };
       }
+      const sourceCalibration = evaluateSourceCalibratedTierB({
+        sourceIds: pred.sourceIds,
+        sport: pred.sport,
+        competition: pred.competition,
+        market: pred.market,
+        selection: pred.ourSelection,
+        odds: snap.sportybetOdds,
+        calibrationTable: approveCalTable,
+      });
       const check = evaluateEligibility({
         prediction: pred,
         liveOdds: snap.sportybetOdds,
@@ -1945,6 +2052,7 @@ export async function approveStage4Ticket(
         oddsSnapshot: snap,
         oddsSnapshotId: snap.id,
         approvalStatus: 'APPROVED',
+        sourceCalibration,
         requireLiveOdds: true,
         requireUserApproval: false,
         requireFutureKickoff: true,
@@ -2034,9 +2142,12 @@ export async function generateCodeForStage4Ticket(
   }
 
   const now = d.now();
-  const [predictions, boundApprovals] = await Promise.all([
+  const [predictions, boundApprovals, mintCalTable] = await Promise.all([
     d.getAnalyzedPredictionsByDate(ticket.dateKey),
     d.getBoundSelectionApprovalsByDate(ticket.dateKey),
+    loadCachedSourceCalibrationTable(d.getSettledPredictionsForCalibration, {
+      forceRefresh: Boolean(deps.getSettledPredictionsForCalibration),
+    }).catch(() => new Map<string, SourceCalibrationSegmentStats>()),
   ]);
   const predMap = new Map(predictions.map((p) => [p.id, p]));
 
@@ -2145,6 +2256,16 @@ export async function generateCodeForStage4Ticket(
       return { ok: false, ticket: await d.getStage4TicketById(ticket.id), message: msg };
     }
 
+    const mintSourceCal = evaluateSourceCalibratedTierB({
+      sourceIds: pred.sourceIds,
+      sport: pred.sport,
+      competition: pred.competition,
+      market: pred.market,
+      selection: pred.ourSelection,
+      odds: mapped.odds,
+      calibrationTable: mintCalTable,
+    });
+
     const evalCheck = evaluateEligibility({
       prediction: pred,
       liveOdds: mapped.odds,
@@ -2152,6 +2273,7 @@ export async function generateCodeForStage4Ticket(
       oddsSnapshot: freshSnap,
       oddsSnapshotId: freshSnap.id,
       approvalStatus: ticket.approvalStatus ?? 'PENDING',
+      sourceCalibration: mintSourceCal,
       requireLiveOdds: true,
       requireUserApproval,
       requireFutureKickoff: true,
@@ -2230,11 +2352,23 @@ export async function generateCodeForStage4Ticket(
     });
     const shareOdd = codeRes.updatedOddsByKey.get(k) ?? sel.sportybetOdds;
     const pred = predMap.get(sel.predictionId);
+    const postSourceCal = pred
+      ? evaluateSourceCalibratedTierB({
+          sourceIds: pred.sourceIds,
+          sport: pred.sport,
+          competition: pred.competition,
+          market: pred.market,
+          selection: pred.ourSelection,
+          odds: shareOdd,
+          calibrationTable: mintCalTable,
+        })
+      : null;
     const postCheck = evaluateEligibility({
       prediction: pred,
       liveOdds: shareOdd,
       availabilityStatus: 'VERIFIED',
       approvalStatus: ticket.approvalStatus ?? 'PENDING',
+      sourceCalibration: postSourceCal,
       requireLiveOdds: true,
       requireUserApproval,
       requireFutureKickoff: true,

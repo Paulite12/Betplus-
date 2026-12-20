@@ -747,6 +747,59 @@ export async function getPerformanceSummary(): Promise<PerformanceSummary> {
   return computePerformanceSummary(allItems, allRevisionItems);
 }
 
+export type SettledCalibrationRow = Pick<
+  AnalyzedPrediction,
+  'id' | 'dateKey' | 'sourceIds' | 'sport' | 'competition' | 'market' | 'ourSelection' | 'odds' | 'status' | 'settledAt'
+> & { isBackfilled?: boolean };
+
+export async function getSettledPredictionsForCalibration(): Promise<SettledCalibrationRow[]> {
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    rows = (await db
+      .prepare(
+        `SELECT id, date_key, source_ids_json, sport, competition, market, our_selection, odds, status, settled_at,
+                COALESCE(is_backfilled, 0) AS is_backfilled
+         FROM analyzed_predictions
+         WHERE status IN ('WON', 'LOST') AND is_latest_revision = 1`
+      )
+      .all()) as Array<Record<string, unknown>>;
+  } catch {
+    // Backward compatibility before backfill audit migration has run
+    rows = (await db
+      .prepare(
+        `SELECT id, date_key, source_ids_json, sport, competition, market, our_selection, odds, status, settled_at
+         FROM analyzed_predictions
+         WHERE status IN ('WON', 'LOST') AND is_latest_revision = 1`
+      )
+      .all()) as Array<Record<string, unknown>>;
+  }
+
+  return rows.map((r) => {
+    let sourceIds: AnalyzedPrediction['sourceIds'] = [];
+    try {
+      const parsed = JSON.parse(String(r.source_ids_json || '[]'));
+      if (Array.isArray(parsed)) {
+        sourceIds = parsed.map((s) => String(s)).filter(Boolean) as AnalyzedPrediction['sourceIds'];
+      }
+    } catch {
+      sourceIds = [];
+    }
+    return {
+      id: String(r.id),
+      dateKey: String(r.date_key),
+      sourceIds,
+      sport: String(r.sport || ''),
+      competition: String(r.competition || ''),
+      market: String(r.market || ''),
+      ourSelection: String(r.our_selection || ''),
+      odds: r.odds !== null && r.odds !== undefined ? Number(r.odds) : null,
+      status: String(r.status) as AnalyzedPrediction['status'],
+      settledAt: r.settled_at ? String(r.settled_at) : null,
+      isBackfilled: Number(r.is_backfilled ?? 0) === 1,
+    };
+  });
+}
+
 export async function getHistoricalCalibrationAdjustments(): Promise<Map<string, number>> {
   const rows = await db
     .prepare(

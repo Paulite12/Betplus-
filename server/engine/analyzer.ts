@@ -7,7 +7,8 @@ import type {
   SourceAgreementStatus,
 } from '../../src/types/prediction';
 import type { DeduplicatedCandidate } from '../collectors/deduplicator';
-import { ACTIVE_MODEL_VERSION } from '../db';
+import { ACTIVE_MODEL_VERSION, getSettledPredictionsForCalibration } from '../db';
+import { isPostgresConfigured } from '../postgresDb';
 import {
   calculateExpectedValue,
   calculateImpliedProbability,
@@ -24,6 +25,103 @@ import {
   evaluateCandidateQuantitative,
   type QuantModelEvaluation,
 } from './quantModels';
+import {
+  evaluateSourceCalibratedTierB,
+  loadCachedSourceCalibrationTable,
+  type SourceCalibrationSegmentStats,
+} from './sourceCalibration';
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+export interface GeminiStartupHealth {
+  configured: boolean;
+  verified: boolean;
+  model: string;
+  mode: 'GEMINI_ACTIVE' | 'TEMPLATE_FALLBACK';
+  reason: string;
+  checkedAt: string | null;
+}
+
+let geminiStartupHealth: GeminiStartupHealth = {
+  configured: false,
+  verified: false,
+  model: DEFAULT_GEMINI_MODEL,
+  mode: 'TEMPLATE_FALLBACK',
+  reason: 'Not yet verified at startup; using quantitative template fallback.',
+  checkedAt: null,
+};
+
+export function getConfiguredGeminiModel(): string {
+  return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+}
+
+export function getGeminiHealthStatus(): GeminiStartupHealth {
+  return { ...geminiStartupHealth };
+}
+
+/**
+ * Verifies the configured GEMINI_MODEL once at startup via models.get (zero generation quota).
+ * On missing key, invalid/404 model, auth failure, or timeout, switches cleanly to TEMPLATE_FALLBACK.
+ */
+export async function verifyGeminiModelAtStartup(opts?: {
+  model?: string;
+  probeFn?: (model: string) => Promise<void>;
+  hasApiKey?: boolean;
+}): Promise<GeminiStartupHealth> {
+  const model = (opts?.model ?? getConfiguredGeminiModel()).trim();
+  const apiKey = process.env.GEMINI_API_KEY;
+  const configured =
+    opts?.hasApiKey ?? Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey.trim().length >= 10);
+  const checkedAt = new Date().toISOString();
+
+  if (!configured) {
+    geminiStartupHealth = {
+      configured: false,
+      verified: false,
+      model,
+      mode: 'TEMPLATE_FALLBACK',
+      reason: 'GEMINI_API_KEY not configured; using deterministic quantitative template fallback.',
+      checkedAt,
+    };
+    console.warn(`[gemini] ${geminiStartupHealth.reason}`);
+    return getGeminiHealthStatus();
+  }
+
+  try {
+    if (opts?.probeFn) {
+      await opts.probeFn(model);
+    } else {
+      const ai = getGeminiClient();
+      if (!ai) {
+        throw new Error('GEMINI_API_KEY unavailable');
+      }
+      await ai.models.get({ model });
+    }
+    geminiStartupHealth = {
+      configured: true,
+      verified: true,
+      model,
+      mode: 'GEMINI_ACTIVE',
+      reason: `Verified Gemini model "${model}" at startup.`,
+      checkedAt,
+    };
+    console.log(`[gemini] Verified model "${model}" — active for explanation layer.`);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const shortMsg = rawMsg.split('\n')[0].slice(0, 180);
+    geminiStartupHealth = {
+      configured: true,
+      verified: false,
+      model,
+      mode: 'TEMPLATE_FALLBACK',
+      reason: `Model "${model}" unavailable (${shortMsg}); using quantitative template fallback.`,
+      checkedAt,
+    };
+    console.warn(`[gemini] ${geminiStartupHealth.reason}`);
+  }
+
+  return getGeminiHealthStatus();
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -83,7 +181,7 @@ async function runGeminiBatchEvaluation(
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
+      model: getConfiguredGeminiModel(),
       contents: `Independently evaluate each sports prediction on its EXACT original market and selection (${batch.length} candidates).
 Apply strict sport-specific reasoning:
 - Football: goals/xG proxies, attacking & defensive rates, home/away splits, Elo strength gap, competition context, fixture congestion/rotation.
@@ -183,7 +281,11 @@ export interface CandidateDiagnosticMeta {
 export async function analyzeCandidates(
   candidates: DeduplicatedCandidate[],
   dateKey: string,
-  nowDateKey: string
+  nowDateKey: string,
+  options?: {
+    calibrationTable?: Map<string, SourceCalibrationSegmentStats>;
+    forceRefreshCalibration?: boolean;
+  }
 ): Promise<{
   analyzed: AnalyzedPrediction[];
   geminiUsed: boolean;
@@ -198,6 +300,20 @@ export async function analyzeCandidates(
   };
 }> {
   const nowMinutesLagos = getLagosTimeMinutes();
+
+  // Build (or reuse TTL-cached) BetPulse source-calibration table from settled WON/LOST history
+  let calibrationTable: Map<string, SourceCalibrationSegmentStats> =
+    options?.calibrationTable ?? new Map();
+  if (!options?.calibrationTable && isPostgresConfigured()) {
+    try {
+      calibrationTable = await loadCachedSourceCalibrationTable(
+        getSettledPredictionsForCalibration,
+        { forceRefresh: options?.forceRefreshCalibration }
+      );
+    } catch (err) {
+      console.warn('[analyzer] Source calibration cache warning:', err);
+    }
+  }
 
   // Gather genuine external statistical/standings/bookmaker consensus research strictly for candidate pool fixtures
   let researchMap = new Map<string, ExternalFixtureResearch>();
@@ -221,9 +337,15 @@ export async function analyzeCandidates(
     console.warn('[analyzer] External research warning:', err);
   }
 
-  const ai = getGeminiClient();
+  const geminiHealth = getGeminiHealthStatus();
+  const useTemplateFallback = geminiHealth.checkedAt !== null && geminiHealth.mode === 'TEMPLATE_FALLBACK';
+  const ai = useTemplateFallback ? null : getGeminiClient();
   let geminiUsed = false;
-  let geminiError: string | null = ai ? null : 'GEMINI_API_KEY not configured on server; quantitative baseline active.';
+  let geminiError: string | null = ai
+    ? null
+    : useTemplateFallback
+      ? geminiHealth.reason
+      : 'GEMINI_API_KEY not configured on server; quantitative baseline active.';
 
   const activeBatch: Array<{
     candidate: DeduplicatedCandidate;
@@ -457,6 +579,16 @@ export async function analyzeCandidates(
       forceReject,
     });
 
+    const sourceCalibration = evaluateSourceCalibratedTierB({
+      sourceIds: cand.sourceIds,
+      sport: cand.sport,
+      competition: cand.competition,
+      market: chosenMarket,
+      selection: chosenSelection,
+      odds: chosenOdds,
+      calibrationTable,
+    });
+
     const hasEmpiricalStats = !quant.risks.some((r) =>
       /no match-specific team statistics|limited to nba|limited to nhl|not yet validated/i.test(r)
     );
@@ -471,23 +603,46 @@ export async function analyzeCandidates(
       marketConflictDetected: quant.marketConflictDetected,
       hasAnalyticalConflict: Boolean(aiRes?.hasAnalyticalConflict),
       stage4Quant: quant.stage4Quant,
+      sourceCalibration,
     });
 
-    if (decision === 'REJECTED') {
+    const isSourceCalibratedTierB =
+      evidenceClass.calibrationLabel === 'source-calibrated' &&
+      evidenceClass.qualificationTier === 'TIER_B' &&
+      Boolean(sourceCalibration?.eligible) &&
+      !forceReject &&
+      !claimVerification.hasContradiction;
+
+    const effectiveConfidence: ConfidenceLevel = isSourceCalibratedTierB
+      ? 'MODERATE'
+      : confidence;
+    const effectiveDecision: DecisionStatus = isSourceCalibratedTierB
+      ? 'PUBLISHED'
+      : decision;
+    const effectiveEstProb = isSourceCalibratedTierB && sourceCalibration
+      ? sourceCalibration.posteriorMean
+      : estimatedProbability;
+    const effectiveEv = isSourceCalibratedTierB && sourceCalibration
+      ? sourceCalibration.evAtMean
+      : expectedValue;
+
+    if (effectiveDecision === 'REJECTED') {
       sourceAgreement = 'DISAGREE_SOURCES';
     }
 
     let decisionReason: string;
-    const evText = expectedValue !== null ? `, EV ${(expectedValue * 100).toFixed(1)}%` : '';
-    const probPct = `${(estimatedProbability * 100).toFixed(1)}%`;
+    const evText = effectiveEv !== null ? `, EV ${(effectiveEv * 100).toFixed(1)}%` : '';
+    const probPct = `${(effectiveEstProb * 100).toFixed(1)}%`;
     const evStrPct = `${(quant.evidenceStrength * 100).toFixed(0)}%`;
 
-    if (decision === 'SOURCE_ONLY') {
+    if (isSourceCalibratedTierB && sourceCalibration) {
+      decisionReason = `QUALIFIED (source-calibrated Tier B): ${sourceCalibration.reason}`;
+    } else if (effectiveDecision === 'SOURCE_ONLY') {
       decisionReason = !quant.isModelValidated
         ? `SOURCE-ONLY (Model ${quant.validationStatus} — Not Yet Validated): ${cand.sport} (${cand.competition}) ${chosenMarket} uses ${quant.methodology} in shadow calibration mode only and is excluded from published picks and SportyBet Desk until live statistical validation is completed.`
         : `SOURCE-ONLY (Not Model-Qualified): ${cand.sport} / ${chosenMarket} lacks a validated quantitative probability model or verified statistical inputs on BetPulse. Retained as source-site reference only; excluded from published picks and SportyBet Desk.`;
-    } else if (decision === 'PUBLISHED') {
-      decisionReason = `QUALIFIED (${confidence}): ${quant.methodology} estimates ${probPct} with ${evStrPct} empirical evidence (${
+    } else if (effectiveDecision === 'PUBLISHED') {
+      decisionReason = `QUALIFIED (${effectiveConfidence}): ${quant.methodology} estimates ${probPct} with ${evStrPct} empirical evidence (${
         quant.hasCompleteStatisticalData ? 'complete statistical profile' : 'verified multi-signal profile'
       })${evText}. Eligible for SportyBet Desk.`;
     } else {
@@ -577,13 +732,15 @@ export async function analyzeCandidates(
       sourceAttributions: cand.sourceAttributions,
       odds: chosenOdds,
       impliedProbability,
-      estimatedProbability,
-      expectedValue,
+      estimatedProbability: effectiveEstProb,
+      expectedValue: effectiveEv,
       valueClassification,
-      confidence,
-      decision,
+      confidence: effectiveConfidence,
+      decision: effectiveDecision,
       decisionReason,
-      supportingEvidence: quant.signals,
+      supportingEvidence: isSourceCalibratedTierB && sourceCalibration
+        ? [sourceCalibration.reason, ...quant.signals]
+        : quant.signals,
       riskFactors: quant.risks,
       analyticalExplanation,
       mainRiskWarning,
@@ -605,12 +762,56 @@ export async function analyzeCandidates(
       externalSignalsUsed: quant.externalSignalsUsed,
       modelEvaluation: quant.modelEvaluation,
       evidenceLevel: evidenceClass.evidenceLevel,
-      tier: decision === 'PUBLISHED' ? evidenceClass.qualificationTier : 'TIER_C',
+      tier: evidenceClass.qualificationTier,
+      calibrationLabel: isSourceCalibratedTierB ? 'source-calibrated' : evidenceClass.calibrationLabel,
+      sourceCalibration: isSourceCalibratedTierB && sourceCalibration
+        ? {
+            label: 'source-calibrated',
+            segmentKey: sourceCalibration.segmentKey,
+            sourceId: sourceCalibration.sourceId,
+            sampleSize: sourceCalibration.sampleSize,
+            wins: sourceCalibration.wins,
+            losses: sourceCalibration.losses,
+            rawHitRate: sourceCalibration.rawHitRate,
+            priorDeVigProbability: sourceCalibration.priorDeVigProbability,
+            shrinkageK: sourceCalibration.shrinkageK,
+            posteriorMean: sourceCalibration.posteriorMean,
+            ciLow: sourceCalibration.ciLow,
+            ciHigh: sourceCalibration.ciHigh,
+            evAtLowerBound: sourceCalibration.evAtLowerBound,
+            evAtMean: sourceCalibration.evAtMean,
+            parentPoolRate: sourceCalibration.parentPoolRate,
+            parentSampleSize: sourceCalibration.parentSampleSize,
+            multipleComparisonsM: sourceCalibration.multipleComparisonsM,
+            zCritical: sourceCalibration.zCritical,
+            ciLow95: sourceCalibration.ciLow95,
+            ciHigh95: sourceCalibration.ciHigh95,
+            adjustedCiLow: sourceCalibration.adjustedCiLow,
+            evAtLowerBound95: sourceCalibration.evAtLowerBound95,
+            evAtAdjustedLowerBound: sourceCalibration.evAtAdjustedLowerBound,
+            forwardSampleSize: sourceCalibration.forwardSampleSize,
+            forwardHitRate: sourceCalibration.forwardHitRate,
+            demoted: sourceCalibration.demoted,
+            demotionReason: sourceCalibration.demotionReason,
+            splitSamplePassed: sourceCalibration.splitSamplePassed,
+            backfilledCount: sourceCalibration.backfilledCount,
+            settlementConfirmed: sourceCalibration.settlementConfirmed,
+            sportybetMappingAvailable: sourceCalibration.sportybetMappingAvailable,
+          }
+        : undefined,
       claimVerification: claimVerification.summary,
-      pCons: quant.stage4Quant?.pCons ?? null,
-      evCons: quant.stage4Quant?.evCons ?? null,
-      uncertaintyLow: quant.stage4Quant?.uncertaintyLow ?? null,
-      uncertaintyHigh: quant.stage4Quant?.uncertaintyHigh ?? null,
+      pCons: isSourceCalibratedTierB && sourceCalibration
+        ? sourceCalibration.ciLow
+        : quant.stage4Quant?.pCons ?? null,
+      evCons: isSourceCalibratedTierB && sourceCalibration
+        ? sourceCalibration.evAtLowerBound
+        : quant.stage4Quant?.evCons ?? null,
+      uncertaintyLow: isSourceCalibratedTierB && sourceCalibration
+        ? sourceCalibration.ciLow
+        : quant.stage4Quant?.uncertaintyLow ?? null,
+      uncertaintyHigh: isSourceCalibratedTierB && sourceCalibration
+        ? sourceCalibration.ciHigh
+        : quant.stage4Quant?.uncertaintyHigh ?? null,
     });
   }
 

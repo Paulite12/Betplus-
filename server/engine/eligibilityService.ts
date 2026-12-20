@@ -453,12 +453,13 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     : stage4Quant?.modelReliability ??
       Number((0.55 + dataQualityScore * 0.45).toFixed(4));
 
-  const divergenceDelta =
-    stage4Quant?.divergenceDelta ??
-    (evalMeta?.bookmakerImpliedProbability !== null &&
-    evalMeta?.bookmakerImpliedProbability !== undefined
-      ? Number(Math.abs(pRaw - evalMeta.bookmakerImpliedProbability).toFixed(4))
-      : null);
+  const divergenceDelta = useSourceCalibratedTierB
+    ? Number(Math.abs(pCons - pPrior).toFixed(4))
+    : stage4Quant?.divergenceDelta ??
+      (evalMeta?.bookmakerImpliedProbability !== null &&
+      evalMeta?.bookmakerImpliedProbability !== undefined
+        ? Number(Math.abs(pRaw - evalMeta.bookmakerImpliedProbability).toFixed(4))
+        : null);
 
   if (
     divergenceDelta !== null &&

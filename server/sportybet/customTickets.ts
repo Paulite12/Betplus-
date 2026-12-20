@@ -12,10 +12,16 @@ import {
   getActiveStage4TicketsByDate,
   getAnalyzedPredictionsByDate,
   getLatestOddsSnapshotsByDate,
+  getSettledPredictionsForCalibration,
   getSportyBetVerificationsByDate,
   getStage4TicketById,
 } from '../db';
 import { ACTIVE_POLICY_VERSION, evaluateEligibility } from '../engine/eligibilityService';
+import {
+  evaluateSourceCalibratedTierB,
+  loadCachedSourceCalibrationTable,
+  type SourceCalibrationSegmentStats,
+} from '../engine/sourceCalibration';
 import { getLagosDateKey, getLagosTimeMinutes, isFixtureAlreadyStarted } from '../logic/marketMath';
 import { isPostgresConfigured, postgresDb as db } from '../postgresDb';
 import { assertAutomationAllowed } from '../safety/controlPlane';
@@ -468,10 +474,15 @@ export async function getCustomTicketWithSuggestions(
   const nowDateKey = getLagosDateKey(now);
   const nowMin = getLagosTimeMinutes(now);
 
-  const [predictions, snapshots, verifications] = await Promise.all([
+  const [predictions, snapshots, verifications, calibrationTable] = await Promise.all([
     d.getAnalyzedPredictionsByDate(stored.dateKey),
     d.getLatestOddsSnapshotsByDate(stored.dateKey),
     d.getSportyBetVerificationsByDate(stored.dateKey),
+    isPostgresConfigured()
+      ? loadCachedSourceCalibrationTable(getSettledPredictionsForCalibration).catch(
+          () => new Map<string, SourceCalibrationSegmentStats>()
+        )
+      : Promise.resolve(new Map<string, SourceCalibrationSegmentStats>()),
   ]);
   const verifMap = new Map<string, SportyBetVerificationRecord>(
     verifications.map((v) => [v.predictionId, v])
@@ -496,12 +507,23 @@ export async function getCustomTicketWithSuggestions(
     const avail = snap?.availabilityStatus ?? verif?.availabilityStatus ?? null;
     if (!liveOdds || !avail || (avail !== 'VERIFIED' && avail !== 'ODDS_CHANGED')) continue;
 
+    const sourceCalibration = evaluateSourceCalibratedTierB({
+      sourceIds: pred.sourceIds,
+      sport: pred.sport,
+      competition: pred.competition,
+      market: pred.market,
+      selection: pred.ourSelection,
+      odds: liveOdds,
+      calibrationTable,
+    });
+
     const evalRes = evaluateEligibility({
       prediction: pred,
       liveOdds,
       availabilityStatus: avail,
       oddsSnapshot: snap,
       oddsSnapshotId: snap?.id ?? null,
+      sourceCalibration,
       requireLiveOdds: true,
       requireUserApproval: false,
       requireFutureKickoff: true,
@@ -722,12 +744,27 @@ export async function mutateCustomTicket(
         error: 'Replacement leg lacks verified live SportyBet odds.',
       };
     }
+    const swapCalTable = isPostgresConfigured()
+      ? await loadCachedSourceCalibrationTable(getSettledPredictionsForCalibration).catch(
+          () => new Map<string, SourceCalibrationSegmentStats>()
+        )
+      : new Map<string, SourceCalibrationSegmentStats>();
+    const sourceCalibration = evaluateSourceCalibratedTierB({
+      sourceIds: replPred.sourceIds,
+      sport: replPred.sport,
+      competition: replPred.competition,
+      market: replPred.market,
+      selection: replPred.ourSelection,
+      odds: liveOdds,
+      calibrationTable: swapCalTable,
+    });
     const evalRes = evaluateEligibility({
       prediction: replPred,
       liveOdds,
       availabilityStatus: avail,
       oddsSnapshot: snap,
       oddsSnapshotId: snap?.id ?? null,
+      sourceCalibration,
       requireLiveOdds: true,
       requireUserApproval: false,
       requireFutureKickoff: true,

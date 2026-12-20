@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { AnalyzedPrediction, PredictionStatus } from '../../src/types/prediction';
 import { mapApiSportsEventState, parseApiSportsBaseballGames, parseApiSportsRugbyGames, reconcileVerifiedOutcomes, type VerifiedOutcome } from './resultStatus';
 import { canonicalTeamKey } from '../logic/teamIdentity';
@@ -10,6 +11,7 @@ import {
   settlePredictionRecord,
   updateStage4TicketSettlementStatus,
 } from '../db';
+import { isPostgresConfigured, postgresDb as db } from '../postgresDb';
 import {
   getLagosDateKey,
   getLagosTimeMinutes,
@@ -24,6 +26,7 @@ import {
   settleStage4SingleLeg,
   settleStage4TicketsFromPredictionsInMemory,
 } from './settlementEngine';
+import { invalidateSourceCalibrationCache } from './sourceCalibration';
 
 export function getMinimumMatchElapsedMinutes(sport: string): number {
   const s = sport.toLowerCase().trim();
@@ -353,15 +356,28 @@ const ESPN_SCORE_PATHS: Array<{ sport: string; path: string; unit: 'goals' | 'po
   { sport: 'football', path: 'soccer/eng.1', unit: 'goals' },
   { sport: 'football', path: 'soccer/eng.2', unit: 'goals' },
   { sport: 'football', path: 'soccer/esp.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/esp.2', unit: 'goals' },
   { sport: 'football', path: 'soccer/ger.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/ger.2', unit: 'goals' },
   { sport: 'football', path: 'soccer/ita.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/ita.2', unit: 'goals' },
   { sport: 'football', path: 'soccer/fra.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/fra.2', unit: 'goals' },
   { sport: 'football', path: 'soccer/ned.1', unit: 'goals' },
   { sport: 'football', path: 'soccer/por.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/tur.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/sco.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/bel.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/gre.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/aus.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/rsa.1', unit: 'goals' },
+  { sport: 'football', path: 'soccer/ksa.1', unit: 'goals' },
   { sport: 'football', path: 'soccer/uefa.champions', unit: 'goals' },
   { sport: 'football', path: 'soccer/uefa.europa', unit: 'goals' },
+  { sport: 'football', path: 'soccer/uefa.europa.conf', unit: 'goals' },
   { sport: 'basketball', path: 'basketball/nba', unit: 'points' },
   { sport: 'basketball', path: 'basketball/wnba', unit: 'points' },
+  { sport: 'basketball', path: 'basketball/mens-college-basketball', unit: 'points' },
   { sport: 'ice hockey', path: 'hockey/nhl', unit: 'goals' },
   { sport: 'baseball', path: 'baseball/mlb', unit: 'runs' },
 ];
@@ -462,6 +478,257 @@ async function fetchEspnCompletedScoresForDate(
   return map;
 }
 
+export interface LeagueResultsProviderAudit {
+  league: string;
+  sport: string;
+  verifiedFreeSource: boolean;
+  provider: string;
+  termsStatus: 'ALLOWED_WITH_ATTRIBUTION' | 'OPT_IN_UNOFFICIAL_FEED' | 'NO_VERIFIED_FREE_SOURCE';
+  enabledByDefault: boolean;
+  notes: string;
+}
+
+export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
+  {
+    league: 'DEL (Germany)',
+    sport: 'Ice Hockey',
+    verifiedFreeSource: true,
+    provider: 'OpenLigaDB (ODbL 1.0)',
+    termsStatus: 'ALLOWED_WITH_ATTRIBUTION',
+    enabledByDefault: true,
+    notes: 'Free personal & commercial use under ODbL 1.0 with attribution. 193 finished 2026/27 games (42 in Dec 2026) verified live.',
+  },
+  {
+    league: 'DEL2 (Germany)',
+    sport: 'Ice Hockey',
+    verifiedFreeSource: true,
+    provider: 'OpenLigaDB (ODbL 1.0)',
+    termsStatus: 'ALLOWED_WITH_ATTRIBUTION',
+    enabledByDefault: true,
+    notes: 'Free under ODbL 1.0 with attribution. 62 finished 2026/27 games verified live, but community updates lag (0/64 Dec 2026 marked finished).',
+  },
+  {
+    league: 'EuroLeague',
+    sport: 'Basketball',
+    verifiedFreeSource: true,
+    provider: 'api-live.euroleague.net (v2)',
+    termsStatus: 'OPT_IN_UNOFFICIAL_FEED',
+    enabledByDefault: false,
+    notes: 'Verified HTTP 200 JSON (380 games, 40/60 Dec 2026 played), but undocumented internal feed with commercial rights held by Euroleague Ventures SA. Disabled unless EUROLEAGUE_LIVE_FEED_ENABLED=true.',
+  },
+  {
+    league: 'ACB (Liga Endesa)',
+    sport: 'Basketball',
+    verifiedFreeSource: false,
+    provider: 'None free',
+    termsStatus: 'NO_VERIFIED_FREE_SOURCE',
+    enabledByDefault: false,
+    notes: 'No public official JSON API (api2.acb.com 404); ESPN esp.1 returns 400; OpenLigaDB has none; TheSportsDB free key 123 is dev-only and omits ACB.',
+  },
+  {
+    league: 'BBL (easyCredit)',
+    sport: 'Basketball',
+    verifiedFreeSource: false,
+    provider: 'None free',
+    termsStatus: 'NO_VERIFIED_FREE_SOURCE',
+    enabledByDefault: false,
+    notes: 'Official API requires reverse-engineered headers (not allowed/stable); ESPN ger.1 returns 400; OpenLigaDB only has stale 2010-2018 seasons.',
+  },
+  {
+    league: 'CBA (China)',
+    sport: 'Basketball',
+    verifiedFreeSource: false,
+    provider: 'None free',
+    termsStatus: 'NO_VERIFIED_FREE_SOURCE',
+    enabledByDefault: false,
+    notes: 'ESPN chn.1 returns 400; OpenLigaDB has none; BallDontLie & API-Sports require paid plans for ongoing access.',
+  },
+  {
+    league: 'KHL',
+    sport: 'Ice Hockey',
+    verifiedFreeSource: false,
+    provider: 'None free',
+    termsStatus: 'NO_VERIFIED_FREE_SOURCE',
+    enabledByDefault: false,
+    notes: 'khl.ru API returns 403; ESPN khl returns 400; OpenLigaDB has none; TheSportsDB free key 123 omits KHL.',
+  },
+  {
+    league: 'ATP Challenger',
+    sport: 'Tennis',
+    verifiedFreeSource: false,
+    provider: 'None free',
+    termsStatus: 'NO_VERIFIED_FREE_SOURCE',
+    enabledByDefault: false,
+    notes: 'atptour.com returns 403; ESPN atp-challenger returns 400; OpenLigaDB has none; TheSportsDB free tier covers ATP/WTA only.',
+  },
+];
+
+const OPENLIGADB_HOCKEY_SHORTCUTS = ['del', 'del2'] as const;
+
+interface OpenLigaDbMatch {
+  matchID?: number;
+  matchDateTimeUTC?: string;
+  matchDateTime?: string;
+  matchIsFinished?: boolean;
+  team1?: { teamName?: string; shortName?: string };
+  team2?: { teamName?: string; shortName?: string };
+  matchResults?: Array<{
+    pointsTeam1?: number | null;
+    pointsTeam2?: number | null;
+    resultTypeID?: number;
+    resultTypeKind?: string;
+  }>;
+  goals?: Array<{ isOvertime?: boolean }>;
+}
+
+/**
+ * Parses OpenLigaDB hockey match rows into VerifiedOutcome entries keyed by
+ * `ice hockey::<home>::<away>`. Only emits matches with matchIsFinished === true
+ * and an explicit final result (resultTypeID === 2 / After90Minutes).
+ * Data source: OpenLigaDB (www.openligadb.de), licensed under ODbL 1.0.
+ */
+export function parseOpenLigaDbHockeyMatches(
+  matches: OpenLigaDbMatch[],
+  dateKey: string,
+  leagueLabel: string
+): Map<string, VerifiedOutcome> {
+  const map = new Map<string, VerifiedOutcome>();
+  for (const m of matches) {
+    if (!m.matchIsFinished) continue;
+    const rawDate = String(m.matchDateTimeUTC || m.matchDateTime || '');
+    if (dateKey && rawDate && !rawDate.startsWith(dateKey)) continue;
+    const hName = m.team1?.teamName?.trim();
+    const aName = m.team2?.teamName?.trim();
+    if (!hName || !aName) continue;
+
+    const results = Array.isArray(m.matchResults) ? m.matchResults : [];
+    const finalRes =
+      results.find((r) => r.resultTypeID === 2 || r.resultTypeKind === 'After90Minutes') ??
+      results[results.length - 1];
+    if (!finalRes || finalRes.pointsTeam1 == null || finalRes.pointsTeam2 == null) continue;
+    const hScore = Number(finalRes.pointsTeam1);
+    const aScore = Number(finalRes.pointsTeam2);
+    if (!Number.isFinite(hScore) || !Number.isFinite(aScore)) continue;
+
+    const wentToOvertime = Array.isArray(m.goals) && m.goals.some((g) => Boolean(g.isOvertime));
+    const key = `ice hockey::${canonicalTeamKey(hName)}::${canonicalTeamKey(aName)}`;
+    map.set(key, {
+      homeScore: hScore,
+      awayScore: aScore,
+      eventState: 'FINISHED',
+      provider: `OpenLigaDB ${leagueLabel.toUpperCase()} (ODbL 1.0)`,
+      notes: `Verified finished ${leagueLabel.toUpperCase()} score via OpenLigaDB (www.openligadb.de, ODbL 1.0).`,
+      scoreUnit: 'goals',
+      scoreScope: wentToOvertime ? 'FINAL_INCL_OVERTIME' : 'REGULATION',
+      wentToOvertime,
+    });
+  }
+  return map;
+}
+
+const openLigaDbSeasonCache = new Map<string, { fetchedAt: number; rows: OpenLigaDbMatch[] }>();
+const OPENLIGADB_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function resolveHockeySeasonYear(dateKey: string): string {
+  const year = Number(dateKey.slice(0, 4));
+  const month = Number(dateKey.slice(5, 7));
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return '2026';
+  return String(month >= 7 ? year : year - 1);
+}
+
+async function fetchOpenLigaDbHockeyScoresForDate(
+  dateKey: string,
+  sportsInDate: Set<string>
+): Promise<Map<string, VerifiedOutcome>> {
+  const map = new Map<string, VerifiedOutcome>();
+  if (!sportsInDate.has('ice hockey')) return map;
+  const seasonYear = resolveHockeySeasonYear(dateKey);
+
+  await Promise.all(
+    OPENLIGADB_HOCKEY_SHORTCUTS.map(async (shortcut) => {
+      try {
+        const cacheKey = `${shortcut}/${seasonYear}`;
+        const cached = openLigaDbSeasonCache.get(cacheKey);
+        let rows: OpenLigaDbMatch[];
+        if (cached && Date.now() - cached.fetchedAt < OPENLIGADB_CACHE_TTL_MS) {
+          rows = cached.rows;
+        } else {
+          const res = await fetch(`https://api.openligadb.de/getmatchdata/${shortcut}/${seasonYear}`, {
+            headers: { 'User-Agent': 'BetPulseAI/1.0 (ODbL-1.0-attribution)' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) return;
+          const json = (await res.json()) as unknown;
+          rows = Array.isArray(json) ? (json as OpenLigaDbMatch[]) : [];
+          openLigaDbSeasonCache.set(cacheKey, { fetchedAt: Date.now(), rows });
+        }
+        const parsed = parseOpenLigaDbHockeyMatches(rows, dateKey, shortcut);
+        for (const [k, v] of parsed.entries()) {
+          map.set(k, v);
+        }
+      } catch {
+        // ignore transient OpenLigaDB timeout
+      }
+    })
+  );
+
+  return map;
+}
+
+/**
+ * Optional EuroLeague v2 public feed — DISABLED BY DEFAULT because api-live.euroleague.net
+ * is an undocumented internal frontend API whose commercial rights belong to Euroleague Ventures SA.
+ * Set EUROLEAGUE_LIVE_FEED_ENABLED=true only if you explicitly accept those terms for personal research.
+ */
+async function fetchOptionalEuroLeagueScoresForDate(
+  dateKey: string,
+  sportsInDate: Set<string>
+): Promise<Map<string, VerifiedOutcome>> {
+  const map = new Map<string, VerifiedOutcome>();
+  if (process.env.EUROLEAGUE_LIVE_FEED_ENABLED !== 'true' || !sportsInDate.has('basketball')) {
+    return map;
+  }
+  const seasonYear = resolveHockeySeasonYear(dateKey);
+  try {
+    const res = await fetch(
+      `https://api-live.euroleague.net/v2/competitions/E/seasons/E${seasonYear}/games?limit=500`,
+      { signal: AbortSignal.timeout(8000) }
+    );
+    if (!res.ok) return map;
+    const json = (await res.json()) as {
+      data?: Array<{
+        played?: boolean;
+        utcDate?: string;
+        local?: { club?: { name?: string; editorialName?: string }; score?: number; partials?: { extraPeriods?: Record<string, unknown> } };
+        road?: { club?: { name?: string; editorialName?: string }; score?: number };
+      }>;
+    };
+    for (const g of json.data ?? []) {
+      if (!g.played || !g.utcDate?.startsWith(dateKey)) continue;
+      const hName = g.local?.club?.name || g.local?.club?.editorialName;
+      const aName = g.road?.club?.name || g.road?.club?.editorialName;
+      const hScore = g.local?.score;
+      const aScore = g.road?.score;
+      if (!hName || !aName || hScore == null || aScore == null) continue;
+      const hasOt = Boolean(g.local?.partials?.extraPeriods && Object.keys(g.local.partials.extraPeriods).length > 0);
+      const key = `basketball::${canonicalTeamKey(hName)}::${canonicalTeamKey(aName)}`;
+      map.set(key, {
+        homeScore: Number(hScore),
+        awayScore: Number(aScore),
+        eventState: 'FINISHED',
+        provider: 'EuroLeague feed (opt-in)',
+        notes: `Verified EuroLeague score via opt-in feed (${g.utcDate}).`,
+        scoreUnit: 'points',
+        scoreScope: 'FINAL_INCL_OVERTIME',
+        wentToOvertime: hasOt,
+      });
+    }
+  } catch {
+    // ignore transient timeout
+  }
+  return map;
+}
+
 export async function runResultsVerification(targetDateKey?: string): Promise<{
   checked: number;
   settled: number;
@@ -506,20 +773,26 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   const fdScoresByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const apiSportsByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const espnByDate = new Map<string, Map<string, VerifiedOutcome>>();
+  const openLigaByDate = new Map<string, Map<string, VerifiedOutcome>>();
+  const euroLeagueByDate = new Map<string, Map<string, VerifiedOutcome>>();
 
   await Promise.all(
     uniqueDates.map(async (dk) => {
       const sportsForDate = new Set(
         eligible.filter((e) => e.dateKey === dk).map((e) => e.sport.toLowerCase())
       );
-      const [fdMap, asMap, espnMap] = await Promise.all([
+      const [fdMap, asMap, espnMap, olMap, elMap] = await Promise.all([
         sportsForDate.has('football') ? fetchFootballDataScores(dk) : Promise.resolve(new Map()),
         fetchApiSportsScoresForDate(dk, sportsForDate),
         fetchEspnCompletedScoresForDate(dk, sportsForDate),
+        fetchOpenLigaDbHockeyScoresForDate(dk, sportsForDate),
+        fetchOptionalEuroLeagueScoresForDate(dk, sportsForDate),
       ]);
       fdScoresByDate.set(dk, fdMap);
       apiSportsByDate.set(dk, asMap);
       espnByDate.set(dk, espnMap);
+      openLigaByDate.set(dk, olMap);
+      euroLeagueByDate.set(dk, elMap);
     })
   );
 
@@ -533,7 +806,9 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
     const fd = fdScoresByDate.get(pred.dateKey)?.get(teamKey);
     const asOut = apiSportsByDate.get(pred.dateKey)?.get(sportTeamKey);
     const espnOut = espnByDate.get(pred.dateKey)?.get(sportTeamKey);
-    const providerOutcomes = [fd, asOut, espnOut].filter(
+    const olOut = openLigaByDate.get(pred.dateKey)?.get(sportTeamKey);
+    const elOut = euroLeagueByDate.get(pred.dateKey)?.get(sportTeamKey);
+    const providerOutcomes = [fd, asOut, espnOut, olOut, elOut].filter(
       (item): item is VerifiedOutcome => item !== undefined
     );
 
@@ -627,6 +902,7 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   }
 
   if (settled > 0) {
+    invalidateSourceCalibrationCache();
     await maybeRecordCalibrationSnapshot();
   }
 
@@ -712,3 +988,488 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
     stillPending,
   };
 }
+
+export interface BackfillHistoryReport {
+  batchId: string;
+  datesScanned: string[];
+  analyzedChecked: number;
+  analyzedSettled: number;
+  rawChecked: number;
+  rawSettled: number;
+  unconfirmed: number;
+  bySport: Array<{ sport: string; checked: number; settled: number; won: number; lost: number }>;
+}
+
+export interface BackfillBatchSummary {
+  batchId: string;
+  createdAt: string;
+  revertedAt: string | null;
+  totalRows: number;
+  insertedRawCount: number;
+  settledExistingCount: number;
+}
+
+/**
+ * Backfills historical settlement by checking ALL past dates (date_key < todayLagos)
+ * across both unsettled analyzed_predictions (including SOURCE_ONLY/REJECTED) and
+ * unmatched raw_predictions wherever verified free external results exist.
+ * Never fabricates scores or outcomes.
+ */
+export async function backfillHistoricalPredictionsSettlement(options?: {
+  maxDates?: number;
+}): Promise<BackfillHistoryReport> {
+  const batchId = `bf_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  if (!isPostgresConfigured()) {
+    return {
+      batchId,
+      datesScanned: [],
+      analyzedChecked: 0,
+      analyzedSettled: 0,
+      rawChecked: 0,
+      rawSettled: 0,
+      unconfirmed: 0,
+      bySport: [],
+    };
+  }
+
+  const todayKey = getLagosDateKey();
+  const maxDates = Math.max(1, Math.min(60, options?.maxDates ?? 30));
+
+  const [analyzedDateRows, rawDateRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT DISTINCT date_key FROM analyzed_predictions
+         WHERE date_key < ? AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND is_latest_revision = 1
+         ORDER BY date_key DESC LIMIT ?`
+      )
+      .all(todayKey, maxDates) as Promise<Array<{ date_key: string }>>,
+    db
+      .prepare(
+        `SELECT DISTINCT date_key FROM raw_predictions
+         WHERE date_key < ? AND is_duplicate = 0
+         ORDER BY date_key DESC LIMIT ?`
+      )
+      .all(todayKey, maxDates) as Promise<Array<{ date_key: string }>>,
+  ]);
+
+  const dateSet = new Set<string>([
+    ...analyzedDateRows.map((r) => String(r.date_key)),
+    ...rawDateRows.map((r) => String(r.date_key)),
+  ]);
+  const datesScanned = Array.from(dateSet).sort().slice(-maxDates);
+
+  let analyzedChecked = 0;
+  let analyzedSettled = 0;
+  let rawChecked = 0;
+  let rawSettled = 0;
+  let unconfirmed = 0;
+  const sportStats = new Map<string, { sport: string; checked: number; settled: number; won: number; lost: number }>();
+
+  const bump = (sport: string, didSettle: boolean, status?: PredictionStatus) => {
+    const sp = (sport || 'Unknown').trim();
+    const cur = sportStats.get(sp) ?? { sport: sp, checked: 0, settled: 0, won: 0, lost: 0 };
+    cur.checked += 1;
+    if (didSettle) {
+      cur.settled += 1;
+      if (status === 'WON') cur.won += 1;
+      else if (status === 'LOST') cur.lost += 1;
+    }
+    sportStats.set(sp, cur);
+  };
+
+  for (const dk of datesScanned) {
+    const [analyzedRows, rawRows] = await Promise.all([
+      db
+        .prepare(
+          `SELECT id, sport, competition, fixture, home_team, away_team, market, our_selection, odds, status,
+                  actual_score, settled_at, settlement_notes
+           FROM analyzed_predictions
+           WHERE date_key = ? AND is_latest_revision = 1`
+        )
+        .all(dk) as Promise<Array<Record<string, unknown>>>,
+      db
+        .prepare(
+          `SELECT id, source_id, source_name, sport, competition, fixture, home_team, away_team, start_time, market, selection, odds
+           FROM raw_predictions
+           WHERE date_key = ? AND is_duplicate = 0`
+        )
+        .all(dk) as Promise<Array<Record<string, unknown>>>,
+    ]);
+
+    const sportsForDate = new Set<string>();
+    for (const r of analyzedRows) {
+      if (r.status === 'PENDING' || r.status === 'RESULT UNCONFIRMED') {
+        sportsForDate.add(String(r.sport || '').toLowerCase());
+      }
+    }
+    for (const r of rawRows) {
+      sportsForDate.add(String(r.sport || '').toLowerCase());
+    }
+    sportsForDate.delete('');
+    sportsForDate.delete('unknown');
+    if (sportsForDate.size === 0) continue;
+
+    const [fdMap, asMap, espnMap, olMap, elMap] = await Promise.all([
+      sportsForDate.has('football') ? fetchFootballDataScores(dk) : Promise.resolve(new Map<string, VerifiedOutcome>()),
+      fetchApiSportsScoresForDate(dk, sportsForDate),
+      fetchEspnCompletedScoresForDate(dk, sportsForDate),
+      fetchOpenLigaDbHockeyScoresForDate(dk, sportsForDate),
+      fetchOptionalEuroLeagueScoresForDate(dk, sportsForDate),
+    ]);
+
+    if (fdMap.size === 0 && asMap.size === 0 && espnMap.size === 0 && olMap.size === 0 && elMap.size === 0) {
+      continue;
+    }
+
+    const coveredAnalyzedKeys = new Set<string>();
+
+    // 1. Settle all unsettled analyzed_predictions (PUBLISHED, RISKY, SOURCE_ONLY, REJECTED)
+    for (const row of analyzedRows) {
+      const sport = String(row.sport || '');
+      const homeTeam = String(row.home_team || '');
+      const awayTeam = String(row.away_team || '');
+      const market = String(row.market || '');
+      const selection = String(row.our_selection || '');
+      const teamKey = `${canonicalTeamKey(homeTeam)}::${canonicalTeamKey(awayTeam)}`;
+      const sportTeamKey = `${sport.toLowerCase()}::${teamKey}`;
+      coveredAnalyzedKeys.add(`${sportTeamKey}::${market.toLowerCase()}::${selection.toLowerCase()}`);
+
+      const st = String(row.status || 'PENDING');
+      if (st !== 'PENDING' && st !== 'RESULT UNCONFIRMED') continue;
+      if (!homeTeam || !awayTeam || !market || !selection) continue;
+
+      analyzedChecked += 1;
+      const outcomes = [
+        fdMap.get(teamKey),
+        asMap.get(sportTeamKey),
+        espnMap.get(sportTeamKey),
+        olMap.get(sportTeamKey),
+        elMap.get(sportTeamKey),
+      ].filter((x): x is VerifiedOutcome => x !== undefined);
+      const outcome = reconcileVerifiedOutcomes(outcomes);
+      if (!outcome) {
+        unconfirmed += 1;
+        bump(sport, false);
+        continue;
+      }
+
+      const settledLeg = settleStage4SingleLeg({
+        market,
+        selection,
+        homeTeam,
+        awayTeam,
+        sport,
+        odds: row.odds !== null && row.odds !== undefined ? Number(row.odds) : 1,
+        homeScore: outcome.homeScore,
+        awayScore: outcome.awayScore,
+        eventState: outcome.eventState,
+        scoreUnit: outcome.scoreUnit,
+        scoreScope: outcome.scoreScope,
+        wentToOvertime: outcome.wentToOvertime,
+      });
+      const finalStatus: PredictionStatus = mapOutcomeToPredictionStatus(settledLeg.outcome);
+      if (finalStatus === 'RESULT UNCONFIRMED') {
+        unconfirmed += 1;
+        bump(sport, false);
+        continue;
+      }
+
+      const scoreStr =
+        outcome.homeScore !== null && outcome.awayScore !== null
+          ? `${outcome.homeScore}-${outcome.awayScore}`
+          : null;
+      const auditNow = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO backfill_audit_log (
+             batch_id, prediction_id, date_key, sport, action_type,
+             prev_status, prev_actual_score, prev_settled_at, prev_settlement_notes,
+             new_status, new_actual_score, provider, created_at
+           ) VALUES (?, ?, ?, ?, 'SETTLED_EXISTING', ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          batchId,
+          String(row.id),
+          dk,
+          sport,
+          st,
+          row.actual_score ? String(row.actual_score) : null,
+          row.settled_at ? String(row.settled_at) : null,
+          row.settlement_notes ? String(row.settlement_notes) : null,
+          finalStatus,
+          scoreStr,
+          outcome.provider,
+          auditNow
+        );
+      await settlePredictionRecord({
+        id: String(row.id),
+        status: finalStatus,
+        actualScore: scoreStr,
+        settlementNotes: `[BACKFILL ${batchId} ${settledLeg.outcome}] ${settledLeg.notes} (${outcome.provider})`,
+        provider: outcome.provider,
+        dateKey: dk,
+        fixture: String(row.fixture || `${homeTeam} vs ${awayTeam}`),
+      });
+      await db
+        .prepare(`UPDATE analyzed_predictions SET is_backfilled = 1, backfill_batch_id = ? WHERE id = ?`)
+        .run(batchId, String(row.id));
+      analyzedSettled += 1;
+      bump(sport, true, finalStatus);
+    }
+
+    // 2. Settle unmatched raw_predictions where a verified free result exists
+    for (const raw of rawRows) {
+      const sport = String(raw.sport || '');
+      const homeTeam = String(raw.home_team || '');
+      const awayTeam = String(raw.away_team || '');
+      const market = String(raw.market || '');
+      const selection = String(raw.selection || '');
+      if (!sport || sport === 'Unknown' || !homeTeam || !awayTeam || !market || !selection) continue;
+
+      const teamKey = `${canonicalTeamKey(homeTeam)}::${canonicalTeamKey(awayTeam)}`;
+      const sportTeamKey = `${sport.toLowerCase()}::${teamKey}`;
+      const matchKey = `${sportTeamKey}::${market.toLowerCase()}::${selection.toLowerCase()}`;
+      if (coveredAnalyzedKeys.has(matchKey)) continue;
+
+      const outcomes = [
+        fdMap.get(teamKey),
+        asMap.get(sportTeamKey),
+        espnMap.get(sportTeamKey),
+        olMap.get(sportTeamKey),
+        elMap.get(sportTeamKey),
+      ].filter((x): x is VerifiedOutcome => x !== undefined);
+      if (outcomes.length === 0) continue;
+
+      rawChecked += 1;
+      const outcome = reconcileVerifiedOutcomes(outcomes);
+      if (!outcome) {
+        unconfirmed += 1;
+        bump(sport, false);
+        continue;
+      }
+
+      const settledRes = settlePredictionMarket({
+        market,
+        selection,
+        homeTeam,
+        awayTeam,
+        homeScore: outcome.homeScore,
+        awayScore: outcome.awayScore,
+        eventState: outcome.eventState,
+        sport,
+        scoreUnit: outcome.scoreUnit,
+        scoreScope: outcome.scoreScope,
+        wentToOvertime: outcome.wentToOvertime,
+      });
+      if (settledRes.status !== 'WON' && settledRes.status !== 'LOST') {
+        unconfirmed += 1;
+        bump(sport, false);
+        continue;
+      }
+
+      const rawPredId = `raw_bf_${String(raw.id).slice(0, 20)}`;
+      const scoreStr =
+        outcome.homeScore !== null && outcome.awayScore !== null
+          ? `${outcome.homeScore}-${outcome.awayScore}`
+          : null;
+      const nowIso = new Date().toISOString();
+      const rawOdds = raw.odds !== null && raw.odds !== undefined ? Number(raw.odds) : null;
+      const impliedProb = rawOdds && rawOdds > 1 ? Number((1 / rawOdds).toFixed(4)) : null;
+
+      await db
+        .prepare(
+          `INSERT INTO analyzed_predictions (
+             id, date_key, fixture_key, sport, competition, fixture, home_team, away_team,
+             start_time, market, our_selection, source_ids_json, source_names_json,
+             source_attributions_json, odds, implied_probability, estimated_probability,
+             expected_value, value_classification, confidence, decision, decision_reason,
+             supporting_evidence_json, risk_factors_json, analytical_explanation, main_risk_warning,
+             status, actual_score, settled_at, settlement_notes, model_version, created_at,
+             source_agreement, methodology, alternative_markets_json, external_signals_json,
+             evidence_level, tier, revision, is_latest_revision, is_backfilled, backfill_batch_id
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1, ?)
+           ON CONFLICT (id) DO UPDATE SET
+             status = EXCLUDED.status,
+             actual_score = COALESCE(EXCLUDED.actual_score, analyzed_predictions.actual_score),
+             settled_at = COALESCE(analyzed_predictions.settled_at, EXCLUDED.settled_at),
+             settlement_notes = EXCLUDED.settlement_notes,
+             is_backfilled = 1,
+             backfill_batch_id = EXCLUDED.backfill_batch_id`
+        )
+        .run(
+          rawPredId,
+          dk,
+          sportTeamKey,
+          sport,
+          String(raw.competition || ''),
+          String(raw.fixture || `${homeTeam} vs ${awayTeam}`),
+          homeTeam,
+          awayTeam,
+          String(raw.start_time || ''),
+          market,
+          selection,
+          JSON.stringify([String(raw.source_id || '')].filter(Boolean)),
+          JSON.stringify([String(raw.source_name || '')].filter(Boolean)),
+          '[]',
+          rawOdds,
+          impliedProb,
+          0.5,
+          null,
+          'FAIR_VALUE',
+          'SOURCE ONLY',
+          'SOURCE_ONLY',
+          'Historical raw prediction backfilled from verified free score feed for source calibration.',
+          '[]',
+          '[]',
+          'Backfilled raw prediction settled solely from verified external result.',
+          'Source-only historical backfill record (not a BetPulse published recommendation).',
+          settledRes.status,
+          scoreStr,
+          nowIso,
+          `[RAW BACKFILL ${batchId}] ${settledRes.notes} (${outcome.provider})`,
+          'raw_backfill_v1',
+          nowIso,
+          'SINGLE_SOURCE',
+          'Historical Raw Backfill',
+          '[]',
+          '[]',
+          'L0',
+          'TIER_C',
+          batchId
+        );
+
+      await db
+        .prepare(
+          `INSERT INTO backfill_audit_log (
+             batch_id, prediction_id, date_key, sport, action_type,
+             prev_status, prev_actual_score, prev_settled_at, prev_settlement_notes,
+             new_status, new_actual_score, provider, created_at
+           ) VALUES (?, ?, ?, ?, 'INSERTED_RAW_BACKFILL', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`
+        )
+        .run(batchId, rawPredId, dk, sport, settledRes.status, scoreStr, outcome.provider, nowIso);
+
+      coveredAnalyzedKeys.add(matchKey);
+      rawSettled += 1;
+      bump(sport, true, settledRes.status);
+    }
+  }
+
+  if (analyzedSettled > 0 || rawSettled > 0) {
+    invalidateSourceCalibrationCache();
+    await maybeRecordCalibrationSnapshot().catch(() => {});
+  }
+
+  return {
+    batchId,
+    datesScanned,
+    analyzedChecked,
+    analyzedSettled,
+    rawChecked,
+    rawSettled,
+    unconfirmed,
+    bySport: Array.from(sportStats.values()).sort((a, b) => b.settled - a.settled || b.checked - a.checked),
+  };
+}
+
+export async function listBackfillBatches(limit = 20): Promise<BackfillBatchSummary[]> {
+  if (!isPostgresConfigured()) return [];
+  const rows = (await db
+    .prepare(
+      `SELECT batch_id,
+              MIN(created_at) AS created_at,
+              MAX(reverted_at) AS reverted_at,
+              COUNT(*) AS total_rows,
+              SUM(CASE WHEN action_type = 'INSERTED_RAW_BACKFILL' THEN 1 ELSE 0 END) AS inserted_raw_count,
+              SUM(CASE WHEN action_type = 'SETTLED_EXISTING' THEN 1 ELSE 0 END) AS settled_existing_count
+       FROM backfill_audit_log
+       GROUP BY batch_id
+       ORDER BY MIN(created_at) DESC
+       LIMIT ?`
+    )
+    .all(Math.max(1, Math.min(100, limit)))) as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    batchId: String(r.batch_id),
+    createdAt: String(r.created_at),
+    revertedAt: r.reverted_at ? String(r.reverted_at) : null,
+    totalRows: Number(r.total_rows ?? 0),
+    insertedRawCount: Number(r.inserted_raw_count ?? 0),
+    settledExistingCount: Number(r.settled_existing_count ?? 0),
+  }));
+}
+
+export async function revertBackfillBatch(batchId: string): Promise<{
+  batchId: string;
+  deletedRawRows: number;
+  restoredExistingRows: number;
+  skippedReferencedRows: number;
+}> {
+  if (!isPostgresConfigured()) {
+    return { batchId, deletedRawRows: 0, restoredExistingRows: 0, skippedReferencedRows: 0 };
+  }
+  const cleanId = batchId.trim();
+  if (!cleanId) {
+    throw new Error('batchId is required to revert a backfill batch.');
+  }
+  const entries = (await db
+    .prepare(
+      `SELECT * FROM backfill_audit_log
+       WHERE batch_id = ? AND reverted_at IS NULL
+       ORDER BY id DESC`
+    )
+    .all(cleanId)) as Array<Record<string, unknown>>;
+
+  if (entries.length === 0) {
+    return { batchId: cleanId, deletedRawRows: 0, restoredExistingRows: 0, skippedReferencedRows: 0 };
+  }
+
+  let deletedRawRows = 0;
+  let restoredExistingRows = 0;
+  let skippedReferencedRows = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const e of entries) {
+    const predId = String(e.prediction_id);
+    const action = String(e.action_type);
+    if (action === 'INSERTED_RAW_BACKFILL') {
+      const ref = (await db
+        .prepare(`SELECT COUNT(*) AS c FROM betpulse_ticket_legs WHERE prediction_id = ?`)
+        .get(predId)
+        .catch(() => ({ c: 0 }))) as { c?: number } | undefined;
+      if (Number(ref?.c ?? 0) > 0) {
+        skippedReferencedRows += 1;
+        continue;
+      }
+      await db
+        .prepare(`DELETE FROM analyzed_predictions WHERE id = ? AND is_backfilled = 1 AND backfill_batch_id = ?`)
+        .run(predId, cleanId);
+      deletedRawRows += 1;
+    } else if (action === 'SETTLED_EXISTING') {
+      await db
+        .prepare(
+          `UPDATE analyzed_predictions
+           SET status = ?, actual_score = ?, settled_at = ?, settlement_notes = ?,
+               is_backfilled = 0, backfill_batch_id = NULL
+           WHERE id = ? AND backfill_batch_id = ?`
+        )
+        .run(
+          String(e.prev_status || 'PENDING'),
+          e.prev_actual_score !== null && e.prev_actual_score !== undefined ? String(e.prev_actual_score) : null,
+          e.prev_settled_at !== null && e.prev_settled_at !== undefined ? String(e.prev_settled_at) : null,
+          e.prev_settlement_notes !== null && e.prev_settlement_notes !== undefined ? String(e.prev_settlement_notes) : null,
+          predId,
+          cleanId
+        );
+      restoredExistingRows += 1;
+    }
+    await db
+      .prepare(`UPDATE backfill_audit_log SET reverted_at = ? WHERE id = ?`)
+      .run(nowIso, e.id);
+  }
+
+  invalidateSourceCalibrationCache();
+  await maybeRecordCalibrationSnapshot().catch(() => {});
+
+  return { batchId: cleanId, deletedRawRows, restoredExistingRows, skippedReferencedRows };
+}
+

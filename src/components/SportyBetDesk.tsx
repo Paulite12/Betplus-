@@ -1325,6 +1325,50 @@ export function SportyBetDesk({
               ))}
             </ul>
           )}
+          {deskData.deskDiagnostics.blockedReadiness &&
+            deskData.deskDiagnostics.blockedReadiness.length > 0 && (
+              <div
+                data-testid="desk-blocked-readiness"
+                className="mt-3 overflow-x-auto rounded-lg border border-slate-200/80 bg-white/90 dark:border-slate-700/80 dark:bg-slate-900/80"
+              >
+                <div className="border-b border-slate-200/80 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700/80 dark:text-slate-200">
+                  Blocked Sports &amp; Markets — Settled Readiness (min 25 settled for source-calibrated Tier B)
+                </div>
+                <table className="w-full text-left text-[11px]">
+                  <thead className="border-b border-slate-200/70 bg-slate-50/80 text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300">
+                    <tr>
+                      <th className="px-3 py-1.5 font-medium">Sport</th>
+                      <th className="px-3 py-1.5 font-medium">Market</th>
+                      <th className="px-3 py-1.5 font-medium text-right">Today</th>
+                      <th className="px-3 py-1.5 font-medium text-right">Settled</th>
+                      <th className="px-3 py-1.5 font-medium">Missing Piece</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {deskData.deskDiagnostics.blockedReadiness.slice(0, 12).map((row) => (
+                      <tr
+                        key={`${row.sport}::${row.marketFamily}`}
+                        className="text-slate-700 dark:text-slate-300"
+                      >
+                        <td className="px-3 py-1.5 font-medium text-slate-900 dark:text-white">
+                          {row.sport}
+                        </td>
+                        <td className="px-3 py-1.5">{row.marketFamily}</td>
+                        <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                          {row.candidateCount}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                          {row.progressLabel}
+                        </td>
+                        <td className="px-3 py-1.5 text-slate-600 dark:text-slate-400">
+                          {row.missingPieceSummary}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
         </section>
       )}
 

@@ -25,6 +25,10 @@ import {
 } from '../engine/eligibilityService';
 import { rankQualifiedSingles } from '../engine/evidenceClassifier';
 import type { PoissonMarketMatrix, Stage4QuantitativeMetrics } from '../engine/quantModels';
+import {
+  evaluateSourceCalibratedTierB,
+  type SourceCalibrationSegmentStats,
+} from '../engine/sourceCalibration';
 import { resolveSelectionSide } from '../logic/marketMath';
 import { parseClockTime, zonedWallClockToUtcDate } from '../logic/timeWindow';
 import { ACTIVE_MODEL_VERSION } from '../modelVersion';
@@ -183,11 +187,14 @@ export function resolveCandidateQualificationTier(
           ? 'L1'
           : 'L0');
 
-  if (!evalResult.ok || (evalResult.evCons ?? -1) < 0 || prediction.tier === 'TIER_C') {
+  if (!evalResult.ok || (evalResult.evCons ?? -1) < 0) {
     return { qualificationTier: 'TIER_C', evidenceLevel };
   }
   if (evalResult.calibrationLabel === 'source-calibrated') {
     return { qualificationTier: 'TIER_B', evidenceLevel: 'L1' };
+  }
+  if (prediction.tier === 'TIER_C') {
+    return { qualificationTier: 'TIER_C', evidenceLevel };
   }
   if (prediction.tier === 'TIER_A') {
     return { qualificationTier: 'TIER_A', evidenceLevel };
@@ -1137,6 +1144,7 @@ export function buildStage4Tickets(params: {
   dateKey: string;
   candidates: TicketCandidateInput[];
   poissonMatricesByFixture?: Map<string, PoissonMarketMatrix>;
+  calibrationTable?: Map<string, SourceCalibrationSegmentStats>;
   maxSelectionsCap?: number;
   requireUserApproval?: boolean;
   nextVersions?: Partial<Record<`${Stage4RiskProfile}:${Stage4TargetTier}`, number>>;
@@ -1154,6 +1162,7 @@ export function buildStage4Tickets(params: {
     dateKey,
     candidates,
     poissonMatricesByFixture,
+    calibrationTable,
     maxSelectionsCap = 12,
     requireUserApproval = false,
     nextVersions = {},
@@ -1174,6 +1183,18 @@ export function buildStage4Tickets(params: {
     const availabilityStatus: SportyBetAvailabilityStatus =
       item.oddsSnapshot?.availabilityStatus ?? m.availabilityStatus;
 
+    const sourceCalibration = calibrationTable
+      ? evaluateSourceCalibratedTierB({
+          sourceIds: p.sourceIds,
+          sport: p.sport,
+          competition: p.competition,
+          market: p.market,
+          selection: p.ourSelection,
+          odds: Number.isFinite(liveOdds) && liveOdds > 1 ? liveOdds : p.odds,
+          calibrationTable,
+        })
+      : null;
+
     const evalResult = evaluateEligibility({
       prediction: p,
       liveOdds,
@@ -1183,6 +1204,7 @@ export function buildStage4Tickets(params: {
       approvalStatus: item.approvalStatus ?? item.boundApproval?.approvalStatus ?? null,
       boundApproval: item.boundApproval ?? null,
       stage4Quant: item.stage4Quant ?? null,
+      sourceCalibration,
       requireLiveOdds: true,
       requireUserApproval,
       requireFutureKickoff: true,
@@ -1297,11 +1319,13 @@ export function buildStage4Tickets(params: {
     .filter((e) => e.evalResult.ok && e.qualificationTier !== 'TIER_C')
     .map((e) => ({
       ...e.prediction,
+      decision: e.evalResult.calibrationLabel === 'source-calibrated' ? ('PUBLISHED' as const) : e.prediction.decision,
       odds: e.liveOdds,
       pCons: e.pCons,
       evCons: e.evCons,
       evidenceLevel: e.evidenceLevel,
       tier: e.qualificationTier,
+      calibrationLabel: e.evalResult.calibrationLabel ?? e.prediction.calibrationLabel,
     }));
   const rankedSingles = rankQualifiedSingles(eligiblePredictionsForSingles, 30);
 

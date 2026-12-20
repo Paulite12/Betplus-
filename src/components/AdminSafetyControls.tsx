@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
+import type { BlockedSportMarketReadiness } from '../types/prediction';
 import { buildAdminHeaders } from '../utils/adminAuth';
 
 interface AdminSafetyControlsProps {
@@ -68,6 +69,7 @@ export function AdminSafetyControls({
 }: AdminSafetyControlsProps) {
   const [safety, setSafety] = useState<SafetyState | null>(null);
   const [funnel, setFunnel] = useState<FunnelStage[]>([]);
+  const [blockedReadiness, setBlockedReadiness] = useState<BlockedSportMarketReadiness[]>([]);
   const [retries, setRetries] = useState<RetryQueueItem[]>([]);
   const [corrections, setCorrections] = useState<CorrectionItem[]>([]);
   const [probeInfo, setProbeInfo] = useState<{ status?: string; notice?: string; probedAt?: string } | null>(null);
@@ -95,7 +97,9 @@ export function AdminSafetyControls({
       if (fRes.ok) {
         const fj = (await fRes.json()) as {
           stages?: FunnelStage[] | Record<string, unknown>;
+          blockedReadiness?: BlockedSportMarketReadiness[];
         };
+        setBlockedReadiness(Array.isArray(fj.blockedReadiness) ? fj.blockedReadiness : []);
         if (Array.isArray(fj.stages)) {
           setFunnel(fj.stages);
         } else if (fj.stages && typeof fj.stages === 'object') {
@@ -489,6 +493,38 @@ export function AdminSafetyControls({
               ))
             )}
           </div>
+          {blockedReadiness.length > 0 && (
+            <div
+              data-testid="funnel-blocked-readiness"
+              className="border-t border-slate-200 dark:border-slate-800 overflow-x-auto"
+            >
+              <div className="px-5 py-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300 bg-slate-50/70 dark:bg-slate-800/40">
+                Blocked Sports &amp; Markets Readiness (settled / 25 min)
+              </div>
+              <table className="w-full text-left text-[11px]">
+                <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-1.5 font-medium">Sport</th>
+                    <th className="px-4 py-1.5 font-medium">Market</th>
+                    <th className="px-4 py-1.5 font-medium text-right">Today</th>
+                    <th className="px-4 py-1.5 font-medium text-right">Settled</th>
+                    <th className="px-4 py-1.5 font-medium">Missing Piece</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {blockedReadiness.slice(0, 12).map((row) => (
+                    <tr key={`${row.sport}::${row.marketFamily}`}>
+                      <td className="px-4 py-1.5 font-medium text-slate-900 dark:text-white">{row.sport}</td>
+                      <td className="px-4 py-1.5 text-slate-700 dark:text-slate-300">{row.marketFamily}</td>
+                      <td className="px-4 py-1.5 text-right font-mono tabular-nums">{row.candidateCount}</td>
+                      <td className="px-4 py-1.5 text-right font-mono tabular-nums">{row.progressLabel}</td>
+                      <td className="px-4 py-1.5 text-slate-600 dark:text-slate-400">{row.missingPieceSummary}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">

@@ -39,6 +39,7 @@ import {
   getRecentSportyBetRequestLogs,
   getScanDiagnosticsByDate,
   getSetting,
+  getSettledPredictionsForCalibration,
   getSportyBetAllTimeHistory,
   getSportyBetApprovalsByDate,
   getSportyBetPerformance,
@@ -85,6 +86,23 @@ import {
 import { isPostgresConfigured, postgresDb } from './server/postgresDb';
 import { inspectSchemaAndRlsStatus } from './server/migrations/runner';
 import { getFunnelDiagnosticsReport } from './server/engine/funnelDiagnostics';
+import {
+  LEAGUE_RESULTS_PROVIDER_MATRIX,
+  backfillHistoricalPredictionsSettlement,
+  listBackfillBatches,
+  revertBackfillBatch,
+} from './server/engine/resultsTracker';
+import {
+  buildBlockedSportMarketReadiness,
+  evaluateSourceCalibratedTierB,
+  getTopCalibrationSegments,
+  loadCachedSourceCalibrationTable,
+  type SourceCalibrationSegmentStats,
+} from './server/engine/sourceCalibration';
+import {
+  getGeminiHealthStatus,
+  verifyGeminiModelAtStartup,
+} from './server/engine/analyzer';
 import { rankQualifiedSingles } from './server/engine/evidenceClassifier';
 import {
   assertAutomationAllowed,
@@ -404,6 +422,7 @@ async function startServer() {
       commitHash,
       nodeVersion: process.version,
       uptimeSeconds: Math.round(process.uptime()),
+      gemini: getGeminiHealthStatus(),
     });
   });
 
@@ -420,6 +439,176 @@ async function startServer() {
         await initDatabase();
       }
       res.json(await getFunnelDiagnosticsReport(dateKey));
+    })
+  );
+
+  app.get(
+    '/api/diagnostics/calibration-segments',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const dateKey = !rawDate || rawDate === 'today' ? getLagosDateKey() : rawDate;
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid date parameter. Expected YYYY-MM-DD or today.' });
+        return;
+      }
+      if (!isPostgresConfigured()) {
+        res.json({
+          dateKey,
+          databaseConfigured: false,
+          totalSettledRows: 0,
+          backfilledSettledRows: 0,
+          totalSegments: 0,
+          segmentsMeetingMinSample: 0,
+          demotedSegments: 0,
+          topSegments: [],
+          beforeAfterBySport: [],
+          leagueResultsProviders: LEAGUE_RESULTS_PROVIDER_MATRIX,
+        });
+        return;
+      }
+
+      await initDatabase();
+      const [settledRows, predictions, tickets, verifications] = await Promise.all([
+        getSettledPredictionsForCalibration(),
+        getAnalyzedPredictionsByDate(dateKey),
+        getStage4TicketsByDateAll(dateKey),
+        getSportyBetVerificationsByDate(dateKey),
+      ]);
+
+      const calTable = await loadCachedSourceCalibrationTable(
+        async () => settledRows,
+        { forceRefresh: req.query.refresh === '1' }
+      );
+      const topSegments = getTopCalibrationSegments(calTable, { limit: 10 });
+      const allSegmentSummary = getTopCalibrationSegments(calTable, { limit: 50 });
+
+      let segmentsMeetingMinSample = 0;
+      let demotedSegments = 0;
+      for (const s of allSegmentSummary) {
+        if (s.sampleSize >= 25) segmentsMeetingMinSample += 1;
+        if (s.demoted) demotedSegments += 1;
+      }
+
+      const verifByPredId = new Map(verifications.map((v) => [v.predictionId, v]));
+      const activeTickets = tickets.filter((t) => t.isActive);
+      const predIdsInTickets = new Set<string>();
+      const predIdsWithCodes = new Set<string>();
+      for (const t of activeTickets) {
+        const hasCode = Boolean(t.bookingCode && t.bookingCodeStatus === 'VERIFIED');
+        for (const l of t.legs ?? []) {
+          predIdsInTickets.add(l.predictionId);
+          if (hasCode) predIdsWithCodes.add(l.predictionId);
+        }
+      }
+
+      type SportBA = {
+        sport: string;
+        totalAnalyzed: number;
+        before: { qualified: number; deskEligible: number; withCodes: number };
+        after: { qualified: number; deskEligible: number; withCodes: number; tierBAdded: number; tierBDemoted: number };
+      };
+      const bySportMap = new Map<string, SportBA>();
+
+      for (const p of predictions) {
+        const sport = p.sport || 'Unknown';
+        const cur: SportBA = bySportMap.get(sport) ?? {
+          sport,
+          totalAnalyzed: 0,
+          before: { qualified: 0, deskEligible: 0, withCodes: 0 },
+          after: { qualified: 0, deskEligible: 0, withCodes: 0, tierBAdded: 0, tierBDemoted: 0 },
+        };
+        cur.totalAnalyzed += 1;
+
+        const verif = verifByPredId.get(p.id);
+        const liveOdds =
+          verif?.availabilityStatus === 'VERIFIED' && verif.sportybetOdds && verif.sportybetOdds > 1
+            ? verif.sportybetOdds
+            : p.odds;
+
+        const isTierA = p.tier === 'TIER_A' && p.decision === 'PUBLISHED';
+        const isExistingTierB = p.tier === 'TIER_B' && p.calibrationLabel === 'source-calibrated';
+        const sbVerified = verif?.availabilityStatus === 'VERIFIED';
+
+        if (isTierA) {
+          cur.before.qualified += 1;
+          if (sbVerified || predIdsInTickets.has(p.id)) cur.before.deskEligible += 1;
+          if (predIdsWithCodes.has(p.id)) cur.before.withCodes += 1;
+        }
+
+        const est = evaluateSourceCalibratedTierB({
+          sourceIds: p.sourceIds ?? [],
+          sport: p.sport,
+          competition: p.competition,
+          market: p.market,
+          selection: p.ourSelection,
+          odds: liveOdds,
+          calibrationTable: calTable,
+        });
+        if (est?.demoted) cur.after.tierBDemoted += 1;
+
+        const qualifiesAfter = isTierA || isExistingTierB || Boolean(est?.eligible);
+        if (qualifiesAfter) {
+          cur.after.qualified += 1;
+          if (!isTierA) cur.after.tierBAdded += 1;
+          if (sbVerified || predIdsInTickets.has(p.id)) cur.after.deskEligible += 1;
+          if (predIdsWithCodes.has(p.id)) cur.after.withCodes += 1;
+        }
+        bySportMap.set(sport, cur);
+      }
+
+      res.json({
+        dateKey,
+        databaseConfigured: true,
+        totalSettledRows: settledRows.length,
+        backfilledSettledRows: settledRows.filter((r) => Boolean(r.isBackfilled)).length,
+        totalSegments: calTable.size,
+        segmentsMeetingMinSample,
+        demotedSegments,
+        topSegments,
+        beforeAfterBySport: Array.from(bySportMap.values()).sort(
+          (a, b) => b.totalAnalyzed - a.totalAnalyzed
+        ),
+        leagueResultsProviders: LEAGUE_RESULTS_PROVIDER_MATRIX,
+      });
+    })
+  );
+
+  app.get(
+    '/api/admin/backfill-history',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const batches = await listBackfillBatches(30);
+      res.json({ ok: true, batches });
+    })
+  );
+
+  app.post(
+    '/api/admin/backfill-history',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const maxDates =
+        typeof req.body?.maxDates === 'number' && Number.isFinite(req.body.maxDates)
+          ? Math.max(1, Math.min(60, Math.round(req.body.maxDates)))
+          : 30;
+      const report = await backfillHistoricalPredictionsSettlement({ maxDates });
+      res.json({ ok: true, report });
+    })
+  );
+
+  app.post(
+    '/api/admin/backfill-history/revert',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const batchId = typeof req.body?.batchId === 'string' ? req.body.batchId.trim() : '';
+      if (!batchId) {
+        res.status(400).json({ error: 'batchId is required.' });
+        return;
+      }
+      const result = await revertBackfillBatch(batchId);
+      res.json({ ok: true, result });
     })
   );
 
@@ -1083,6 +1272,8 @@ async function startServer() {
         safetyControls,
         latestProbe,
         breakers,
+        analyzedForDate,
+        deskCalibrationTable,
       ] = await Promise.all([
         getActiveSportyBetSlipsByDate(dateKey),
         getSportyBetSlipHistoryByDate(dateKey),
@@ -1095,7 +1286,15 @@ async function startServer() {
         getSafetyControls(),
         getLatestCapabilityProbe(),
         listCircuitBreakers(),
+        getAnalyzedPredictionsByDate(dateKey),
+        loadCachedSourceCalibrationTable(getSettledPredictionsForCalibration).catch(
+          () => new Map<string, SourceCalibrationSegmentStats>()
+        ),
       ]);
+      const blockedReadiness = buildBlockedSportMarketReadiness({
+        predictions: analyzedForDate,
+        calibrationTable: deskCalibrationTable,
+      });
 
       const verifiedList = verifications.filter(
         (v) => v.availabilityStatus === 'VERIFIED' || v.availabilityStatus === 'ODDS_CHANGED'
@@ -1178,6 +1377,7 @@ async function startServer() {
           activeTicketsCount: stage4Tickets.length,
           mintedCodesCount,
           reasons: diagReasons,
+          blockedReadiness,
         },
         summary: {
           totalChecked: verifications.length,
@@ -1324,10 +1524,13 @@ async function startServer() {
             ]
           : [];
 
-      const [predictions, verifications, snapshotMap] = await Promise.all([
+      const [predictions, verifications, snapshotMap, approvalCalTable] = await Promise.all([
         getAnalyzedPredictionsByDate(dateKey),
         getSportyBetVerificationsByDate(dateKey),
         getLatestOddsSnapshotsByDate(dateKey),
+        loadCachedSourceCalibrationTable(getSettledPredictionsForCalibration).catch(
+          () => new Map<string, SourceCalibrationSegmentStats>()
+        ),
       ]);
       const predMap = new Map(predictions.map((p) => [p.id, p]));
       const verifMap = new Map(verifications.map((v) => [v.predictionId, v]));
@@ -1338,6 +1541,7 @@ async function startServer() {
         predMap,
         verifMap,
         snapshotMap,
+        calibrationTable: approvalCalTable,
       });
       if (!validation.ok) {
         res.status(validation.statusCode).json({ error: validation.error });
@@ -2015,6 +2219,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[server] BetPulse AI running on http://0.0.0.0:${PORT}`);
+  });
+
+  // Verify GEMINI_MODEL once at startup; fall back cleanly to deterministic templates if unavailable
+  void verifyGeminiModelAtStartup().catch((err) => {
+    console.warn('[gemini] Startup verification warning:', err);
   });
 
   if (isPostgresConfigured()) {
