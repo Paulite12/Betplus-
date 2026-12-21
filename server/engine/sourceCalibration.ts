@@ -818,10 +818,22 @@ export const CALIBRATION_CACHE_TTL_MS = 5 * 60 * 1000;
 
 let cachedCalibrationTable: Map<string, SourceCalibrationSegmentStats> | null = null;
 let cachedCalibrationAtMs = 0;
+const calibrationInvalidationListeners = new Set<() => void>();
+
+export function registerCalibrationInvalidationListener(fn: () => void): void {
+  calibrationInvalidationListeners.add(fn);
+}
 
 export function invalidateSourceCalibrationCache(): void {
   cachedCalibrationTable = null;
   cachedCalibrationAtMs = 0;
+  for (const fn of calibrationInvalidationListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore listener errors during cache invalidation
+    }
+  }
 }
 
 export async function loadCachedSourceCalibrationTable(

@@ -29,7 +29,7 @@ import {
   saveDailySnapshot,
   saveScanDiagnostics,
   setSetting,
-  syncSportyBetSlipsSettlement,
+  syncActiveTicketsSettlement,
   updateScanLog,
 } from './db';
 import { analyzeCandidates } from './engine/analyzer';
@@ -460,7 +460,7 @@ export async function runDailyAnalysisPipeline(options: {
       return null;
     });
 
-    // Automatically verify SportyBet markets, build legacy + Stage 4 tickets, and auto-mint shareable booking codes
+    // Automatically verify SportyBet markets, build active BetPulse tickets, and auto-mint shareable booking codes
     // without requiring manual approval (never places bets; still gated by kill switch, feature flags, probe & circuit breaker).
     let sportybetSummary = 'skipped — no published predictions';
     const deskGate = await assertAutomationAllowed('AUTO_DESK');
@@ -482,14 +482,14 @@ export async function runDailyAnalysisPipeline(options: {
               : await probeSportyBetCapability();
           if (effectiveProbe.status === 'VERIFIED') {
             const mintRes = await autoMintBookingCodesForStage4Tickets({ dateKey }).catch((err) => {
-              console.warn('[sportybet] post-scan Stage 4 auto-mint warn:', err);
+              console.warn('[sportybet] post-scan auto-mint warn:', err);
               return null;
             });
             sportybetSummary = mintRes
-              ? `desk built (${deskRes.verifiedCount} verified); Stage 4 codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`
-              : `desk built (${deskRes.verifiedCount} verified); Stage 4 auto-mint encountered error`;
+              ? `desk built (${deskRes.verifiedCount} verified); booking codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`
+              : `desk built (${deskRes.verifiedCount} verified); auto-mint encountered error`;
           } else {
-            sportybetSummary = `desk built (${deskRes.verifiedCount} verified); Stage 4 auto-mint deferred (probe ${effectiveProbe.status})`;
+            sportybetSummary = `desk built (${deskRes.verifiedCount} verified); auto-mint deferred (probe ${effectiveProbe.status})`;
           }
         } else {
           sportybetSummary = `desk built (${deskRes.verifiedCount} verified); auto-mint paused (${mintGate.reason ?? 'flag off'})`;
@@ -616,7 +616,7 @@ export async function runScheduledResultsCheck(targetDateKey?: string): Promise<
       errorMessage: null,
     });
     const res = await runResultsVerification(targetDateKey);
-    const slipsSettled = await syncSportyBetSlipsSettlement(targetDateKey);
+    const ticketsSettled = await syncActiveTicketsSettlement(targetDateKey);
     const codeVerif = await verifyAllSportyBetHistoryCodes({
       dateKey: targetDateKey,
       triggerResultsCheck: false,
@@ -627,8 +627,8 @@ export async function runScheduledResultsCheck(targetDateKey?: string): Promise<
     await updateScanLog(logId, {
       status: 'COMPLETE',
       finishedAt: new Date().toISOString(),
-      summary: `Results check complete: ${res.checked} checked, ${res.settled} settled, ${res.unconfirmed} unconfirmed, ${res.stillPending} pending (${slipsSettled} SportyBet slip(s) updated${codeVerif ? `; codes ${codeVerif.totals.won} WON / ${codeVerif.totals.lost} LOST / ${codeVerif.totals.pending} PENDING` : ''}).`,
-      details: { ...res, slipsSettled, codeVerification: codeVerif },
+      summary: `Results check complete: ${res.checked} checked, ${res.settled} settled, ${res.unconfirmed} unconfirmed, ${res.stillPending} pending (${ticketsSettled} ticket(s) updated${codeVerif ? `; codes ${codeVerif.totals.won} WON / ${codeVerif.totals.lost} LOST / ${codeVerif.totals.pending} PENDING` : ''}).`,
+      details: { ...res, ticketsSettled, codeVerification: codeVerif },
       errorMessage: null,
     });
     return res;
@@ -789,7 +789,7 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
             return null;
           });
           if (mintRes) {
-            finalSummary = `${res.message} | Stage 4 codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`;
+            finalSummary = `${res.message} | Booking codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused`;
           }
         }
       }

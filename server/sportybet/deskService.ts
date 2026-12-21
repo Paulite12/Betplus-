@@ -17,6 +17,7 @@ import type {
   Stage4Ticket,
 } from '../../src/types/prediction';
 import {
+  batchSetSportyBetApprovals,
   batchUpsertBoundSelectionApprovals,
   getActiveSportyBetSlipsByDate,
   getActiveStage4TicketsByDate,
@@ -24,7 +25,6 @@ import {
   getBoundSelectionApprovalsByDate,
   getCandidateEvaluationsByDate,
   getLatestOddsSnapshotsByDate,
-  getNextSlipVersionMap,
   getNextStage4TicketVersionMap,
   getSetting,
   getSettledPredictionsForCalibration,
@@ -37,12 +37,11 @@ import {
   insertSportyBetRequestLog,
   saveCandidateEvaluations,
   saveOddsSnapshots,
-  saveSportyBetSlipsVersioned,
   saveSportyBetVerifications,
   saveStage4TicketsVersioned,
   setSetting,
   setStage4TicketApproval,
-  syncSportyBetSlipsSettlement,
+  syncActiveTicketsSettlement,
   updateSportyBetSlipFields,
   updateStage4TicketBookingFields,
 } from '../db';
@@ -75,7 +74,6 @@ import {
   type CapabilityProbeRecord,
 } from './capabilityProbe';
 import {
-  buildAllFiveSlips,
   calculateAccumulatorProbability,
   mapPredictionToSportyBetMarket,
   revalidateSlipAtLiveOdds,
@@ -298,7 +296,7 @@ export async function buildDailySportyBetDesk(params: {
       ok: false,
       dateKey,
       sportybetReachable: true,
-      slips: await getActiveSportyBetSlipsByDate(dateKey),
+      slips: [],
       verifiedCount: 0,
       unavailableCount: 0,
       message: deskGate.reason || 'Automated SportyBet desk is paused by safety controls.',
@@ -380,239 +378,32 @@ export async function buildDailySportyBetDesk(params: {
   });
   await saveCandidateEvaluations(evalRecords);
 
-  // Auto-admit all selections passing live Stage 4 eligibility (respecting any explicit REJECTED overrides)
-  const explicitRejectedIds = new Set<string>(
-    Array.from(approvals.values())
-      .filter((a) => a.approvalStatus === 'REJECTED')
-      .map((a) => a.predictionId)
-  );
-  const autoAdmittedIds = new Set<string>(
-    verification.matchedCandidates
-      .filter(
-        (m) =>
-          !explicitRejectedIds.has(m.prediction.id) &&
-          validateSportyBetSlipSelection({
-            prediction: m.prediction,
-            liveOdds: m.sportybetOdds,
-            availabilityStatus: m.availabilityStatus,
-            oddsSnapshot: snapByPred.get(m.prediction.id) ?? null,
-            sourceCalibration: evaluateSourceCalibratedTierB({
-              sourceIds: m.prediction.sourceIds,
-              sport: m.prediction.sport,
-              competition: m.prediction.competition,
-              market: m.prediction.market,
-              selection: m.prediction.ourSelection,
-              odds: m.sportybetOdds ?? m.prediction.odds,
-              calibrationTable,
-            }),
-            requireLiveOdds: true,
-            requireUserApproval: false,
-            requireFutureKickoff: true,
-            now,
-          }).ok
-      )
-      .map((m) => m.prediction.id)
-  );
-
   const maxSelectionsCap = await getSportyBetMaxSelectionsCap();
-  const nextVersions = await getNextSlipVersionMap(dateKey);
-  const builtSlips = buildAllFiveSlips({
-    dateKey,
-    matchedCandidates: verification.matchedCandidates,
-    maxSelectionsCap,
-    nextVersions,
-    onlyCategory: params.onlyCategory,
-    approvedPredictionIds: autoAdmittedIds,
-  });
-
-  // Refresh live SportyBet odds & re-check full eligibility + value + market mapping immediately prior to booking-code generation
-  const selectedEventIds = Array.from(
-    new Set(builtSlips.flatMap((s) => s.selections.map((sel) => sel.sportybetEventId)))
-  );
-  const predMap = new Map<string, AnalyzedPrediction>(predictions.map((p) => [p.id, p]));
-  const freshDetails = new Map<string, Awaited<ReturnType<typeof fetchSportyBetEventDetail>>>();
-  for (let i = 0; i < selectedEventIds.length; i += 8) {
-    const slice = selectedEventIds.slice(i, i + 8);
-    const fetched = await Promise.all(slice.map((id) => fetchSportyBetEventDetail(id, onLog)));
-    slice.forEach((id, idx) => freshDetails.set(id, fetched[idx]));
-  }
-
-  for (const slip of builtSlips) {
-    if (slip.selections.length === 0) continue;
-    const keptSelections: typeof slip.selections = [];
-    const droppedReasons: string[] = [];
-
-    for (const sel of slip.selections) {
-      const ev = freshDetails.get(sel.sportybetEventId);
-      const pred = predMap.get(sel.predictionId);
-      if (!ev || !pred) {
-        droppedReasons.push(`${sel.fixture} (Live SportyBet verification or prediction missing)`);
-        continue;
-      }
-
-      const remapped = mapPredictionToSportyBetMarket(pred, ev);
-      const approvalStatus = approvals.get(pred.id)?.approvalStatus ?? 'PENDING';
-      const validation = validateSportyBetSlipSelection({
-        prediction: pred,
-        liveOdds: remapped.odds,
-        availabilityStatus: remapped.status,
-        approvalStatus,
-        boundApproval: boundApprovals.get(pred.id) ?? null,
-        requireLiveOdds: true,
-        requireUserApproval: false,
-        requireFutureKickoff: true,
-        now,
-      });
-
-      if (!validation.ok || !remapped.odds || !remapped.marketId || !remapped.outcomeId) {
-        const reasonText =
-          remapped.status !== 'VERIFIED' && remapped.status !== 'ODDS_CHANGED'
-            ? remapped.notes
-            : validation.reason;
-        droppedReasons.push(`${sel.fixture} (${reasonText})`);
-        continue;
-      }
-
-      const remappedSpecifier = remapped.specifier ?? '';
-      const existingSpecifier = sel.sportybetSpecifier ?? '';
-      if (
-        remapped.marketId !== sel.sportybetMarketId ||
-        remapped.outcomeId !== sel.sportybetOutcomeId ||
-        remappedSpecifier !== existingSpecifier
-      ) {
-        droppedReasons.push(
-          `${sel.fixture} (SportyBet market/outcome identity changed from ${sel.sportybetMarketId}:${existingSpecifier}:${sel.sportybetOutcomeId} to ${remapped.marketId}:${remappedSpecifier}:${remapped.outcomeId})`
-        );
-        continue;
-      }
-
-      if (remapped.odds !== sel.sportybetOdds) {
-        sel.sportybetOdds = remapped.odds;
-        sel.oddsDeltaPercent =
-          sel.sourceOdds && sel.sourceOdds > 1
-            ? Number((((remapped.odds - sel.sourceOdds) / sel.sourceOdds) * 100).toFixed(1))
-            : null;
-      }
-      sel.confidence = validation.tier;
-      keptSelections.push(sel);
-    }
-
-    slip.selections = keptSelections;
-    if (keptSelections.length > 0) {
-      slip.combinedOdds = Number(
-        keptSelections.reduce((acc, s) => acc * s.sportybetOdds, 1).toFixed(2)
-      );
-      const prob = calculateAccumulatorProbability(
-        keptSelections.map((s) => ({
-          estimatedProbability: s.estimatedProbability,
-          fixtureKey: predMap.get(s.predictionId)?.fixtureKey,
-          competition: s.competition,
-          sport: s.sport,
-        }))
-      );
-      slip.estimatedProbability = prob.probability;
-      slip.isCorrelated = prob.isCorrelated;
-      slip.correlationNotes = prob.correlationNotes;
-      if (droppedReasons.length > 0) {
-        slip.status = 'PARTIAL';
-        slip.riskSummary = `${slip.riskSummary} Excluded on pre-mint live re-check: ${droppedReasons.join('; ')}.`;
-      }
-    } else {
-      slip.combinedOdds = 0;
-      slip.estimatedProbability = 0;
-      slip.status = 'UNAVAILABLE';
-      slip.bookingCodeStatus = 'UNAVAILABLE';
-      slip.bookingCodeError = `All legs failed live pre-mint re-check: ${droppedReasons.join('; ')}.`;
-    }
-  }
-
-  // Generate genuine SportyBet Nigeria booking codes for every built slip with selections
-  await Promise.all(
-    builtSlips.map(async (slip) => {
-      if (slip.selections.length === 0) {
-        if (!verification.sportybetReachable) {
-          slip.status = 'UNAVAILABLE';
-          slip.bookingCodeStatus = 'PENDING';
-          slip.bookingCodeError =
-            'SportyBet Nigeria feed unreachable; predictions preserved and verification pending.';
-        }
-        return;
-      }
-
-      const codeRes = await generateAndVerifySportyBetBookingCode(slip.selections, onLog);
-      slip.bookingCode = codeRes.shareCode;
-      slip.shareUrl = codeRes.shareUrl;
-      slip.bookingCodeStatus = codeRes.status;
-      slip.bookingCodeVerifiedAt = codeRes.ok ? new Date().toISOString() : null;
-      slip.bookingCodeError = codeRes.error;
-
-      // Sync exact verified SportyBet odds returned during code verification & verify EV still holds
-      if (codeRes.updatedOddsByKey.size > 0) {
-        let postMintFailedReason: string | null = null;
-        for (const sel of slip.selections) {
-          const k = makeSportyBetSelectionKey({
-            eventId: sel.sportybetEventId,
-            marketId: sel.sportybetMarketId,
-            specifier: sel.sportybetSpecifier,
-            outcomeId: sel.sportybetOutcomeId,
-          });
-          const liveOdd = codeRes.updatedOddsByKey.get(k);
-          if (liveOdd && liveOdd > 1) {
-            sel.sportybetOdds = liveOdd;
-            const pred = predMap.get(sel.predictionId);
-            const postCheck = validateSportyBetSlipSelection({
-              prediction: pred,
-              liveOdds: liveOdd,
-              availabilityStatus: 'VERIFIED',
-              approvalStatus: approvals.get(sel.predictionId)?.approvalStatus ?? 'PENDING',
-              requireLiveOdds: true,
-              requireUserApproval: false,
-              requireFutureKickoff: true,
-            });
-            if (!postCheck.ok) {
-              postMintFailedReason = `${sel.fixture}: ${postCheck.reason}`;
-            }
-          }
-        }
-        slip.combinedOdds = Number(
-          slip.selections.reduce((acc, s) => acc * s.sportybetOdds, 1).toFixed(2)
-        );
-        if (postMintFailedReason) {
-          slip.bookingCode = null;
-          slip.shareUrl = null;
-          slip.bookingCodeStatus = 'FAILED';
-          slip.bookingCodeVerifiedAt = null;
-          slip.bookingCodeError = `Rejected after share-price re-check: ${postMintFailedReason}`;
-          slip.status = 'PARTIAL';
-        }
-      }
-      if (codeRes.verifiedCombinedOdds && codeRes.verifiedCombinedOdds > 1 && slip.bookingCodeStatus !== 'FAILED') {
-        slip.combinedOdds = codeRes.verifiedCombinedOdds;
-      }
-    })
-  );
-
-  await saveSportyBetSlipsVersioned(builtSlips);
-  await syncSportyBetSlipsSettlement(dateKey);
-  await buildStage4TicketsForDate({
+  const buildRes = await buildStage4TicketsForDate({
     dateKey,
     maxSelectionsCap,
     requireUserApproval: false,
     refreshFromSportyBet: false,
-  }).catch((err) => console.warn('[sportybet] Stage 4 ticket sync warn:', err));
+  }).catch((err) => {
+    console.warn('[sportybet] ticket build warn:', err);
+    return null;
+  });
+
+  await syncActiveTicketsSettlement(dateKey);
   await verifyAllSportyBetHistoryCodes({ dateKey, triggerResultsCheck: false }).catch((err) =>
     console.warn('[sportybet] post-build history code verification warn:', err)
   );
 
+  const builtTicketCount = buildRes?.tickets.length ?? 0;
   return {
     ok: true,
     dateKey,
     sportybetReachable: verification.sportybetReachable,
-    slips: await getActiveSportyBetSlipsByDate(dateKey),
+    slips: [],
     verifiedCount: verification.matchedCandidates.length,
     unavailableCount: verification.unavailableRecords.length,
     message: verification.sportybetReachable
-      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria and built ${builtSlips.length} approved slip(s).`
+      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria and built ${builtTicketCount} active ticket(s).`
       : 'SportyBet Nigeria could not be reached; predictions preserved and verification marked pending.',
   };
 }
@@ -628,8 +419,9 @@ export interface DeskServiceDeps {
   generateAndVerifySportyBetBookingCode: typeof generateAndVerifySportyBetBookingCode;
   verifySportyBetBookingCode: typeof verifySportyBetBookingCode;
   updateSportyBetSlipFields: typeof updateSportyBetSlipFields;
+  updateStage4TicketBookingFields: typeof updateStage4TicketBookingFields;
   insertSportyBetRequestLog: typeof insertSportyBetRequestLog;
-  syncSportyBetSlipsSettlement: typeof syncSportyBetSlipsSettlement;
+  syncActiveTicketsSettlement: typeof syncActiveTicketsSettlement;
   runResultsVerification: typeof runResultsVerification;
   now: () => Date;
 }
@@ -645,8 +437,9 @@ const DEFAULT_DESK_DEPS: DeskServiceDeps = {
   generateAndVerifySportyBetBookingCode,
   verifySportyBetBookingCode,
   updateSportyBetSlipFields,
+  updateStage4TicketBookingFields,
   insertSportyBetRequestLog,
-  syncSportyBetSlipsSettlement,
+  syncActiveTicketsSettlement,
   runResultsVerification,
   now: () => new Date(),
 };
@@ -674,7 +467,7 @@ export async function verifyAllSportyBetHistoryCodes(
     );
   }
 
-  const settledUpdated = await d.syncSportyBetSlipsSettlement(options.dateKey);
+  const settledUpdated = await d.syncActiveTicketsSettlement(options.dateKey);
   const slips = await d.getSportyBetHistorySlipsForVerification({ dateKey: options.dateKey });
 
   const nowDate = d.now();
@@ -721,9 +514,9 @@ export async function verifyAllSportyBetHistoryCodes(
 
     if (isSettledOutcome || hasStartedOrSettledLeg) {
       postKickoffOrSettledCount++;
-      await d.updateSportyBetSlipFields({
+      await d.updateStage4TicketBookingFields({
         id: slip.id,
-        lastVerifiedAt: nowIso,
+        lastRefreshedAt: nowIso,
       });
       continue;
     }
@@ -748,7 +541,7 @@ export async function verifyAllSportyBetHistoryCodes(
 
     if (check.valid) {
       preKickoffVerifiedCount++;
-      await d.updateSportyBetSlipFields({
+      await d.updateStage4TicketBookingFields({
         id: slip.id,
         bookingCode: check.shareCode,
         shareUrl: check.shareUrl,
@@ -756,25 +549,25 @@ export async function verifyAllSportyBetHistoryCodes(
         bookingCodeStatus: 'VERIFIED',
         bookingCodeVerifiedAt: nowIso,
         bookingCodeError: null,
-        lastVerifiedAt: nowIso,
+        lastRefreshedAt: nowIso,
       });
     } else {
       preKickoffMismatchCount++;
       const hadVerifiedSlip =
         slip.bookingCodeStatus === 'VERIFIED' && Boolean(slip.bookingCode);
       if (hadVerifiedSlip) {
-        // Preserve already-verified slip snapshot while surfacing the verification discrepancy
-        await d.updateSportyBetSlipFields({
+        // Preserve already-verified ticket snapshot while surfacing the verification discrepancy
+        await d.updateStage4TicketBookingFields({
           id: slip.id,
           bookingCodeError: check.message,
-          lastVerifiedAt: nowIso,
+          lastRefreshedAt: nowIso,
         });
       } else {
-        await d.updateSportyBetSlipFields({
+        await d.updateStage4TicketBookingFields({
           id: slip.id,
           bookingCodeStatus: 'FAILED',
           bookingCodeError: check.message,
-          lastVerifiedAt: nowIso,
+          lastRefreshedAt: nowIso,
         });
       }
     }
@@ -1392,6 +1185,7 @@ export interface Stage4DeskDeps {
   getActiveStage4TicketsByDate: typeof getActiveStage4TicketsByDate;
   getStage4TicketById: typeof getStage4TicketById;
   setStage4TicketApproval: typeof setStage4TicketApproval;
+  batchSetSportyBetApprovals: typeof batchSetSportyBetApprovals;
   batchUpsertBoundSelectionApprovals: typeof batchUpsertBoundSelectionApprovals;
   updateStage4TicketBookingFields: typeof updateStage4TicketBookingFields;
   verifyPredictionsOnSportyBet: typeof verifyPredictionsOnSportyBet;
@@ -1418,6 +1212,7 @@ const DEFAULT_STAGE4_DEPS: Stage4DeskDeps = {
   getActiveStage4TicketsByDate,
   getStage4TicketById,
   setStage4TicketApproval,
+  batchSetSportyBetApprovals,
   batchUpsertBoundSelectionApprovals,
   updateStage4TicketBookingFields,
   verifyPredictionsOnSportyBet,
@@ -1598,7 +1393,7 @@ export async function buildStage4TicketsForDate(
       candidateEvaluations: [],
       retainedCount: 0,
       rejectedCount: 0,
-      message: deskGate.reason || 'Automated Stage 4 ticket desk is disabled by safety controls.',
+      message: deskGate.reason || 'Automated BetPulse ticket desk is disabled by safety controls.',
     };
   }
 
@@ -1717,7 +1512,7 @@ export async function buildStage4TicketsForDate(
     candidateEvaluations: built.candidateEvaluations,
     retainedCount: built.retainedCount,
     rejectedCount: built.rejectedCount,
-    message: `Built ${built.tickets.length} Stage 4 multi-sport ticket(s) & ${built.rankedSingles.length} ranked single(s) from ${built.retainedCount} RETAINED selection(s) (${built.rejectedCount} excluded).`,
+    message: `Built ${built.tickets.length} multi-sport ticket(s) & ${built.rankedSingles.length} ranked single(s) from ${built.retainedCount} RETAINED selection(s) (${built.rejectedCount} excluded).`,
   };
 }
 
@@ -1973,7 +1768,7 @@ export async function refreshStage4TicketsWithDriftDetection(
     disqualifiedCount,
     rebuiltTickets,
     tickets: latestTickets,
-    message: `Refreshed ${dueTickets.length} Stage 4 ticket(s): ${driftedCount} drifted, ${disqualifiedCount} disqualified, ${rebuiltTickets.length} rebuilt.`,
+    message: `Refreshed ${dueTickets.length} ticket(s): ${driftedCount} drifted, ${disqualifiedCount} disqualified, ${rebuiltTickets.length} rebuilt.`,
   };
 }
 
@@ -1992,7 +1787,7 @@ export async function approveStage4Ticket(
   const d: Stage4DeskDeps = { ...DEFAULT_STAGE4_DEPS, ...deps };
   const ticket = await d.getStage4TicketById(params.ticketId);
   if (!ticket) {
-    return { ok: false, ticket: null, message: 'Stage 4 ticket not found.' };
+    return { ok: false, ticket: null, message: 'Ticket not found.' };
   }
   if (ticket.policyVersion !== ACTIVE_POLICY_VERSION) {
     return {
@@ -2005,7 +1800,7 @@ export async function approveStage4Ticket(
     return {
       ok: false,
       ticket,
-      message: 'Cannot approve an empty Stage 4 ticket.',
+      message: 'Cannot approve an empty ticket.',
     };
   }
 
@@ -2063,7 +1858,7 @@ export async function approveStage4Ticket(
         return {
           ok: false,
           ticket,
-          message: `Leg ${leg.fixture} failed Stage 4 approval check: ${check.reason}`,
+          message: `Leg ${leg.fixture} failed approval check: ${check.reason}`,
         };
       }
       boundItems.push({
@@ -2073,12 +1868,22 @@ export async function approveStage4Ticket(
         oddsSnapshotId: snap.id,
         policyVersion: ACTIVE_POLICY_VERSION,
         approvalStatus: 'APPROVED',
-        note: params.note ?? `Approved via Stage 4 ticket ${ticket.id}`,
+        note: params.note ?? `Approved via ticket ${ticket.id}`,
         updatedAt: now.toISOString(),
       });
     }
 
-    await d.batchUpsertBoundSelectionApprovals(boundItems);
+    await Promise.all([
+      d.batchUpsertBoundSelectionApprovals(boundItems),
+      d.batchSetSportyBetApprovals({
+        dateKey: ticket.dateKey,
+        items: boundItems.map((b) => ({
+          predictionId: b.predictionId,
+          approvalStatus: 'APPROVED',
+          note: b.note ?? undefined,
+        })),
+      }),
+    ]);
   }
 
   const snapshotBundleHash = buildTicketSnapshotBundleHash(ticket.legs);
@@ -2094,7 +1899,7 @@ export async function approveStage4Ticket(
   return {
     ok: true,
     ticket: updated,
-    message: `Stage 4 ticket ${ticket.id} marked ${params.approvalStatus} (snapshot hash ${snapshotBundleHash}).`,
+    message: `Ticket ${ticket.id} marked ${params.approvalStatus} (snapshot hash ${snapshotBundleHash}).`,
   };
 }
 
@@ -2110,7 +1915,7 @@ export async function generateCodeForStage4Ticket(
   const requireUserApproval = params.requireUserApproval ?? true;
   const ticket = await d.getStage4TicketById(params.ticketId);
   if (!ticket) {
-    return { ok: false, ticket: null, message: 'Stage 4 ticket not found.' };
+    return { ok: false, ticket: null, message: 'Ticket not found.' };
   }
   if (ticket.legs.length === 0) {
     return { ok: false, ticket, message: 'Cannot generate booking code for empty ticket.' };
@@ -2408,7 +2213,7 @@ export async function generateCodeForStage4Ticket(
   return {
     ok: true,
     ticket: updated,
-    message: `Generated and bidirectionally verified Stage 4 booking code ${codeRes.shareCode} at ${verifiedOdds.toFixed(2)}x.`,
+    message: `Generated and bidirectionally verified booking code ${codeRes.shareCode} at ${verifiedOdds.toFixed(2)}x.`,
   };
 }
 

@@ -40,20 +40,72 @@ import {
 } from './logic/marketMath';
 import { computePerformanceSummary } from './logic/performanceAnalytics';
 import {
-  SPORTYBET_CATEGORY_META,
   normalizeCodeOutcomeStatus,
   settleSlipFromPredictions,
 } from './sportybet/slipBuilder';
+import {
+  ACTIVE_TICKET_SQL_FILTER,
+  computeActiveTicketPerformance,
+  computeActiveTicketSettlement,
+  mapActiveTicketToHistorySlip,
+  sortHistorySlipsNewestFirst,
+} from './sportybet/ticketHistory';
 import { isFinalPredictionStatus } from './engine/resultStatus';
 import { buildScanDiagnostics } from './engine/scanDiagnostics';
 import { ensureDurableJobsSchema } from './jobs/jobQueue';
 import { runAllMigrationsWithLock } from './migrations/runner';
 import { ensureStage4SchemaAndMigrate } from './migrations/stage4BetBuilder';
 
+import { registerCalibrationInvalidationListener } from './engine/sourceCalibration';
 import { isPostgresConfigured, postgresDb as db } from './postgresDb';
 import { ACTIVE_MODEL_VERSION } from './modelVersion';
 export { ACTIVE_MODEL_VERSION };
 export { ACTIVE_POLICY_VERSION } from './migrations/stage4BetBuilder';
+
+// Explicit column projections avoid SELECT * egress on wide JSON columns
+const ANALYZED_COLUMNS = `id, date_key, fixture_key, sport, competition, fixture, home_team, away_team, start_time, market, our_selection, source_ids_json, source_names_json, source_attributions_json, odds, implied_probability, estimated_probability, expected_value, value_classification, confidence, decision, decision_reason, supporting_evidence_json, risk_factors_json, analytical_explanation, main_risk_warning, status, actual_score, settled_at, settlement_notes, model_version, created_at, source_agreement, methodology, alternative_markets_json, external_signals_json, model_evaluation_json, revision, is_latest_revision, evidence_level, tier, claim_verification_json, p_cons, ev_cons, uncertainty_low, uncertainty_high, kickoff_utc`;
+
+const ANALYZED_PERF_COLUMNS = `id, date_key, sport, competition, market, source_names_json, odds, implied_probability, estimated_probability, expected_value, value_classification, confidence, decision, status, model_version, source_agreement, revision, is_latest_revision`;
+
+const RAW_COLUMNS = `id, date_key, source_id, source_name, section_url, section_name, sport, competition, fixture, home_team, away_team, start_time, market, selection, odds, source_confidence, source_win_prob, extra_context_json, collected_at, is_duplicate, duplicate_of_id`;
+
+const RAW_LIGHT_COLUMNS = `id, date_key, source_id, source_name, section_url, section_name, sport, competition, fixture, home_team, away_team, start_time, market, selection, odds, source_confidence, source_win_prob, collected_at, is_duplicate, duplicate_of_id`;
+
+const PERFORMANCE_CACHE_TTL_MS = 60 * 1000;
+const SPORTYBET_PERF_CACHE_TTL_MS = 60 * 1000;
+const CALIBRATION_ROWS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+let performanceCache: { data: PerformanceSummary; expiresAt: number } | null = null;
+let sportyBetPerfCache: { data: SportyBetCategoryPerformanceRow[]; expiresAt: number } | null = null;
+let calibrationRowsCache: { data: SettledCalibrationRow[]; expiresAt: number } | null = null;
+
+export function invalidatePerformanceCache(): void {
+  performanceCache = null;
+}
+
+export function invalidateSportyBetPerformanceCache(): void {
+  sportyBetPerfCache = null;
+}
+
+export function invalidateSettledCalibrationRowsCache(): void {
+  calibrationRowsCache = null;
+}
+
+registerCalibrationInvalidationListener(invalidateSettledCalibrationRowsCache);
+
+function clampPagination(
+  options?: { limit?: number; offset?: number },
+  maxLimit: number = 1000
+): { limit: number | null; offset: number } {
+  const offset =
+    typeof options?.offset === 'number' && Number.isFinite(options.offset)
+      ? Math.max(0, Math.floor(options.offset))
+      : 0;
+  if (typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0) {
+    return { limit: Math.min(maxLimit, Math.floor(options.limit)), offset };
+  }
+  return { limit: null, offset };
+}
 
 let dbInitPromise: Promise<void> | null = null;
 
@@ -450,6 +502,7 @@ export async function saveDailySnapshot(params: {
     ).run(counts.pub ?? 0, counts.risky ?? 0, counts.rej ?? 0, report.dateKey);
 
   });
+  invalidatePerformanceCache();
   await checkpointWal();
 }
 
@@ -601,21 +654,49 @@ function mapAnalyzedRow(r: Record<string, unknown>): AnalyzedPrediction {
   };
 }
 
-export async function getAnalyzedPredictionsByDate(dateKey: string): Promise<AnalyzedPrediction[]> {
-  const rows = await db
-    .prepare(
-      `SELECT * FROM analyzed_predictions WHERE date_key = ? AND is_latest_revision = 1 ORDER BY
-       CASE decision WHEN 'PUBLISHED' THEN 1 WHEN 'RISKY' THEN 2 WHEN 'SOURCE_ONLY' THEN 3 ELSE 4 END,
-       estimated_probability DESC, start_time ASC`
-    )
-    .all(dateKey) as Array<Record<string, unknown>>;
+export async function getAnalyzedPredictionsByDate(
+  dateKey: string,
+  options?: { limit?: number; offset?: number }
+): Promise<AnalyzedPrediction[]> {
+  const { limit, offset } = clampPagination(options, 1000);
+  const baseSql = `SELECT ${ANALYZED_COLUMNS} FROM analyzed_predictions WHERE date_key = ? AND is_latest_revision = 1 ORDER BY
+     CASE decision WHEN 'PUBLISHED' THEN 1 WHEN 'RISKY' THEN 2 WHEN 'SOURCE_ONLY' THEN 3 ELSE 4 END,
+     estimated_probability DESC, start_time ASC`;
+  const rows = (
+    limit !== null
+      ? await db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(dateKey, limit, offset)
+      : await db.prepare(baseSql).all(dateKey)
+  ) as Array<Record<string, unknown>>;
   return rows.map(mapAnalyzedRow);
 }
 
-export async function getRawPredictionsByDate(dateKey: string): Promise<RawPrediction[]> {
-  const rows = await db
-    .prepare('SELECT * FROM raw_predictions WHERE date_key = ? ORDER BY source_id, sport, start_time')
-    .all(dateKey) as Array<Record<string, unknown>>;
+export async function getRawCountsBySource(dateKey: string): Promise<Record<string, number>> {
+  const rows = (await db
+    .prepare(
+      `SELECT source_id, COUNT(*) AS cnt FROM raw_predictions WHERE date_key = ? GROUP BY source_id`
+    )
+    .all(dateKey)) as Array<{ source_id?: string; cnt?: number | string }>;
+  const counts: Record<string, number> = {};
+  for (const r of rows) {
+    if (r.source_id) {
+      counts[String(r.source_id)] = Number(r.cnt ?? 0);
+    }
+  }
+  return counts;
+}
+
+export async function getRawPredictionsByDate(
+  dateKey: string,
+  options?: { limit?: number; offset?: number; includeExtraContext?: boolean }
+): Promise<RawPrediction[]> {
+  const { limit, offset } = clampPagination(options, 2000);
+  const cols = options?.includeExtraContext === false ? RAW_LIGHT_COLUMNS : RAW_COLUMNS;
+  const baseSql = `SELECT ${cols} FROM raw_predictions WHERE date_key = ? ORDER BY source_id, sport, start_time`;
+  const rows = (
+    limit !== null
+      ? await db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(dateKey, limit, offset)
+      : await db.prepare(baseSql).all(dateKey)
+  ) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     dateKey: String(r.date_key),
@@ -635,7 +716,10 @@ export async function getRawPredictionsByDate(dateKey: string): Promise<RawPredi
     sourceConfidence: r.source_confidence ? String(r.source_confidence) : null,
     sourceWinProb:
       r.source_win_prob !== null && r.source_win_prob !== undefined ? Number(r.source_win_prob) : null,
-    extraContext: JSON.parse(String(r.extra_context_json || '{}')),
+    extraContext:
+      options?.includeExtraContext === false
+        ? {}
+        : JSON.parse(String(r.extra_context_json || '{}')),
     collectedAt: String(r.collected_at),
     isDuplicate: Number(r.is_duplicate) === 1,
     duplicateOfId: r.duplicate_of_id ? String(r.duplicate_of_id) : null,
@@ -700,6 +784,8 @@ export async function settlePredictionRecord(params: {
     params.actualScore,
     params.settlementNotes
   );
+  invalidatePerformanceCache();
+  invalidateSettledCalibrationRowsCache();
 }
 
 export async function getRecentResultLogs(limit: number = 50): Promise<ResultVerificationLog[]> {
@@ -732,19 +818,37 @@ export async function getModelVersions(): Promise<ModelVersionInfo[]> {
   }));
 }
 
-export async function getPerformanceSummary(): Promise<PerformanceSummary> {
-  const allRows = await db
-    .prepare(`SELECT * FROM analyzed_predictions WHERE is_latest_revision = 1 ORDER BY date_key DESC`)
-    .all() as Array<Record<string, unknown>>;
-  const allItems = allRows.map(mapAnalyzedRow);
+export async function getPerformanceSummary(options?: {
+  forceRefresh?: boolean;
+}): Promise<PerformanceSummary> {
+  if (!options?.forceRefresh && performanceCache && Date.now() < performanceCache.expiresAt) {
+    return performanceCache.data;
+  }
 
-  // Evaluate model versions across all revisions (preserving historical originals!)
-  const allRevisionRows = await db
-    .prepare(`SELECT * FROM analyzed_predictions WHERE decision = 'PUBLISHED' ORDER BY date_key DESC`)
-    .all() as Array<Record<string, unknown>>;
+  // Single source of truth: exclude pre-current model versions from active performance reports.
+  // Use lean column projection without heavy narrative/evidence JSON blobs.
+  const [allRows, allRevisionRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT ${ANALYZED_PERF_COLUMNS} FROM analyzed_predictions
+         WHERE is_latest_revision = 1 AND model_version = ?
+         ORDER BY date_key DESC`
+      )
+      .all(ACTIVE_MODEL_VERSION) as Promise<Array<Record<string, unknown>>>,
+    db
+      .prepare(
+        `SELECT ${ANALYZED_PERF_COLUMNS} FROM analyzed_predictions
+         WHERE decision = 'PUBLISHED' AND model_version = ?
+         ORDER BY date_key DESC`
+      )
+      .all(ACTIVE_MODEL_VERSION) as Promise<Array<Record<string, unknown>>>,
+  ]);
+  const allItems = allRows.map(mapAnalyzedRow);
   const allRevisionItems = allRevisionRows.map(mapAnalyzedRow);
 
-  return computePerformanceSummary(allItems, allRevisionItems);
+  const summary = computePerformanceSummary(allItems, allRevisionItems);
+  performanceCache = { data: summary, expiresAt: Date.now() + PERFORMANCE_CACHE_TTL_MS };
+  return summary;
 }
 
 export type SettledCalibrationRow = Pick<
@@ -752,7 +856,17 @@ export type SettledCalibrationRow = Pick<
   'id' | 'dateKey' | 'sourceIds' | 'sport' | 'competition' | 'market' | 'ourSelection' | 'odds' | 'status' | 'settledAt'
 > & { isBackfilled?: boolean };
 
-export async function getSettledPredictionsForCalibration(): Promise<SettledCalibrationRow[]> {
+export async function getSettledPredictionsForCalibration(options?: {
+  forceRefresh?: boolean;
+}): Promise<SettledCalibrationRow[]> {
+  if (
+    !options?.forceRefresh &&
+    calibrationRowsCache &&
+    Date.now() < calibrationRowsCache.expiresAt
+  ) {
+    return calibrationRowsCache.data;
+  }
+
   let rows: Array<Record<string, unknown>> = [];
   try {
     rows = (await db
@@ -774,7 +888,7 @@ export async function getSettledPredictionsForCalibration(): Promise<SettledCali
       .all()) as Array<Record<string, unknown>>;
   }
 
-  return rows.map((r) => {
+  const mapped = rows.map((r) => {
     let sourceIds: AnalyzedPrediction['sourceIds'] = [];
     try {
       const parsed = JSON.parse(String(r.source_ids_json || '[]'));
@@ -798,6 +912,8 @@ export async function getSettledPredictionsForCalibration(): Promise<SettledCali
       isBackfilled: Number(r.is_backfilled ?? 0) === 1,
     };
   });
+  calibrationRowsCache = { data: mapped, expiresAt: Date.now() + CALIBRATION_ROWS_CACHE_TTL_MS };
+  return mapped;
 }
 
 export async function getHistoricalCalibrationAdjustments(): Promise<Map<string, number>> {
@@ -1325,45 +1441,133 @@ export async function syncSportyBetSlipsSettlement(targetDateKey?: string): Prom
   return updated;
 }
 
-export async function getSportyBetHistorySlipsForVerification(options?: {
-  dateKey?: string;
-}): Promise<SportyBetSlip[]> {
-  const rows = (
-    options?.dateKey
+async function loadPredictionsMapForDates(
+  dates: string[]
+): Promise<Map<string, AnalyzedPrediction>> {
+  const predMap = new Map<string, AnalyzedPrediction>();
+  for (const d of dates) {
+    const allRevisionRows = (await db
+      .prepare('SELECT * FROM analyzed_predictions WHERE date_key = ? ORDER BY revision ASC')
+      .all(d)) as Array<Record<string, unknown>>;
+    for (const row of allRevisionRows) {
+      const p = mapAnalyzedRow(row);
+      predMap.set(p.id, p);
+    }
+  }
+  return predMap;
+}
+
+export async function syncActiveTicketsSettlement(targetDateKey?: string): Promise<number> {
+  if (!isPostgresConfigured()) return 0;
+  await ensureStage4SchemaAndMigrate();
+  const ticketRows = (
+    targetDateKey
       ? await db
           .prepare(
-            `SELECT * FROM sportybet_slips
-             WHERE date_key = ?
-               AND (is_active = 1 OR (booking_code IS NOT NULL AND booking_code != ''))
-             ORDER BY date_key DESC, is_active DESC, version DESC, created_at DESC`
+            `SELECT * FROM betpulse_tickets
+             WHERE date_key = ? AND ${ACTIVE_TICKET_SQL_FILTER}`
           )
-          .all(options.dateKey)
+          .all(targetDateKey)
       : await db
           .prepare(
-            `SELECT * FROM sportybet_slips
-             WHERE is_active = 1 OR (booking_code IS NOT NULL AND booking_code != '')
-             ORDER BY date_key DESC, is_active DESC, version DESC, created_at DESC`
+            `SELECT * FROM betpulse_tickets
+             WHERE ${ACTIVE_TICKET_SQL_FILTER}
+               AND (is_active = 1 OR (booking_code IS NOT NULL AND booking_code != ''))
+               AND settlement_status NOT IN ('WON', 'LOST')`
           )
           .all()
   ) as Array<Record<string, unknown>>;
 
-  return rows
-    .map(mapSlipRow)
-    .filter((s) => s.selections.length > 0)
-    .map((s) => ({
-      ...s,
-      settlementStatus: normalizeCodeOutcomeStatus(s.settlementStatus),
-    }));
+  if (ticketRows.length === 0) return 0;
+  const tickets = await hydrateStage4Tickets(ticketRows);
+  const dates = Array.from(new Set(tickets.map((t) => t.dateKey)));
+  const predMap = await loadPredictionsMapForDates(dates);
+
+  const now = new Date().toISOString();
+  let updated = 0;
+  const updateStmt = db.prepare(
+    'UPDATE betpulse_tickets SET settlement_status = ?, updated_at = ? WHERE id = ?'
+  );
+
+  for (const ticket of tickets) {
+    if (ticket.legs.length === 0) continue;
+    const res = computeActiveTicketSettlement(ticket, predMap);
+    if (res.settlementStatus !== ticket.settlementStatus) {
+      await updateStmt.run(res.settlementStatus, now, ticket.id);
+      updated++;
+    }
+  }
+  if (updated > 0) {
+    invalidateSportyBetPerformanceCache();
+  }
+  return updated;
 }
 
-export async function getSportyBetAllTimeHistory(): Promise<SportyBetHistoryResponse> {
-  const slips = (await getSportyBetHistorySlipsForVerification()).sort((a, b) => {
-    if (b.dateKey !== a.dateKey) return b.dateKey.localeCompare(a.dateKey);
-    const catDiff = (CATEGORY_ORDER[a.category] ?? 9) - (CATEGORY_ORDER[b.category] ?? 9);
-    if (catDiff !== 0) return catDiff;
-    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-    return b.version - a.version;
-  });
+export async function getSportyBetHistorySlipsForVerification(options?: {
+  dateKey?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<SportyBetSlip[]> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  const { limit, offset } = clampPagination(options, 200);
+  const whereClause = options?.dateKey
+    ? `WHERE date_key = ? AND is_active = 1 AND ${ACTIVE_TICKET_SQL_FILTER} AND booking_code IS NOT NULL AND booking_code != ''`
+    : `WHERE is_active = 1 AND ${ACTIVE_TICKET_SQL_FILTER} AND booking_code IS NOT NULL AND booking_code != ''`;
+  const orderClause = `ORDER BY date_key DESC, version DESC, created_at DESC`;
+  const sql = `SELECT * FROM betpulse_tickets ${whereClause} ${orderClause}${limit !== null ? ' LIMIT ? OFFSET ?' : ''}`;
+  const params: unknown[] = [];
+  if (options?.dateKey) params.push(options.dateKey);
+  if (limit !== null) {
+    params.push(limit, offset);
+  }
+  const rows = (await db.prepare(sql).all(...params)) as Array<Record<string, unknown>>;
+
+  if (rows.length === 0) return [];
+  const tickets = (await hydrateStage4Tickets(rows)).filter((t) => t.legs.length > 0);
+  const dates = Array.from(new Set(tickets.map((t) => t.dateKey)));
+  const predMap = await loadPredictionsMapForDates(dates);
+
+  return tickets.map((t) => mapActiveTicketToHistorySlip(t, predMap));
+}
+
+export async function getSportyBetAllTimeHistory(options?: {
+  limit?: number;
+  offset?: number;
+}): Promise<SportyBetHistoryResponse> {
+  const { limit, offset } = clampPagination(options, 200);
+  const slips = sortHistorySlipsNewestFirst(
+    await getSportyBetHistorySlipsForVerification({ limit: limit ?? undefined, offset })
+  );
+
+  if (limit !== null && isPostgresConfigured()) {
+    const agg = (await db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN settlement_status = 'WON' THEN 1 ELSE 0 END) AS won,
+           SUM(CASE WHEN settlement_status = 'LOST' THEN 1 ELSE 0 END) AS lost,
+           SUM(CASE WHEN settlement_status = 'PENDING' THEN 1 ELSE 0 END) AS pending
+         FROM betpulse_tickets
+         WHERE is_active = 1
+           AND ${ACTIVE_TICKET_SQL_FILTER}
+           AND booking_code IS NOT NULL AND booking_code != ''`
+      )
+      .get()) as { total?: number; won?: number; lost?: number; pending?: number } | undefined;
+
+    return {
+      slips,
+      totals: {
+        totalTickets: Number(agg?.total ?? slips.length),
+        won: Number(agg?.won ?? 0),
+        lost: Number(agg?.lost ?? 0),
+        voided: 0,
+        partiallySettled: 0,
+        pending: Number(agg?.pending ?? 0),
+        unconfirmed: 0,
+      },
+    };
+  }
 
   const won = slips.filter((s) => s.settlementStatus === 'WON').length;
   const lost = slips.filter((s) => s.settlementStatus === 'LOST').length;
@@ -1383,70 +1587,27 @@ export async function getSportyBetAllTimeHistory(): Promise<SportyBetHistoryResp
   };
 }
 
-export async function getSportyBetPerformance(): Promise<SportyBetCategoryPerformanceRow[]> {
-  const rows = await db
-    .prepare('SELECT * FROM sportybet_slips WHERE is_active = 1 ORDER BY date_key DESC')
-    .all() as Array<Record<string, unknown>>;
-  const slips = rows.map((r) => {
-    const s = mapSlipRow(r);
-    return {
-      ...s,
-      settlementStatus: normalizeCodeOutcomeStatus(s.settlementStatus),
-    };
-  });
-
-  const categories: SlipCategory[] = [
-    'BEST_SELECTIONS',
-    'TWO_ODDS',
-    'THREE_TO_SEVEN_ODDS',
-    'TEN_ODDS',
-    'MAXIMUM_ODDS',
-  ];
-
-  return categories.map((cat) => {
-    const list = slips.filter((s) => s.category === cat && s.selections.length > 0);
-    const won = list.filter((s) => s.settlementStatus === 'WON').length;
-    const lost = list.filter((s) => s.settlementStatus === 'LOST').length;
-    const pending = list.filter((s) => s.settlementStatus === 'PENDING').length;
-    const settledNonVoid = won + lost;
-    const winRate = settledNonVoid > 0 ? Number(((won / settledNonVoid) * 100).toFixed(1)) : null;
-
-    const avgCombinedOdds = list.length
-      ? Number((list.reduce((a, b) => a + b.combinedOdds, 0) / list.length).toFixed(2))
-      : null;
-    const avgEstProbability = list.length
-      ? Number(((list.reduce((a, b) => a + b.estimatedProbability, 0) / list.length) * 100).toFixed(2))
-      : null;
-
-    const settledWithOdds = list.filter((s) => {
-      const oddsUsed = s.effectiveSettledOdds ?? s.combinedOdds;
-      return (s.settlementStatus === 'WON' || s.settlementStatus === 'LOST') && oddsUsed > 1;
-    });
-    let roiPercent: number | null = null;
-    if (settledWithOdds.length > 0) {
-      const profit = settledWithOdds.reduce((acc, s) => {
-        const oddsUsed = s.effectiveSettledOdds ?? s.combinedOdds;
-        return acc + (s.settlementStatus === 'WON' ? oddsUsed - 1 : -1);
-      }, 0);
-      roiPercent = Number(((profit / settledWithOdds.length) * 100).toFixed(1));
-    }
-
-    return {
-      category: cat,
-      categoryLabel: SPORTYBET_CATEGORY_META[cat].label,
-      totalSlips: list.length,
-      won,
-      lost,
-      voided: 0,
-      pending,
-      partiallySettled: 0,
-      unconfirmed: 0,
-      winRate,
-      avgCombinedOdds,
-      avgEstProbability,
-      roiPercent,
-    };
-  });
+export async function getSportyBetPerformance(options?: {
+  forceRefresh?: boolean;
+}): Promise<SportyBetCategoryPerformanceRow[]> {
+  if (!isPostgresConfigured()) return [];
+  if (!options?.forceRefresh && sportyBetPerfCache && Date.now() < sportyBetPerfCache.expiresAt) {
+    return sportyBetPerfCache.data;
+  }
+  await ensureStage4SchemaAndMigrate();
+  const rows = (await db
+    .prepare(
+      `SELECT * FROM betpulse_tickets
+       WHERE is_active = 1 AND ${ACTIVE_TICKET_SQL_FILTER}
+       ORDER BY date_key DESC`
+    )
+    .all()) as Array<Record<string, unknown>>;
+  const result =
+    rows.length === 0
+      ? computeActiveTicketPerformance([])
+      : computeActiveTicketPerformance(await hydrateStage4Tickets(rows));
+  sportyBetPerfCache = { data: result, expiresAt: Date.now() + SPORTYBET_PERF_CACHE_TTL_MS };
+  return result;
 }
 
 export async function saveScanDiagnostics(diagnostics: ScanDiagnosticsReport): Promise<void> {
@@ -2087,7 +2248,7 @@ export async function getActiveStage4TicketsByDate(dateKey: string): Promise<Sta
   const rows = (await db
     .prepare(
       `SELECT * FROM betpulse_tickets
-       WHERE date_key = ? AND is_active = 1
+       WHERE date_key = ? AND is_active = 1 AND ${ACTIVE_TICKET_SQL_FILTER}
        ORDER BY risk_profile, target_tier`
     )
     .all(dateKey)) as Array<Record<string, unknown>>;
@@ -2135,6 +2296,7 @@ export async function setStage4TicketApproval(params: {
       params.note ?? null,
       now
     );
+  invalidateSportyBetPerformanceCache();
 }
 
 export async function updateStage4TicketBookingFields(params: {
@@ -2198,6 +2360,7 @@ export async function updateStage4TicketBookingFields(params: {
       now,
       params.id
     );
+  invalidateSportyBetPerformanceCache();
 }
 
 export async function getStage4TicketsByDateAll(dateKey: string): Promise<Stage4Ticket[]> {

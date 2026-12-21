@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { AnalyzedPrediction, PredictionStatus } from '../../src/types/prediction';
+import type { AnalyzedPrediction, BackfillPreviewReport, PredictionStatus } from '../../src/types/prediction';
 import { mapApiSportsEventState, parseApiSportsBaseballGames, parseApiSportsRugbyGames, reconcileVerifiedOutcomes, type VerifiedOutcome } from './resultStatus';
 import { canonicalTeamKey } from '../logic/teamIdentity';
 import {
@@ -26,7 +26,7 @@ import {
   settleStage4SingleLeg,
   settleStage4TicketsFromPredictionsInMemory,
 } from './settlementEngine';
-import { invalidateSourceCalibrationCache } from './sourceCalibration';
+import { hasFreeSettlementProvider, invalidateSourceCalibrationCache } from './sourceCalibration';
 
 export function getMinimumMatchElapsedMinutes(sport: string): number {
   const s = sport.toLowerCase().trim();
@@ -483,12 +483,34 @@ export interface LeagueResultsProviderAudit {
   sport: string;
   verifiedFreeSource: boolean;
   provider: string;
-  termsStatus: 'ALLOWED_WITH_ATTRIBUTION' | 'OPT_IN_UNOFFICIAL_FEED' | 'NO_VERIFIED_FREE_SOURCE';
+  termsStatus:
+    | 'ALLOWED_WITH_ATTRIBUTION'
+    | 'NON_COMMERCIAL_OPEN_DATA'
+    | 'OPT_IN_UNOFFICIAL_FEED'
+    | 'NO_VERIFIED_FREE_SOURCE';
   enabledByDefault: boolean;
   notes: string;
 }
 
 export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
+  {
+    league: 'ATP',
+    sport: 'Tennis',
+    verifiedFreeSource: true,
+    provider: 'Kadantte/tennis_atp (CC BY-NC-SA 4.0) + ESPN Rankings',
+    termsStatus: 'NON_COMMERCIAL_OPEN_DATA',
+    enabledByDefault: false,
+    notes: '7,192 historical matches verified (2024-01 to 2026-05) + live top-150 ESPN rankings. Non-commercial research license; no free historical closing-odds archive (tennis-data.co.uk 404).',
+  },
+  {
+    league: 'WTA',
+    sport: 'Tennis',
+    verifiedFreeSource: true,
+    provider: 'Aneeshers/tennis-sackmann-archive (CC BY-NC-SA 4.0) + ESPN Rankings',
+    termsStatus: 'NON_COMMERCIAL_OPEN_DATA',
+    enabledByDefault: false,
+    notes: '2,587 historical matches verified (2024-01 to 2024-11) + live top-150 ESPN rankings. 2025/2026 CSV mirror not yet available.',
+  },
   {
     league: 'DEL (Germany)',
     sport: 'Ice Hockey',
@@ -496,7 +518,7 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'OpenLigaDB (ODbL 1.0)',
     termsStatus: 'ALLOWED_WITH_ATTRIBUTION',
     enabledByDefault: true,
-    notes: 'Free personal & commercial use under ODbL 1.0 with attribution. 193 finished 2026/27 games (42 in Dec 2026) verified live.',
+    notes: 'Free personal & commercial use under ODbL 1.0 with attribution. 200 finished 2026/27 games (latest 2026-12-20) verified live.',
   },
   {
     league: 'DEL2 (Germany)',
@@ -505,7 +527,7 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'OpenLigaDB (ODbL 1.0)',
     termsStatus: 'ALLOWED_WITH_ATTRIBUTION',
     enabledByDefault: true,
-    notes: 'Free under ODbL 1.0 with attribution. 62 finished 2026/27 games verified live, but community updates lag (0/64 Dec 2026 marked finished).',
+    notes: 'Free under ODbL 1.0 with attribution. 62 finished 2026/27 games verified live, but community updates lag (latest finished 2026-10-16).',
   },
   {
     league: 'EuroLeague',
@@ -514,7 +536,7 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'api-live.euroleague.net (v2)',
     termsStatus: 'OPT_IN_UNOFFICIAL_FEED',
     enabledByDefault: false,
-    notes: 'Verified HTTP 200 JSON (380 games, 40/60 Dec 2026 played), but undocumented internal feed with commercial rights held by Euroleague Ventures SA. Disabled unless EUROLEAGUE_LIVE_FEED_ENABLED=true.',
+    notes: 'Verified HTTP 200 JSON (E2024–E2026: 912 played, latest 2026-12-18), but undocumented internal feed with commercial rights held by Euroleague Ventures SA. Disabled unless EUROLEAGUE_LIVE_FEED_ENABLED=true.',
   },
   {
     league: 'ACB (Liga Endesa)',
@@ -523,7 +545,7 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'None free',
     termsStatus: 'NO_VERIFIED_FREE_SOURCE',
     enabledByDefault: false,
-    notes: 'No public official JSON API (api2.acb.com 404); ESPN esp.1 returns 400; OpenLigaDB has none; TheSportsDB free key 123 is dev-only and omits ACB.',
+    notes: 'No public official JSON API (api2.acb.com 404); ESPN esp.1 returns 400; OpenLigaDB has none; TheSportsDB free key 123 returns 0 events.',
   },
   {
     league: 'BBL (easyCredit)',
@@ -532,7 +554,7 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'None free',
     termsStatus: 'NO_VERIFIED_FREE_SOURCE',
     enabledByDefault: false,
-    notes: 'Official API requires reverse-engineered headers (not allowed/stable); ESPN ger.1 returns 400; OpenLigaDB only has stale 2010-2018 seasons.',
+    notes: 'Official API requires reverse-engineered headers (not allowed/stable); OpenLigaDB bbl/2025 returned 0 matches; TheSportsDB returned 0 events.',
   },
   {
     league: 'CBA (China)',
@@ -541,7 +563,7 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'None free',
     termsStatus: 'NO_VERIFIED_FREE_SOURCE',
     enabledByDefault: false,
-    notes: 'ESPN chn.1 returns 400; OpenLigaDB has none; BallDontLie & API-Sports require paid plans for ongoing access.',
+    notes: 'ESPN chn.1 returns 400; OpenLigaDB has none; TheSportsDB returned 0 events; BallDontLie & API-Sports require paid plans for ongoing access.',
   },
   {
     league: 'KHL',
@@ -550,16 +572,43 @@ export const LEAGUE_RESULTS_PROVIDER_MATRIX: LeagueResultsProviderAudit[] = [
     provider: 'None free',
     termsStatus: 'NO_VERIFIED_FREE_SOURCE',
     enabledByDefault: false,
-    notes: 'khl.ru API returns 403; ESPN khl returns 400; OpenLigaDB has none; TheSportsDB free key 123 omits KHL.',
+    notes: 'en.khl.ru returns 403; ESPN khl returns 400; OpenLigaDB has none; TheSportsDB free key 123 omits KHL.',
+  },
+  {
+    league: 'Swiss League',
+    sport: 'Ice Hockey',
+    verifiedFreeSource: false,
+    provider: 'None free',
+    termsStatus: 'NO_VERIFIED_FREE_SOURCE',
+    enabledByDefault: false,
+    notes: 'SIHF data API returns 403; OpenLigaDB nla/2025 returned 0 matches; no verified free public feed.',
   },
   {
     league: 'ATP Challenger',
+    sport: 'Tennis',
+    verifiedFreeSource: true,
+    provider: 'Kadantte/tennis_atp (qual_chall, CC BY-NC-SA 4.0)',
+    termsStatus: 'NON_COMMERCIAL_OPEN_DATA',
+    enabledByDefault: false,
+    notes: '27,388 historical qualifying & Challenger matches verified (2024-01 to 2026-06). Non-commercial research only; no free live settlement or closing-odds feed.',
+  },
+  {
+    league: 'ITF Men',
+    sport: 'Tennis',
+    verifiedFreeSource: true,
+    provider: 'Kadantte/tennis_atp (futures, CC BY-NC-SA 4.0)',
+    termsStatus: 'NON_COMMERCIAL_OPEN_DATA',
+    enabledByDefault: false,
+    notes: '24,272 historical ITF Men Futures matches verified (2024-12 to 2026-06). Non-commercial research only; no free live settlement or closing-odds feed.',
+  },
+  {
+    league: 'ITF Women',
     sport: 'Tennis',
     verifiedFreeSource: false,
     provider: 'None free',
     termsStatus: 'NO_VERIFIED_FREE_SOURCE',
     enabledByDefault: false,
-    notes: 'atptour.com returns 403; ESPN atp-challenger returns 400; OpenLigaDB has none; TheSportsDB free tier covers ATP/WTA only.',
+    notes: 'Sackmann WTA mirror covers main WTA tour only; no verified free open-data feed located for ITF Women W15–W100.',
   },
 ];
 
@@ -1007,6 +1056,115 @@ export interface BackfillBatchSummary {
   totalRows: number;
   insertedRawCount: number;
   settledExistingCount: number;
+}
+
+/**
+ * Read-only preview of historical dates, unsettled analyzed rows, and raw rows
+ * eligible for backfill without mutating any database records.
+ */
+export async function previewHistoricalBackfill(options?: {
+  maxDates?: number;
+}): Promise<BackfillPreviewReport> {
+  if (!isPostgresConfigured()) {
+    return {
+      datesToScan: [],
+      unsettledAnalyzedCount: 0,
+      rawCandidateCount: 0,
+      bySport: [],
+      estimatedProviders: [],
+    };
+  }
+  const todayKey = getLagosDateKey();
+  const maxDates = Math.max(1, Math.min(60, options?.maxDates ?? 30));
+
+  const [analyzedDates, rawDates, analyzedBySport, rawBySport] = await Promise.all([
+    db
+      .prepare(
+        `SELECT DISTINCT date_key FROM analyzed_predictions
+         WHERE date_key < ? AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND is_latest_revision = 1
+         ORDER BY date_key DESC LIMIT ?`
+      )
+      .all(todayKey, maxDates) as Promise<Array<{ date_key: string }>>,
+    db
+      .prepare(
+        `SELECT DISTINCT date_key FROM raw_predictions
+         WHERE date_key < ? AND is_duplicate = 0
+         ORDER BY date_key DESC LIMIT ?`
+      )
+      .all(todayKey, maxDates) as Promise<Array<{ date_key: string }>>,
+    db
+      .prepare(
+        `SELECT COALESCE(NULLIF(TRIM(sport), ''), 'Unknown') AS sport, COUNT(*) AS cnt
+         FROM analyzed_predictions
+         WHERE date_key < ? AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND is_latest_revision = 1
+         GROUP BY COALESCE(NULLIF(TRIM(sport), ''), 'Unknown')`
+      )
+      .all(todayKey) as Promise<Array<{ sport: string; cnt: number }>>,
+    db
+      .prepare(
+        `SELECT COALESCE(NULLIF(TRIM(sport), ''), 'Unknown') AS sport, COUNT(*) AS cnt
+         FROM raw_predictions
+         WHERE date_key < ? AND is_duplicate = 0
+         GROUP BY COALESCE(NULLIF(TRIM(sport), ''), 'Unknown')`
+      )
+      .all(todayKey) as Promise<Array<{ sport: string; cnt: number }>>,
+  ]);
+
+  const datesToScan = Array.from(
+    new Set([
+      ...analyzedDates.map((r) => String(r.date_key)),
+      ...rawDates.map((r) => String(r.date_key)),
+    ])
+  )
+    .sort()
+    .slice(-maxDates);
+
+  const sportMap = new Map<string, { sport: string; unsettledAnalyzed: number; rawCandidates: number; providerAvailable: boolean }>();
+  let unsettledAnalyzedCount = 0;
+  let rawCandidateCount = 0;
+
+  for (const r of analyzedBySport) {
+    const sport = String(r.sport || 'Unknown');
+    const c = Number(r.cnt ?? 0);
+    unsettledAnalyzedCount += c;
+    const cur = sportMap.get(sport) ?? {
+      sport,
+      unsettledAnalyzed: 0,
+      rawCandidates: 0,
+      providerAvailable: hasFreeSettlementProvider(sport),
+    };
+    cur.unsettledAnalyzed += c;
+    sportMap.set(sport, cur);
+  }
+  for (const r of rawBySport) {
+    const sport = String(r.sport || 'Unknown');
+    const c = Number(r.cnt ?? 0);
+    rawCandidateCount += c;
+    const cur = sportMap.get(sport) ?? {
+      sport,
+      unsettledAnalyzed: 0,
+      rawCandidates: 0,
+      providerAvailable: hasFreeSettlementProvider(sport),
+    };
+    cur.rawCandidates += c;
+    sportMap.set(sport, cur);
+  }
+
+  const estimatedProviders = ['ESPN Scoreboard (Free)'];
+  if (process.env.FOOTBALL_DATA_API_KEY?.trim()) estimatedProviders.push('Football-Data.org');
+  if (process.env.API_SPORTS_KEY?.trim()) estimatedProviders.push('API-Sports');
+  estimatedProviders.push('OpenLigaDB DEL/DEL2 (ODbL 1.0)');
+  if (process.env.EUROLEAGUE_LIVE_FEED_ENABLED === 'true') estimatedProviders.push('EuroLeague v2 (opt-in)');
+
+  return {
+    datesToScan,
+    unsettledAnalyzedCount,
+    rawCandidateCount,
+    bySport: Array.from(sportMap.values()).sort(
+      (a, b) => b.unsettledAnalyzed + b.rawCandidates - (a.unsettledAnalyzed + a.rawCandidates)
+    ),
+    estimatedProviders,
+  };
 }
 
 /**

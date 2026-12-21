@@ -149,7 +149,7 @@ export function PerformanceView() {
           Verified Performance &amp; Model Calibration
         </h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Win rate is computed strictly on settled, non-void predictions. Publication odds and estimated probabilities remain immutable.
+          Metrics reflect strictly the current active BetPulse system on settled, non-void predictions. Publication odds and estimated probabilities remain immutable.
         </p>
 
         <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-4">
@@ -229,22 +229,22 @@ export function PerformanceView() {
         </ul>
       </section>
 
-      {/* SportyBet Combination Category Historical Performance */}
+      {/* Active-System BetPulse Ticket Performance (Risk Profile × Target Tier) */}
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
           <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-            SportyBet Betting Desk — Accumulator Category Performance
+            BetPulse Ticket Performance (Risk Profile × Target Tier)
           </h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Tracks complete ticket outcomes separately per category. An accumulator settles as lost if any single leg loses.
+            Tracks active-system ticket outcomes separately per risk profile and target tier. An accumulator settles as lost if any single leg loses.
           </p>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-100 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
               <tr>
-                <th className="px-4 py-2.5 font-medium">Category</th>
-                <th className="px-3 py-2.5 font-medium text-right">Slips</th>
+                <th className="px-4 py-2.5 font-medium">Profile / Tier</th>
+                <th className="px-3 py-2.5 font-medium text-right">Tickets</th>
                 <th className="px-3 py-2.5 font-medium text-right">Won</th>
                 <th className="px-3 py-2.5 font-medium text-right">Lost</th>
                 <th className="px-3 py-2.5 font-medium text-right">Void</th>
@@ -258,7 +258,7 @@ export function PerformanceView() {
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {sportybetPerf.map((row) => (
-                <tr key={row.category} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                <tr key={row.riskProfile && row.targetTier ? `${row.riskProfile}::${row.targetTier}` : row.categoryLabel} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                   <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100">
                     {row.categoryLabel}
                   </td>

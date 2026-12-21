@@ -3,6 +3,7 @@ import { Menu, Play, X } from 'lucide-react';
 import type {
   AnalyzedPrediction,
   DailyReport,
+  NonFootballResearchOverview,
   RawPrediction,
   ScanDiagnosticsReport,
   SportyBetVerificationRecord,
@@ -66,6 +67,8 @@ export default function App() {
   const [report, setReport] = useState<DailyReport>(DEFAULT_REPORT);
   const [predictions, setPredictions] = useState<AnalyzedPrediction[]>([]);
   const [rawPredictions, setRawPredictions] = useState<RawPrediction[]>([]);
+  const [rawCountsBySource, setRawCountsBySource] = useState<Record<string, number>>({});
+  const [nonFootballResearch, setNonFootballResearch] = useState<NonFootballResearchOverview | null>(null);
   const [diagnostics, setDiagnostics] = useState<ScanDiagnosticsReport | null>(null);
   const [sportybetVerifications, setSportybetVerifications] = useState<SportyBetVerificationRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -82,7 +85,7 @@ export default function App() {
     try {
       const [statusRes, dailyRes, diagRes] = await Promise.all([
         fetch('/api/status'),
-        fetch('/api/daily/today'),
+        fetch('/api/daily/today?includeRaw=0'),
         fetch('/api/daily/today/diagnostics'),
       ]);
       if (statusRes.ok) {
@@ -95,11 +98,15 @@ export default function App() {
           report: DailyReport;
           predictions: AnalyzedPrediction[];
           rawPredictions: RawPrediction[];
+          rawCountsBySource?: Record<string, number>;
+          nonFootballResearch?: NonFootballResearchOverview | null;
           sportybetVerifications?: SportyBetVerificationRecord[];
         };
         setReport(d.report);
         setPredictions(d.predictions ?? []);
         setRawPredictions(d.rawPredictions ?? []);
+        setRawCountsBySource(d.rawCountsBySource ?? {});
+        setNonFootballResearch(d.nonFootballResearch ?? null);
         setSportybetVerifications(d.sportybetVerifications ?? []);
       }
       if (diagRes.ok) {
@@ -327,6 +334,8 @@ export default function App() {
             report={report}
             predictions={predictions}
             rawPredictions={rawPredictions}
+            rawCountsBySource={rawCountsBySource}
+            nonFootballResearch={nonFootballResearch}
             diagnostics={diagnostics}
             sportybetVerifications={sportybetVerifications}
             loading={loading}

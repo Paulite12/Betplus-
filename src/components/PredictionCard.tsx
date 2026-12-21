@@ -212,6 +212,57 @@ export function PredictionCard({
             <span className="font-semibold">Qualification Decision:</span> {prediction.decisionReason}
           </p>
         )}
+        {prediction.experimentalAssessment && (
+          <div className="mt-2 border-t border-slate-100 pt-2 text-xs space-y-1 dark:border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span
+                className={`font-semibold ${
+                  prediction.experimentalAssessment.hasIndependentData
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {prediction.experimentalAssessment.badge}
+              </span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+              <span className="text-slate-600 dark:text-slate-400">
+                {prediction.experimentalAssessment.leagueLabel}
+              </span>
+              {prediction.experimentalAssessment.modelName && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {prediction.experimentalAssessment.modelName} (zero-odds)
+                  </span>
+                </>
+              )}
+            </div>
+            <p className="text-slate-600 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-300">Why not ticket-eligible:</span>{' '}
+              {prediction.experimentalAssessment.ineligibleReason}
+            </p>
+            {prediction.experimentalAssessment.missingDataReason && (
+              <p className="text-slate-600 dark:text-slate-400">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">What is missing:</span>{' '}
+                {prediction.experimentalAssessment.missingDataReason}
+              </p>
+            )}
+            <div className="grid gap-2 pt-0.5 sm:grid-cols-2">
+              {prediction.experimentalAssessment.evidenceFor.length > 0 && (
+                <p className="text-emerald-800 dark:text-emerald-300/90">
+                  <span className="font-semibold">Evidence for:</span>{' '}
+                  {prediction.experimentalAssessment.evidenceFor[0]}
+                </p>
+              )}
+              {prediction.experimentalAssessment.evidenceAgainst.length > 0 && (
+                <p className="text-amber-800 dark:text-amber-300/90">
+                  <span className="font-semibold">Evidence against:</span>{' '}
+                  {prediction.experimentalAssessment.evidenceAgainst[0]}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Source attribution + Analysis time + Expand evidence button */}
@@ -294,6 +345,82 @@ export function PredictionCard({
               </ul>
             </div>
           </div>
+
+          {prediction.experimentalAssessment && (
+            <div className="border-t border-slate-100 pt-3 dark:border-slate-800 space-y-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h4 className="font-semibold text-slate-800 dark:text-slate-200">
+                  Non-Football Research Assessment ({prediction.experimentalAssessment.badge})
+                </h4>
+                {prediction.experimentalAssessment.sourceName && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Source: {prediction.experimentalAssessment.sourceName}
+                    {prediction.experimentalAssessment.terms
+                      ? ` · ${prediction.experimentalAssessment.terms}`
+                      : ''}
+                  </span>
+                )}
+              </div>
+              {prediction.experimentalAssessment.backtest && (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-300">
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">OOS Matches</div>
+                    <div className="font-semibold">
+                      {prediction.experimentalAssessment.backtest.sampleSize.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Hit Rate</div>
+                    <div className="font-semibold">
+                      {(prediction.experimentalAssessment.backtest.hitRate * 100).toFixed(1)}%
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Brier / Base</div>
+                    <div className="font-semibold">
+                      {prediction.experimentalAssessment.backtest.brierScore.toFixed(4)} /{' '}
+                      {prediction.experimentalAssessment.backtest.baselineBrier.toFixed(4)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Skill vs Base</div>
+                    <div className="font-semibold">
+                      {prediction.experimentalAssessment.backtest.skillVsBaseline >= 0 ? '+' : ''}
+                      {(prediction.experimentalAssessment.backtest.skillVsBaseline * 100).toFixed(2)}%
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">LogLoss / ECE</div>
+                    <div className="font-semibold">
+                      {prediction.experimentalAssessment.backtest.logLoss.toFixed(4)} /{' '}
+                      {prediction.experimentalAssessment.backtest.ece.toFixed(4)}
+                    </div>
+                  </div>
+                </div>
+              )}
+              <div className="grid gap-3 sm:grid-cols-2">
+                {prediction.experimentalAssessment.evidenceFor.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-400">
+                    {prediction.experimentalAssessment.evidenceFor.map((item, i) => (
+                      <li key={`ef-${i}`}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+                {prediction.experimentalAssessment.evidenceAgainst.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-400">
+                    {prediction.experimentalAssessment.evidenceAgainst.map((item, i) => (
+                      <li key={`ea-${i}`}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              {prediction.experimentalAssessment.recencyNote && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Recency: {prediction.experimentalAssessment.recencyNote}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
     </article>

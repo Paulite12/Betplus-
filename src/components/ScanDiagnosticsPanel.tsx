@@ -285,7 +285,7 @@ const CATEGORY_META: Record<
   },
   DUPLICATE: {
     label: 'Duplicate Merged',
-    description: 'Repeated across sections or multiple websites and consolidated once at Stage 4.',
+    description: 'Repeated across sections or multiple websites and consolidated once in the active pipeline.',
     badgeClass:
       'bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800/60',
     cardBorderClass: 'border-sky-200 dark:border-sky-900/60',

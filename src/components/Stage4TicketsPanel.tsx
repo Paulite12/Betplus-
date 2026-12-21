@@ -153,7 +153,7 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
       setSwapTargetLegId(null);
       setNotice({
         tone: 'info',
-        text: 'Cloned ticket into your private editing session. Original Stage 4 ticket stays unchanged.',
+        text: 'Cloned ticket into your private editing session. Original BetPulse ticket stays unchanged.',
       });
       await loadMeta();
     } finally {
@@ -233,13 +233,13 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
         </div>
       </div>
 
-      {/* Stage 4 Tickets Clone Strip (when tickets exist) */}
+      {/* Editable BetPulse Tickets Clone Strip (when tickets exist) */}
       {stage4Tickets.length > 0 && (
         <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
           <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800 flex items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                Editable Stage 4 Tickets
+                Editable BetPulse Tickets
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Clone any generated ticket to remove, restore, or swap legs privately with instant probability recalculation.

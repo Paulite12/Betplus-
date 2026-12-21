@@ -109,7 +109,7 @@ export function AdminConsole({
         const reqHeaders = buildAdminHeaders(activePasscode);
         const [adminRes, dailyRes, sbDeskRes, sbLogsRes] = await Promise.all([
           shouldFetchProtectedLogs ? fetch('/api/admin/logs', { headers: reqHeaders }) : Promise.resolve(null),
-          fetch(`/api/daily/${dateParam}`),
+          fetch(`/api/daily/${dateParam}?includeRaw=1&rawLimit=250&includeRawContext=0`),
           fetch(`/api/sportybet/desk/${dateParam}`),
           shouldFetchProtectedLogs ? fetch('/api/sportybet/logs', { headers: reqHeaders }) : Promise.resolve(null),
         ]);
@@ -434,7 +434,7 @@ export function AdminConsole({
           {(
             [
               { id: 'operations', label: 'Operations & Health' },
-              { id: 'safety', label: 'Safety & Stage 4 Controls' },
+              { id: 'safety', label: 'Safety & System Controls' },
               { id: 'raw-pool', label: `Raw Collected Pool (${dateRawPredictions.length})` },
               { id: 'analysis', label: `Independent Analysis & Decisions (${datePredictions.length})` },
               { id: 'settled', label: `Settled Games (${settledGames.length})` },
@@ -862,6 +862,9 @@ export function AdminConsole({
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 All raw candidate fixtures, markets, and odds extracted directly from the active approved source websites before independent evaluation and filtering.
+                {dateReport.totalRawCollected > dateRawPredictions.length
+                  ? ` Showing first ${dateRawPredictions.length} of ${dateReport.totalRawCollected} raw rows (paginated to reduce database egress).`
+                  : ''}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

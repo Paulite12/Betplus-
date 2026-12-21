@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
-import type { BlockedSportMarketReadiness } from '../types/prediction';
+import type { BackfillPreviewReport, BlockedSportMarketReadiness } from '../types/prediction';
 import { buildAdminHeaders } from '../utils/adminAuth';
+
+interface BackfillBatchRow {
+  batchId: string;
+  createdAt: string;
+  revertedAt: string | null;
+  totalRows: number;
+  insertedRawCount: number;
+  settledExistingCount: number;
+}
 
 interface AdminSafetyControlsProps {
   dateKey: string;
@@ -74,6 +83,9 @@ export function AdminSafetyControls({
   const [corrections, setCorrections] = useState<CorrectionItem[]>([]);
   const [probeInfo, setProbeInfo] = useState<{ status?: string; notice?: string; probedAt?: string } | null>(null);
   const [immutableReport, setImmutableReport] = useState<{ reportHash?: string; finalizedAt?: string } | null>(null);
+  const [backfillBatches, setBackfillBatches] = useState<BackfillBatchRow[]>([]);
+  const [backfillPreview, setBackfillPreview] = useState<BackfillPreviewReport | null>(null);
+  const [backfillMaxDates, setBackfillMaxDates] = useState<number>(30);
   const [killReason, setKillReason] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -85,14 +97,19 @@ export function AdminSafetyControls({
     const shouldFetchProtected = !passcodeRequired || Boolean(activePasscode);
     const headers = buildAdminHeaders(activePasscode);
     try {
-      const [sRes, fRes, rRes, cRes, pRes, iRes] = await Promise.all([
+      const [sRes, fRes, rRes, cRes, pRes, iRes, bfRes] = await Promise.all([
         shouldFetchProtected ? fetch('/api/admin/safety', { headers }) : Promise.resolve(null),
         fetch(`/api/diagnostics/funnel?date=${encodeURIComponent(safeDateKey)}`),
         shouldFetchProtected ? fetch('/api/admin/results/retry-queue', { headers }) : Promise.resolve(null),
         shouldFetchProtected ? fetch('/api/admin/settlement/corrections', { headers }) : Promise.resolve(null),
         fetch('/api/sportybet/probe'),
         fetch(`/api/reports/immutable/${encodeURIComponent(safeDateKey)}`),
+        shouldFetchProtected ? fetch('/api/admin/backfill-history', { headers }) : Promise.resolve(null),
       ]);
+      if (bfRes && bfRes.ok) {
+        const bfj = (await bfRes.json()) as { batches?: BackfillBatchRow[] };
+        setBackfillBatches(Array.isArray(bfj.batches) ? bfj.batches : []);
+      }
       if (sRes && sRes.ok) setSafety((await sRes.json()) as SafetyState);
       if (fRes.ok) {
         const fj = (await fRes.json()) as {
@@ -275,6 +292,99 @@ export function AdminSafetyControls({
           : json.error || 'Could not finalize immutable report.'
       );
       await loadAll();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleBackfillPreview = async () => {
+    setBusy('backfill-preview');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/backfill-history/preview', {
+        method: 'POST',
+        headers: { ...buildAdminHeaders(adminPasscode), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxDates: backfillMaxDates }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        preview?: BackfillPreviewReport;
+        error?: string;
+      };
+      if (res.ok && json.preview) {
+        setBackfillPreview(json.preview);
+        setFeedback(
+          `Preview ready: ${json.preview.datesToScan.length} dates, ${json.preview.unsettledAnalyzedCount} unsettled analyzed rows, ${json.preview.rawCandidateCount} raw candidates.`
+        );
+      } else {
+        setFeedback(json.error || 'Could not generate backfill preview.');
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleBackfillRun = async () => {
+    setBusy('backfill-run');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/backfill-history', {
+        method: 'POST',
+        headers: { ...buildAdminHeaders(adminPasscode), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxDates: backfillMaxDates }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        report?: {
+          batchId?: string;
+          settledExistingRows?: number;
+          insertedRawBackfillRows?: number;
+          datesScanned?: string[];
+        };
+        error?: string;
+      };
+      if (res.ok) {
+        const rep = json.report;
+        setFeedback(
+          `Backfill completed${rep?.batchId ? ` (${rep.batchId})` : ''}: settled ${rep?.settledExistingRows ?? 0} existing, inserted ${rep?.insertedRawBackfillRows ?? 0} raw rows.`
+        );
+        setBackfillPreview(null);
+        await loadAll();
+      } else {
+        setFeedback(json.error || 'History backfill run failed.');
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleBackfillRevert = async (batchId: string) => {
+    setBusy(`backfill-revert-${batchId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/backfill-history/revert', {
+        method: 'POST',
+        headers: { ...buildAdminHeaders(adminPasscode), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        result?: {
+          deletedRawRows?: number;
+          restoredExistingRows?: number;
+          skippedReferencedRows?: number;
+        };
+        error?: string;
+      };
+      if (res.ok) {
+        const r = json.result;
+        setFeedback(
+          `Reverted batch ${batchId}: deleted ${r?.deletedRawRows ?? 0} raw rows, restored ${r?.restoredExistingRows ?? 0} existing rows${r?.skippedReferencedRows ? `, skipped ${r.skippedReferencedRows} referenced` : ''}.`
+        );
+        await loadAll();
+      } else {
+        setFeedback(json.error || `Failed to revert batch ${batchId}.`);
+      }
     } finally {
       setBusy(null);
     }
@@ -563,6 +673,169 @@ export function AdminSafetyControls({
           </div>
         </section>
       </div>
+
+      {/* History Backfill Controls */}
+      <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
+        <div className="border-b border-slate-200 px-5 py-3 dark:border-slate-800 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              History Backfill Controls (Reversible)
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Preview, run, or revert verified free-provider settlement backfills. All backfilled rows are flagged for audit and safely reversible.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+              <span>Max dates</span>
+              <input
+                type="number"
+                min={1}
+                max={60}
+                value={backfillMaxDates}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  if (Number.isFinite(n)) {
+                    setBackfillMaxDates(Math.max(1, Math.min(60, Math.round(n))));
+                  }
+                }}
+                className="w-16 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-mono tabular-nums dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              />
+            </label>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleBackfillPreview()}
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {busy === 'backfill-preview' ? 'Previewing...' : 'Preview Backfill'}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleBackfillRun()}
+              className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+            >
+              {busy === 'backfill-run' ? 'Running...' : 'Run Backfill'}
+            </button>
+          </div>
+        </div>
+
+        {backfillPreview && (
+          <div className="border-b border-slate-200 bg-slate-50/70 px-5 py-3 text-xs dark:border-slate-800 dark:bg-slate-800/30 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900 dark:text-white">
+                Dry-Run Preview ({backfillPreview.datesToScan.length} dates ·{' '}
+                {backfillPreview.unsettledAnalyzedCount} unsettled ·{' '}
+                {backfillPreview.rawCandidateCount} raw candidates)
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Providers: {backfillPreview.estimatedProviders.join(', ') || 'None'}
+              </span>
+            </div>
+            {backfillPreview.bySport.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-700">
+                    <tr>
+                      <th className="py-1 pr-3 font-medium">Sport</th>
+                      <th className="py-1 px-2 font-medium text-right">Unsettled Analyzed</th>
+                      <th className="py-1 px-2 font-medium text-right">Raw Candidates</th>
+                      <th className="py-1 pl-2 font-medium">Free Provider</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                    {backfillPreview.bySport.map((row) => (
+                      <tr key={row.sport}>
+                        <td className="py-1 pr-3 font-medium text-slate-800 dark:text-slate-200">{row.sport}</td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">{row.unsettledAnalyzed}</td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">{row.rawCandidates}</td>
+                        <td className="py-1 pl-2">
+                          <span
+                            className={
+                              row.providerAvailable
+                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }
+                          >
+                            {row.providerAvailable ? 'Available' : 'Missing'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="overflow-x-auto max-h-60">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+              <tr>
+                <th className="px-4 py-2 font-medium">Batch ID</th>
+                <th className="px-3 py-2 font-medium">Created</th>
+                <th className="px-3 py-2 font-medium text-right">Settled Existing</th>
+                <th className="px-3 py-2 font-medium text-right">Inserted Raw</th>
+                <th className="px-3 py-2 font-medium">Status</th>
+                <th className="px-4 py-2 font-medium text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {backfillBatches.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-5 text-center text-slate-500 dark:text-slate-400">
+                    No backfill batches recorded yet. Use Preview Backfill to inspect eligible rows first.
+                  </td>
+                </tr>
+              ) : (
+                backfillBatches.map((batch) => {
+                  const isReverted = Boolean(batch.revertedAt);
+                  const revertKey = `backfill-revert-${batch.batchId}`;
+                  return (
+                    <tr key={batch.batchId}>
+                      <td className="px-4 py-2 font-mono text-[11px] text-slate-900 dark:text-white">
+                        {batch.batchId}
+                      </td>
+                      <td className="px-3 py-2 font-mono tabular-nums whitespace-nowrap text-slate-500">
+                        {batch.createdAt.slice(0, 19).replace('T', ' ')}Z
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {batch.settledExistingCount}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {batch.insertedRawCount}
+                      </td>
+                      <td className="px-3 py-2">
+                        {isReverted ? (
+                          <span className="text-slate-500 dark:text-slate-400 font-medium">Reverted</span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Active</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2 text-right">
+                        {isReverted ? (
+                          <span className="text-[11px] text-slate-400">—</span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleBackfillRevert(batch.batchId)}
+                            className="rounded-md border border-rose-300 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/40 cursor-pointer"
+                          >
+                            {busy === revertKey ? 'Reverting...' : 'Revert'}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Audit Log */}
       <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">

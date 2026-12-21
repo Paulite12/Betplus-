@@ -3,6 +3,7 @@ import { AlertCircle, ChevronDown, ChevronUp, Play, Search, Sun, Moon } from 'lu
 import type {
   AnalyzedPrediction,
   DailyReport,
+  NonFootballResearchOverview,
   RawPrediction,
   ScanDiagnosticsReport,
   SourceCoverageReport,
@@ -24,6 +25,8 @@ interface DailyDashboardProps {
   report: DailyReport;
   predictions: AnalyzedPrediction[];
   rawPredictions: RawPrediction[];
+  rawCountsBySource?: Record<string, number>;
+  nonFootballResearch?: NonFootballResearchOverview | null;
   diagnostics?: ScanDiagnosticsReport | null;
   sportybetVerifications?: SportyBetVerificationRecord[];
   loading: boolean;
@@ -46,6 +49,8 @@ export function DailyDashboard({
   report,
   predictions,
   rawPredictions,
+  rawCountsBySource = {},
+  nonFootballResearch = null,
   diagnostics = null,
   sportybetVerifications = [],
   loading,
@@ -495,6 +500,86 @@ export function DailyDashboard({
               </section>
             ))
           )}
+
+          {nonFootballResearch && nonFootballResearch.sources.length > 0 && (
+            <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+              <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                    Non-Football Independent Research &amp; Source Coverage
+                  </h2>
+                  <span className="font-mono text-xs text-amber-700 dark:text-amber-400">
+                    Read-only research · Desk eligibility unchanged
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Zero-odds chronological walk-forward Elo backtests for tennis, basketball, and ice hockey.
+                  No free historical closing-odds archive is currently verified for de-vigged baseline comparison, so all models remain experimental and non-ticket-eligible.
+                </p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">Sport / League</th>
+                      <th className="px-3 py-2.5 font-medium">Status</th>
+                      <th className="px-3 py-2.5 font-medium">Source &amp; Recency</th>
+                      <th className="px-3 py-2.5 font-medium">Terms</th>
+                      <th className="px-3 py-2.5 font-medium text-right">OOS N</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Hit %</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Brier (Skill)</th>
+                      <th className="px-4 py-2.5 font-medium">Missing for Validation</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {nonFootballResearch.sources.map((row) => {
+                      const hasBacktest = Boolean(row.backtest);
+                      return (
+                        <tr key={`${row.sport}-${row.league}`} className="align-top">
+                          <td className="px-4 py-2.5">
+                            <div className="font-semibold text-slate-900 dark:text-white">{row.league}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{row.sport}</div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            {hasBacktest ? (
+                              <span className="font-semibold text-amber-700 dark:text-amber-400">
+                                Experimental (not validated)
+                              </span>
+                            ) : (
+                              <span className="font-medium text-slate-500 dark:text-slate-400">
+                                No independent data: source-only
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 max-w-[220px]">
+                            <div className="text-slate-800 dark:text-slate-200">{row.provider}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{row.recency}</div>
+                          </td>
+                          <td className="px-3 py-2.5 max-w-[160px] text-[11px] text-slate-600 dark:text-slate-400">
+                            {row.terms}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            {row.backtest ? row.backtest.sampleSize.toLocaleString() : '—'}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            {row.backtest ? `${(row.backtest.hitRate * 100).toFixed(1)}%` : '—'}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
+                            {row.backtest
+                              ? `${row.backtest.brierScore.toFixed(4)} (${row.backtest.skillVsBaseline >= 0 ? '+' : ''}${(row.backtest.skillVsBaseline * 100).toFixed(1)}%)`
+                              : '—'}
+                          </td>
+                          <td className="px-4 py-2.5 max-w-[260px] text-[11px] text-slate-600 dark:text-slate-400">
+                            {row.missingForValidation}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -504,7 +589,8 @@ export function DailyDashboard({
           {(['everydaywinningtips', 'bet360prediction'] as SourceId[]).map((sid) => {
             const label = SOURCE_OPTIONS.find((s) => s.id === sid)?.label || sid;
             const items = publishedList.filter((p) => p.sourceIds.includes(sid));
-            const rawCount = rawPredictions.filter((r) => r.sourceId === sid).length;
+            const rawCount =
+              rawCountsBySource[sid] ?? rawPredictions.filter((r) => r.sourceId === sid).length;
             return (
               <section key={sid} className="space-y-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-200 pb-2 dark:border-slate-800">

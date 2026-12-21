@@ -1454,7 +1454,7 @@ test('verifyAllSportyBetHistoryCodes verifies pre-kickoff share codes, flags mis
         resultsCheckTriggered = true;
         return { checked: 0, settled: 0, unconfirmed: 0, stillPending: 0 };
       },
-      syncSportyBetSlipsSettlement: async () => {
+      syncActiveTicketsSettlement: async () => {
         syncCalled = true;
         return 1;
       },
@@ -1484,9 +1484,16 @@ test('verifyAllSportyBetHistoryCodes verifies pre-kickoff share codes, flags mis
           updatedOddsByKey: new Map<string, number>(),
         };
       },
-      updateSportyBetSlipFields: async (patch) => {
+      updateStage4TicketBookingFields: async (patch) => {
         const cur = slipsStore.get(patch.id)!;
-        slipsStore.set(patch.id, { ...cur, ...patch } as SportyBetSlip);
+        const { lastRefreshedAt, ...rest } = patch;
+        slipsStore.set(patch.id, {
+          ...cur,
+          ...rest,
+          ...(lastRefreshedAt !== undefined && lastRefreshedAt !== null
+            ? { lastVerifiedAt: lastRefreshedAt }
+            : {}),
+        } as SportyBetSlip);
       },
       insertSportyBetRequestLog: async () => {},
       getSportyBetAllTimeHistory: async () => ({

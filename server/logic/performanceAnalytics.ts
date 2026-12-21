@@ -224,7 +224,7 @@ export function computePerformanceSummary(
   ];
   if (items.some((x) => x.sourceAgreement === 'ALTERNATIVE_MARKET')) {
     agreementSegments.splice(3, 0, {
-      key: 'Historical Alternative Market (Legacy)',
+      key: 'Alternative Market',
       filter: (x) => x.sourceAgreement === 'ALTERNATIVE_MARKET',
     });
   }

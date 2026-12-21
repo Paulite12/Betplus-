@@ -87,7 +87,7 @@ export function formatSourceAgreement(
   switch (agreement) {
     case 'ALTERNATIVE_MARKET':
       return {
-        label: 'Alternative Market (Legacy)',
+        label: 'Alternative Market',
         textClass: 'text-indigo-700 dark:text-indigo-400',
       };
     case 'DISAGREE_SOURCES':

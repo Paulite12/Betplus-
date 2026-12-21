@@ -372,6 +372,7 @@ test('Stage 4 orchestrators enforce snapshot approval binding, live pre-mint re-
 
   let storedTickets: Stage4Ticket[] = [];
   const storedBound = new Map<string, BoundSelectionApproval>();
+  const storedLegacyApprovals = new Map<string, 'APPROVED' | 'REJECTED' | 'PENDING'>();
   let shareOddsToReturn = 1.85;
   let liveMarketStatus = 0;
 
@@ -398,6 +399,18 @@ test('Stage 4 orchestrators enforce snapshot approval binding, live pre-mint re-
       storedTickets = storedTickets.map((t) =>
         t.id === ticketId ? { ...t, approvalStatus, snapshotBundleHash } : t
       );
+    },
+    batchSetSportyBetApprovals: async (params) => {
+      return params.items.map((item) => {
+        storedLegacyApprovals.set(item.predictionId, item.approvalStatus);
+        return {
+          dateKey: params.dateKey,
+          predictionId: item.predictionId,
+          approvalStatus: item.approvalStatus,
+          note: item.note ?? null,
+          updatedAt: FUTURE_NOW.toISOString(),
+        };
+      });
     },
     updateStage4TicketBookingFields: async (params) => {
       storedTickets = storedTickets.map((t) =>
@@ -469,6 +482,7 @@ test('Stage 4 orchestrators enforce snapshot approval binding, live pre-mint re-
   assert.equal(appRes.ok, true);
   assert.equal(appRes.ticket?.approvalStatus, 'APPROVED');
   assert.ok(storedBound.get('p1')?.oddsSnapshotId === 'snap_p1_v1');
+  assert.equal(storedLegacyApprovals.get('p1'), 'APPROVED');
 
   // Post-share negative EV odds drop (e.g. drops to 1.10 during mint) must REJECT the booking code!
   shareOddsToReturn = 1.1;

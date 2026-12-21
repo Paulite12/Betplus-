@@ -21,7 +21,6 @@ import {
   ACTIVE_MODEL_VERSION,
   batchSetSportyBetApprovals,
   batchUpsertBoundSelectionApprovals,
-  getActiveSportyBetSlipsByDate,
   getActiveStage4TicketsByDate,
   getAnalyzedPredictionsByDate,
   getBoundSelectionApprovalsByDate,
@@ -33,6 +32,7 @@ import {
   getModelValidationRegistryRows,
   getModelVersions,
   getPerformanceSummary,
+  getRawCountsBySource,
   getRawPredictionsByDate,
   getRecentResultLogs,
   getRecentScanLogs,
@@ -43,7 +43,6 @@ import {
   getSportyBetAllTimeHistory,
   getSportyBetApprovalsByDate,
   getSportyBetPerformance,
-  getSportyBetSlipHistoryByDate,
   getSportyBetVerificationsByDate,
   getStage4TicketsByDateAll,
   initDatabase,
@@ -90,8 +89,13 @@ import {
   LEAGUE_RESULTS_PROVIDER_MATRIX,
   backfillHistoricalPredictionsSettlement,
   listBackfillBatches,
+  previewHistoricalBackfill,
   revertBackfillBatch,
 } from './server/engine/resultsTracker';
+import {
+  buildExperimentalNonFootballAssessment,
+  getNonFootballResearchOverview,
+} from './server/engine/nonFootballResearch';
 import {
   buildBlockedSportMarketReadiness,
   evaluateSourceCalibratedTierB,
@@ -442,8 +446,11 @@ async function startServer() {
     })
   );
 
+  let lastCalibrationRowCounts: { total: number; backfilled: number } | null = null;
+
   app.get(
     '/api/diagnostics/calibration-segments',
+    requireAdminIfConfigured,
     asyncHandler(async (req: Request, res: Response) => {
       const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
       const dateKey = !rawDate || rawDate === 'today' ? getLagosDateKey() : rawDate;
@@ -468,17 +475,31 @@ async function startServer() {
       }
 
       await initDatabase();
-      const [settledRows, predictions, tickets, verifications] = await Promise.all([
-        getSettledPredictionsForCalibration(),
+      const forceRefresh = req.query.refresh === '1';
+      const [calTable, predictions, tickets, verifications] = await Promise.all([
+        loadCachedSourceCalibrationTable(
+          async () => {
+            const rows = await getSettledPredictionsForCalibration({ forceRefresh });
+            lastCalibrationRowCounts = {
+              total: rows.length,
+              backfilled: rows.filter((r) => Boolean(r.isBackfilled)).length,
+            };
+            return rows;
+          },
+          { forceRefresh }
+        ),
         getAnalyzedPredictionsByDate(dateKey),
         getStage4TicketsByDateAll(dateKey),
         getSportyBetVerificationsByDate(dateKey),
       ]);
 
-      const calTable = await loadCachedSourceCalibrationTable(
-        async () => settledRows,
-        { forceRefresh: req.query.refresh === '1' }
-      );
+      const settledRowCounts = lastCalibrationRowCounts ?? {
+        total: Array.from(calTable.values()).reduce((sum, seg) => sum + seg.sampleSize, 0),
+        backfilled: Array.from(calTable.values()).reduce(
+          (sum, seg) => sum + (seg.backfilledCount ?? 0),
+          0
+        ),
+      };
       const topSegments = getTopCalibrationSegments(calTable, { limit: 10 });
       const allSegmentSummary = getTopCalibrationSegments(calTable, { limit: 50 });
 
@@ -559,8 +580,8 @@ async function startServer() {
       res.json({
         dateKey,
         databaseConfigured: true,
-        totalSettledRows: settledRows.length,
-        backfilledSettledRows: settledRows.filter((r) => Boolean(r.isBackfilled)).length,
+        totalSettledRows: settledRowCounts.total,
+        backfilledSettledRows: settledRowCounts.backfilled,
         totalSegments: calTable.size,
         segmentsMeetingMinSample,
         demotedSegments,
@@ -584,6 +605,20 @@ async function startServer() {
   );
 
   app.post(
+    '/api/admin/backfill-history/preview',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const maxDates =
+        typeof req.body?.maxDates === 'number' && Number.isFinite(req.body.maxDates)
+          ? Math.max(1, Math.min(60, Math.round(req.body.maxDates)))
+          : 30;
+      const preview = await previewHistoricalBackfill({ maxDates });
+      res.json({ ok: true, preview });
+    })
+  );
+
+  app.post(
     '/api/admin/backfill-history',
     requireAdminIfConfigured,
     requireDatabaseConfigured,
@@ -593,6 +628,7 @@ async function startServer() {
           ? Math.max(1, Math.min(60, Math.round(req.body.maxDates)))
           : 30;
       const report = await backfillHistoricalPredictionsSettlement({ maxDates });
+      lastCalibrationRowCounts = null;
       res.json({ ok: true, report });
     })
   );
@@ -608,6 +644,7 @@ async function startServer() {
         return;
       }
       const result = await revertBackfillBatch(batchId);
+      lastCalibrationRowCounts = null;
       res.json({ ok: true, result });
     })
   );
@@ -913,6 +950,27 @@ async function startServer() {
         coverageReports: [],
       };
 
+      const includeRaw = req.query.includeRaw !== '0';
+      const includeRawContext = req.query.includeRawContext !== '0';
+      const rawLimit =
+        typeof req.query.rawLimit === 'string' && /^\d+$/.test(req.query.rawLimit)
+          ? Math.max(1, Math.min(2000, Number(req.query.rawLimit)))
+          : undefined;
+      const rawOffset =
+        typeof req.query.rawOffset === 'string' && /^\d+$/.test(req.query.rawOffset)
+          ? Math.max(0, Number(req.query.rawOffset))
+          : undefined;
+      const predLimit =
+        typeof req.query.predLimit === 'string' && /^\d+$/.test(req.query.predLimit)
+          ? Math.max(1, Math.min(1000, Number(req.query.predLimit)))
+          : undefined;
+      const predOffset =
+        typeof req.query.predOffset === 'string' && /^\d+$/.test(req.query.predOffset)
+          ? Math.max(0, Number(req.query.predOffset))
+          : undefined;
+
+      const nonFootballResearch = getNonFootballResearchOverview();
+
       if (!isPostgresConfigured()) {
         res.json({
           dateKey,
@@ -920,17 +978,33 @@ async function startServer() {
           report: emptyReport,
           predictions: [],
           rawPredictions: [],
+          rawCountsBySource: {},
           sportybetVerifications: [],
+          nonFootballResearch,
         });
         return;
       }
 
-      const [report, predictions, rawPredictions, sportybetVerifications] = await Promise.all([
-        getDailyReport(dateKey),
-        getAnalyzedPredictionsByDate(dateKey),
-        getRawPredictionsByDate(dateKey),
-        getSportyBetVerificationsByDate(dateKey),
-      ]);
+      const [report, rawCountsBySource, rawPredictionsAnalyzed, rawPredictions, sportybetVerifications] =
+        await Promise.all([
+          getDailyReport(dateKey),
+          getRawCountsBySource(dateKey),
+          getAnalyzedPredictionsByDate(dateKey, { limit: predLimit, offset: predOffset }),
+          includeRaw
+            ? getRawPredictionsByDate(dateKey, {
+                limit: rawLimit,
+                offset: rawOffset,
+                includeExtraContext: includeRawContext,
+              })
+            : Promise.resolve([]),
+          getSportyBetVerificationsByDate(dateKey),
+        ]);
+
+      // Attach Stage 4.2 experimental / source-only assessments for non-football picks (read-only; never alters Desk eligibility)
+      const predictions = rawPredictionsAnalyzed.map((p) => {
+        const experimentalAssessment = buildExperimentalNonFootballAssessment(p);
+        return experimentalAssessment ? { ...p, experimentalAssessment } : p;
+      });
 
       res.json({
         dateKey,
@@ -938,7 +1012,9 @@ async function startServer() {
         report: report ?? emptyReport,
         predictions,
         rawPredictions,
+        rawCountsBySource,
         sportybetVerifications,
+        nonFootballResearch,
       });
     })
   );
@@ -1261,7 +1337,6 @@ async function startServer() {
       }
 
       const [
-        slips,
         versionHistory,
         verifications,
         approvalsMap,
@@ -1275,8 +1350,7 @@ async function startServer() {
         analyzedForDate,
         deskCalibrationTable,
       ] = await Promise.all([
-        getActiveSportyBetSlipsByDate(dateKey),
-        getSportyBetSlipHistoryByDate(dateKey),
+        Promise.resolve([] as SportyBetDeskResponse['versionHistory']),
         getSportyBetVerificationsByDate(dateKey),
         getSportyBetApprovalsByDate(dateKey),
         getBoundSelectionApprovalsByDate(dateKey),
@@ -1291,6 +1365,7 @@ async function startServer() {
           () => new Map<string, SourceCalibrationSegmentStats>()
         ),
       ]);
+      const slips: SportyBetDeskResponse['slips'] = [];
       const blockedReadiness = buildBlockedSportMarketReadiness({
         predictions: analyzedForDate,
         calibrationTable: deskCalibrationTable,
@@ -1306,7 +1381,7 @@ async function startServer() {
       const lastVerifiedAt =
         verifications.length > 0
           ? verifications.reduce((latest, v) => (v.verifiedAt > latest ? v.verifiedAt : latest), verifications[0].verifiedAt)
-          : slips[0]?.lastVerifiedAt ?? null;
+          : stage4Tickets[0]?.lastRefreshedAt ?? null;
 
       let approvedCount = 0;
       let rejectedCount = 0;
@@ -1407,7 +1482,7 @@ async function startServer() {
 
   app.get(
     '/api/sportybet/history',
-    asyncHandler(async (_req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       if (!isPostgresConfigured()) {
         res.json({
           slips: [],
@@ -1423,7 +1498,15 @@ async function startServer() {
         });
         return;
       }
-      res.json(await getSportyBetAllTimeHistory());
+      const limit =
+        typeof req.query.limit === 'string' && /^\d+$/.test(req.query.limit)
+          ? Math.max(1, Math.min(200, Number(req.query.limit)))
+          : undefined;
+      const offset =
+        typeof req.query.offset === 'string' && /^\d+$/.test(req.query.offset)
+          ? Math.max(0, Number(req.query.offset))
+          : undefined;
+      res.json(await getSportyBetAllTimeHistory({ limit, offset }));
     })
   );
 
@@ -1629,8 +1712,8 @@ async function startServer() {
         deduplicated,
         job: sanitizePublicBackgroundJob(job),
         message: deduplicated
-          ? `Slip generation job for ${rawDate} is already queued/running.`
-          : `Queued automated Tier A/B SportyBet check & slip generation job for ${rawDate}.`,
+          ? `Ticket generation job for ${rawDate} is already queued/running.`
+          : `Queued automated SportyBet verification & ticket build job for ${rawDate}.`,
       });
     })
   );

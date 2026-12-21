@@ -248,6 +248,84 @@ export interface AnalyzedPrediction {
   kickoffUtc?: string | null;
   revision?: number;
   isLatestRevision?: boolean;
+  experimentalAssessment?: ExperimentalNonFootballAssessment | null;
+}
+
+export interface NonFootballBacktestMetrics {
+  modelName: string;
+  sampleSize: number;
+  totalHistoricalMatches: number;
+  hitRate: number;
+  brierScore: number;
+  logLoss: number;
+  ece: number;
+  baselineBrier: number;
+  skillVsBaseline: number;
+  deViggedBaselineAvailable: boolean;
+  deViggedBaselineBrier: number | null;
+  skillVsDeVigged: number | null;
+  deViggedBaselineNote: string;
+  minDate: string | null;
+  maxDate: string | null;
+}
+
+export interface NonFootballSourceAuditEntry {
+  sport: string;
+  league: string;
+  verifiedFreeSource: boolean;
+  provider: string;
+  termsStatus:
+    | 'ALLOWED_WITH_ATTRIBUTION'
+    | 'NON_COMMERCIAL_OPEN_DATA'
+    | 'OPT_IN_UNOFFICIAL_FEED'
+    | 'NO_VERIFIED_FREE_SOURCE';
+  coverage: string;
+  recency: string;
+  terms: string;
+  deViggedOddsAvailable: boolean;
+  missingForValidation: string;
+  matchKeywords: string[];
+  evidenceLeagueKey: string | null;
+}
+
+export interface NonFootballResearchSourceRow extends NonFootballSourceAuditEntry {
+  backtest: NonFootballBacktestMetrics | null;
+}
+
+export interface NonFootballResearchOverview {
+  generatedAt: string | null;
+  methodology: string;
+  sources: NonFootballResearchSourceRow[];
+}
+
+export interface ExperimentalNonFootballAssessment {
+  badge: 'Experimental (not validated)' | 'No independent data: source-only';
+  hasIndependentData: boolean;
+  leagueLabel: string;
+  modelName: string | null;
+  usesOdds: false;
+  sourceName: string | null;
+  termsStatus: NonFootballSourceAuditEntry['termsStatus'];
+  terms: string | null;
+  recencyNote: string | null;
+  evidenceFor: string[];
+  evidenceAgainst: string[];
+  missingDataReason: string | null;
+  ineligibleReason: string;
+  backtest: NonFootballBacktestMetrics | null;
+}
+
+export interface BackfillPreviewReport {
+  datesToScan: string[];
+  unsettledAnalyzedCount: number;
+  rawCandidateCount: number;
+  bySport: Array<{
+    sport: string;
+    unsettledAnalyzed: number;
+    rawCandidates: number;
+    providerAvailable: boolean;
+  }>;
+  estimatedProviders: string[];
 }
 
 export interface SourceCalibrationMeta {
@@ -616,6 +694,14 @@ export interface SportyBetSlip {
   effectiveSettledOdds?: number | null;
   settledLegCount?: number;
   pendingLegCount?: number;
+  riskProfile?: Stage4RiskProfile;
+  targetTier?: Stage4TargetTier;
+  approvalStatus?: SportyBetApprovalStatus;
+  policyVersion?: string;
+  modelVersion?: string;
+  evCons?: number;
+  pJoint?: number;
+  pCons?: number;
 }
 
 export interface SportyBetRequestLog {
@@ -718,6 +804,8 @@ export interface SportyBetCategoryPerformanceRow {
   avgCombinedOdds: number | null;
   avgEstProbability: number | null;
   roiPercent: number | null;
+  riskProfile?: Stage4RiskProfile;
+  targetTier?: Stage4TargetTier;
 }
 
 export interface SportyBetHistoryResponse {
