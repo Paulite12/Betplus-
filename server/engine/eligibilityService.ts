@@ -29,6 +29,7 @@ import {
   type SourceCalibrationEstimate,
 } from './sourceCalibration';
 import { evaluateValidationRecord } from './validationRegistry';
+import { lookupMarketBlendRow, resolveBlendedProbability } from './marketBlend';
 
 export { ACTIVE_POLICY_VERSION, ACTIVE_POLICY_RULES };
 
@@ -822,9 +823,78 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     });
   }
 
-  // 7. Zero Negative-EV Tolerance Check (strict evCons >= 0 across ALL tiers)
-  const evRaw = Number((pRaw * effectiveLiveOdds - 1).toFixed(4));
-  const evCons = Number((pCons * effectiveLiveOdds - 1).toFixed(4));
+  // 7. Zero Negative-EV Tolerance + Stage 4.4 Market-Blend Gate
+  // Pure 'market-based' (w = 0, blend failed to beat closing market) picks cannot enter Value.
+  const selSideLow = (prediction.ourSelection ?? '').toLowerCase();
+  const blendSide = /\bdraw\b|\(x\)/i.test(selSideLow)
+    ? 'DRAW'
+    : /\bover\b/i.test(selSideLow)
+      ? 'OVER'
+      : /\bunder\b/i.test(selSideLow)
+        ? 'UNDER'
+        : selSideLow.includes('(1)') || /\bhome\b/i.test(selSideLow)
+          ? 'HOME'
+          : selSideLow.includes('(2)') || /\baway\b/i.test(selSideLow)
+            ? 'AWAY'
+            : 'ALL';
+  const blendRow = lookupMarketBlendRow({
+    sport: prediction.sport,
+    marketFamily,
+    selectionSide: blendSide,
+    lineBucket: regEntry.resolvedLineType ?? 'ALL',
+  });
+  if (
+    !useSourceCalibratedTierB &&
+    blendRow &&
+    blendRow.deViggedBaselineAvailable &&
+    (!blendRow.useBlend || blendRow.activeWeight <= 0)
+  ) {
+    return failResult({
+      disposition: 'REJECTED',
+      reasonCodes: ['NEGATIVE_EV_AT_LIVE_ODDS'],
+      reason: `Value lane requires a closing-odds blend that beats/matches the market (w=0 for ${prediction.sport} ${marketFamily}; use 'market-based' Supported lane instead).`,
+      tier,
+      validationStatus: valRecord.status,
+      marketFamily,
+      lineType: regEntry.resolvedLineType,
+      pRaw,
+      pCons,
+      pPrior,
+      shrinkageWeight,
+      dataQualityScore,
+      modelReliability,
+      evRaw: Number((pRaw * effectiveLiveOdds - 1).toFixed(4)),
+      evCons: Number((pCons * effectiveLiveOdds - 1).toFixed(4)),
+      policyVersion,
+    });
+  }
+
+  let effectivePRaw = pRaw;
+  let effectivePCons = pCons;
+  if (
+    !useSourceCalibratedTierB &&
+    blendRow &&
+    blendRow.useBlend &&
+    blendRow.activeWeight > 0 &&
+    typeof oddsSnapshot?.marketProbability === 'number' &&
+    Number.isFinite(oddsSnapshot.marketProbability)
+  ) {
+    const blended = resolveBlendedProbability({
+      sport: prediction.sport,
+      marketFamily,
+      selectionSide: blendSide,
+      lineBucket: regEntry.resolvedLineType ?? 'ALL',
+      pModel: pRaw,
+      modelUncertainty: Math.max(0.02, Math.abs(pRaw - pCons)),
+      pMarket: oddsSnapshot.marketProbability,
+      marketUncertainty: oddsSnapshot.marketUncertainty ?? 0.03,
+    });
+    effectivePRaw = blended.pRaw;
+    effectivePCons = blended.pCons;
+  }
+
+  const evRaw = Number((effectivePRaw * effectiveLiveOdds - 1).toFixed(4));
+  const evCons = Number((effectivePCons * effectiveLiveOdds - 1).toFixed(4));
 
   if (evCons < ACTIVE_POLICY_RULES.minEvCons) {
     return failResult({
@@ -835,8 +905,8 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
       validationStatus: valRecord.status,
       marketFamily,
       lineType: regEntry.resolvedLineType,
-      pRaw,
-      pCons,
+      pRaw: effectivePRaw,
+      pCons: effectivePCons,
       pPrior,
       shrinkageWeight,
       dataQualityScore,
@@ -866,8 +936,8 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
         validationStatus: valRecord.status,
         marketFamily,
         lineType: regEntry.resolvedLineType,
-        pRaw,
-        pCons,
+        pRaw: effectivePRaw,
+        pCons: effectivePCons,
         pPrior,
         shrinkageWeight,
         dataQualityScore,
@@ -884,15 +954,15 @@ export function evaluateEligibility(input: EvaluateEligibilityInput): Eligibilit
     disposition: 'RETAINED',
     reasonCodes: ['ELIGIBLE'],
     primaryReasonCode: 'ELIGIBLE',
-    reason: `${tier} (${qualificationTier}/${evidenceLevel}) passed fail-closed checks (${(pCons * 100).toFixed(1)}% pCons, +${(evCons * 100).toFixed(1)}% EV at SportyBet ${effectiveLiveOdds.toFixed(2)}).`,
+    reason: `${tier} (${qualificationTier}/${evidenceLevel}) passed fail-closed checks (${(effectivePCons * 100).toFixed(1)}% pCons, +${(evCons * 100).toFixed(1)}% EV at SportyBet ${effectiveLiveOdds.toFixed(2)}).`,
     tier,
     qualificationTier,
     evidenceLevel,
     validationStatus: valRecord.status,
     marketFamily,
     lineType: regEntry.resolvedLineType,
-    pRaw,
-    pCons,
+    pRaw: effectivePRaw,
+    pCons: effectivePCons,
     pPrior,
     shrinkageWeight,
     dataQualityScore,

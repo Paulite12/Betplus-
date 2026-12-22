@@ -23,6 +23,11 @@ import {
 } from './sourceCalibration';
 import { buildStage4TicketsForDate, type Stage4DeskDeps } from '../sportybet/deskService';
 import type { SettledCalibrationRow } from '../db';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 function makeSeededBasketballHistory(count: number, wins: number): SettledCalibrationRow[] {
   const rows: SettledCalibrationRow[] = [];

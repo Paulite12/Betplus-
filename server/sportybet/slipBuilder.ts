@@ -82,6 +82,10 @@ export interface MatchedCandidate {
   matchConfidence?: number;
   matchDetails?: string;
   availabilityStatus: SportyBetAvailabilityStatus;
+  marketOutcomeOdds?: number[];
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  exactBookDeVig?: boolean;
   notes: string;
 }
 
@@ -249,6 +253,10 @@ export function mapPredictionToSportyBetMarket(
   marketDesc: string | null;
   outcomeDesc: string | null;
   odds: number | null;
+  marketOutcomeOdds?: number[];
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  exactBookDeVig?: boolean;
   notes: string;
 } {
   const markets = event.markets ?? [];
@@ -490,6 +498,22 @@ export function mapPredictionToSportyBetMarket(
   }
 
   const sbOdds = Number(outcomeCheck.outcome.odds);
+  const marketOutcomeOdds = targetMarket.outcomes
+    .filter((o) => o.isActive === 1)
+    .map((o) => Number(o.odds))
+    .filter((n) => Number.isFinite(n) && n > 1.0);
+  const exactBookDeVig = marketOutcomeOdds.length >= 2;
+  const overround = exactBookDeVig
+    ? marketOutcomeOdds.reduce((sum, o) => sum + 1 / o, 0)
+    : 1.064;
+  const rawMarketProb =
+    overround > 0.99 ? Math.min(0.99, Math.max(0.01, (1 / sbOdds) / overround)) : 0.5;
+  const vigSpread = exactBookDeVig ? Math.max(0, overround - 1) * 0.25 : 0.03;
+  const marketUncertainty = Number(
+    Math.min(0.08, Math.max(0.02, (exactBookDeVig ? 0.025 : 0.055) + vigSpread)).toFixed(4)
+  );
+  const marketProbability = Number(rawMarketProb.toFixed(4));
+
   const oddsChanged =
     prediction.odds && prediction.odds > 1
       ? Math.abs(sbOdds - prediction.odds) / prediction.odds >= 0.04
@@ -503,9 +527,13 @@ export function mapPredictionToSportyBetMarket(
     marketDesc: targetMarket.desc,
     outcomeDesc: outcomeCheck.outcome.desc,
     odds: sbOdds,
+    marketOutcomeOdds,
+    marketProbability,
+    marketUncertainty,
+    exactBookDeVig,
     notes: oddsChanged
-      ? `Verified on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}, source was ${prediction.odds?.toFixed(2)}).`
-      : `Verified live on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}).`,
+      ? `Verified on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}, source was ${prediction.odds?.toFixed(2)}, market-based ${(marketProbability * 100).toFixed(1)}% ±${(marketUncertainty * 100).toFixed(1)}%).`
+      : `Verified live on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}, market-based ${(marketProbability * 100).toFixed(1)}% ±${(marketUncertainty * 100).toFixed(1)}%).`,
   };
 }
 

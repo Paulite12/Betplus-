@@ -37,6 +37,10 @@ export function toOddsSnapshotRecord(params: {
   sportybetOutcomeDesc: string;
   sportybetOdds: number;
   availabilityStatus: SportyBetAvailabilityStatus;
+  marketOutcomeOdds?: number[];
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  exactBookDeVig?: boolean;
   fetchedAt?: Date;
   ttlMs?: number;
 }): OddsSnapshotRecord {
@@ -65,6 +69,10 @@ export function toOddsSnapshotRecord(params: {
     sportybetOdds: params.sportybetOdds,
     sourceOdds: params.sourceOdds,
     availabilityStatus: params.availabilityStatus,
+    marketOutcomeOdds: params.marketOutcomeOdds,
+    marketProbability: params.marketProbability ?? null,
+    marketUncertainty: params.marketUncertainty ?? null,
+    exactBookDeVig: params.exactBookDeVig,
     fetchedAt,
     expiresAt,
   };
@@ -88,6 +96,10 @@ export function buildOddsSnapshotsFromVerification(
       sportybetOutcomeDesc: m.sportybetOutcomeDesc,
       sportybetOdds: m.sportybetOdds,
       availabilityStatus: m.availabilityStatus,
+      marketOutcomeOdds: m.marketOutcomeOdds,
+      marketProbability: m.marketProbability ?? null,
+      marketUncertainty: m.marketUncertainty ?? null,
+      exactBookDeVig: m.exactBookDeVig,
       fetchedAt,
     })
   );
@@ -598,6 +610,10 @@ export async function verifyPredictionsOnSportyBet(params: {
         matchConfidence,
         matchDetails,
         availabilityStatus: mapped.status,
+        marketOutcomeOdds: mapped.marketOutcomeOdds,
+        marketProbability: mapped.marketProbability ?? null,
+        marketUncertainty: mapped.marketUncertainty ?? null,
+        exactBookDeVig: mapped.exactBookDeVig,
         notes: mapped.notes,
       });
     } else {

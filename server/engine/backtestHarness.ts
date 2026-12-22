@@ -54,6 +54,8 @@ export interface BacktestMetricRow {
   ece: number;
   baselineBrier: number;
   deViggedBaselineBrier?: number | null;
+  deViggedSampleSize?: number | null;
+  skillVsDeVigged?: number | null;
   bootstrapCiLow?: number | null;
   bootstrapCiHigh?: number | null;
   skillVsBaseline: number;
@@ -202,6 +204,9 @@ export function determineStatusFromMetrics(params: {
   logLoss: number;
   ece: number;
   skillVsBaseline: number;
+  deViggedBaselineBrier?: number | null;
+  skillVsDeVigged?: number | null;
+  deViggedSampleSize?: number | null;
 }): {
   status: ModelValidationStatus;
   settlementConfirmed: boolean;
@@ -244,16 +249,40 @@ export function determineStatusFromMetrics(params: {
       missingEvidenceSummary: `Negative/zero out-of-sample Brier skill (${params.skillVsBaseline.toFixed(4)} <= 0 vs expanding base-rate baseline).`,
     };
   }
+  // Stage 4.4: Tier A (VALIDATED / PRODUCTION_READY) MUST match or beat the de-vigged closing-odds baseline.
+  // Base-rate-only validation is explicitly disallowed.
+  const hasDeVigged =
+    typeof params.deViggedBaselineBrier === 'number' &&
+    Number.isFinite(params.deViggedBaselineBrier) &&
+    params.deViggedBaselineBrier > 0 &&
+    typeof params.skillVsDeVigged === 'number' &&
+    Number.isFinite(params.skillVsDeVigged) &&
+    (params.deViggedSampleSize ?? params.sampleSize) >= 30;
+  if (!hasDeVigged) {
+    return {
+      status: 'TESTED',
+      settlementConfirmed: true,
+      missingEvidenceSummary:
+        'Missing de-vigged closing-odds baseline comparison (base-rate-only validation is disabled in Stage 4.4).',
+    };
+  }
+  if ((params.skillVsDeVigged as number) < 0) {
+    return {
+      status: 'TESTED',
+      settlementConfirmed: true,
+      missingEvidenceSummary: `Model Brier skill vs de-vigged closing baseline is negative (${((params.skillVsDeVigged as number) * 100).toFixed(2)}%); held at TESTED.`,
+    };
+  }
   if (
     params.sport === 'Football' &&
     params.sampleSize >= 100 &&
     params.ece <= 0.055 &&
-    params.skillVsBaseline >= 0.015
+    (params.skillVsDeVigged as number) >= 0
   ) {
     return {
       status: 'PRODUCTION_READY',
       settlementConfirmed: true,
-      missingEvidenceSummary: 'None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.',
+      missingEvidenceSummary: 'None — matches or beats de-vigged closing-odds baseline with sufficient sample, low ECE, and confirmed settlement.',
     };
   }
   return {
@@ -261,8 +290,8 @@ export function determineStatusFromMetrics(params: {
     settlementConfirmed: true,
     missingEvidenceSummary:
       params.sport === 'Football' && params.sampleSize < 100
-        ? `Meets VALIDATED criteria (${params.sampleSize}/100 samples toward PRODUCTION_READY).`
-        : 'Validated out-of-sample with positive Brier skill and confirmed settlement.',
+        ? `Meets VALIDATED criteria (${params.sampleSize}/100 samples toward PRODUCTION_READY; matches/beats de-vigged baseline).`
+        : 'Validated out-of-sample: matches or beats de-vigged closing-odds baseline with confirmed settlement.',
   };
 }
 

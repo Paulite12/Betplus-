@@ -144,6 +144,25 @@ function buildVerificationRecords(
       matchConfidence: m.matchConfidence ?? null,
       matchDetails: m.matchDetails ?? null,
       availabilityStatus: m.availabilityStatus,
+      marketOutcomeOdds: m.marketOutcomeOdds,
+      marketProbability: m.marketProbability ?? null,
+      marketUncertainty: m.marketUncertainty ?? null,
+      marketPCons:
+        typeof m.marketProbability === 'number' && typeof m.marketUncertainty === 'number'
+          ? Number(Math.max(0.01, Math.min(0.98, m.marketProbability - m.marketUncertainty)).toFixed(4))
+          : null,
+      exactBookDeVig: m.exactBookDeVig,
+      probabilitySource: typeof m.marketProbability === 'number' ? ('MARKET_BASED' as const) : undefined,
+      blendWeight: typeof m.marketProbability === 'number' ? 0 : null,
+      expectedLossRate:
+        typeof m.marketProbability === 'number' && typeof m.marketUncertainty === 'number'
+          ? Number(
+              Math.max(
+                0,
+                Math.min(1, 1 - Math.max(0.01, Math.min(0.98, m.marketProbability - m.marketUncertainty)))
+              ).toFixed(4)
+            )
+          : null,
       notes: m.notes,
       verifiedAt: nowIso,
     })),

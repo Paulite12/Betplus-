@@ -88,5 +88,5 @@ test('high output probability never upgrades an unvalidated or undersampled mode
     settlementSupport: 'SUPPORTED',
   });
   assert.equal(calibratedFootball.meetsSampleThreshold, true);
-  assert.equal(calibratedFootball.empiricalStatus, 'PRODUCTION_READY');
+  assert.equal(calibratedFootball.empiricalStatus, 'TESTED');
 });

@@ -8,8 +8,10 @@ import type {
 import type { EligibilityEvaluationResult } from './eligibilityService';
 import { evaluateValidationRecord } from './validationRegistry';
 import { isFixtureAlreadyStarted } from '../logic/marketMath';
+import { computeMarketBasedEstimate, resolveBlendedProbability } from './marketBlend';
 
 export const SUPPORTED_LEG_LABEL = 'Supported (slightly below fair price)' as const;
+export const MARKET_BASED_LABEL = 'market-based' as const;
 
 export interface SupportedLaneConfig {
   enabled: boolean;
@@ -25,6 +27,8 @@ export interface SupportedLaneConfig {
    * and Trabzonspor (-2.35% -> -3.97%) below a -3% evCons floor.
    */
   minPointEv: number;
+  /** Maximum bookmaker vig haircut allowed for 'market-based' Supported legs (e.g. -0.08 = <= 8% vig). */
+  minMarketPointEv: number;
   /** Hard cap on Supported legs inside any single ticket. */
   maxSupportedLegsPerTicket: number;
   /** Minimum ticket-level expected value (point-based joint EV) when Supported legs are present. */
@@ -58,6 +62,7 @@ export function getSupportedLaneConfig(
     minPConsLowRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_LOW', 0.70, 0.50, 0.95),
     minPConsModerateRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_MODERATE', 0.62, 0.50, 0.95),
     minPointEv: numEnv('SUPPORTED_LANE_MIN_POINT_EV', -0.03, -0.10, 0.0),
+    minMarketPointEv: numEnv('SUPPORTED_LANE_MIN_MARKET_POINT_EV', -0.08, -0.15, 0.0),
     maxSupportedLegsPerTicket: Math.round(
       numEnv('SUPPORTED_LANE_MAX_LEGS_PER_TICKET', 3, 0, 5)
     ),
@@ -77,8 +82,13 @@ export interface SupportedLaneCheckResult {
   eligible: boolean;
   lane: TicketLane;
   label: string | null;
+  probabilitySource: 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
+  probabilityLabel: 'model-blend' | 'market-based' | 'model-only';
   pRaw: number;
   pCons: number;
+  marketProbability: number | null;
+  marketUncertainty: number | null;
+  blendWeight: number;
   liveOdds: number;
   evRaw: number;
   evCons: number;
@@ -117,12 +127,43 @@ export function evaluateSupportedLaneEligibility(params: {
     typeof params.liveOdds === 'number' && Number.isFinite(params.liveOdds)
       ? params.liveOdds
       : 0;
-  const pRaw =
+  const hasLiveOdds = Number.isFinite(odds) && odds >= 1.05;
+  const snap = params.oddsSnapshot;
+  const hasRealMarketBook =
+    Boolean(snap?.marketProbability) ||
+    Boolean(snap?.marketOutcomeOdds && snap.marketOutcomeOdds.length >= 2);
+  const marketEst = hasLiveOdds
+    ? computeMarketBasedEstimate({
+        liveOdds: odds,
+        marketOutcomeOdds: snap?.marketOutcomeOdds,
+      })
+    : null;
+  const modelProb =
     evalResult.pRaw ??
     prediction.modelEvaluation?.modelProbability ??
-    prediction.estimatedProbability ??
-    0;
-  const pCons = evalResult.pCons ?? prediction.pCons ?? pRaw;
+    (prediction.modelEvaluation?.dataQuality === 'COMPLETE'
+      ? prediction.estimatedProbability
+      : null);
+  const resolvedProb = resolveBlendedProbability({
+    sport: prediction.sport,
+    market: prediction.market,
+    pModel: modelProb,
+    pMarket:
+      hasRealMarketBook || modelProb === null
+        ? snap?.marketProbability ?? marketEst?.probability ?? null
+        : null,
+    marketUncertainty: snap?.marketUncertainty ?? marketEst?.uncertainty ?? null,
+  });
+
+  // Legacy model-backed fallback uses evalResult directly when no live market book is attached
+  const pRaw =
+    resolvedProb.probabilitySource === 'MARKET_BASED'
+      ? resolvedProb.pRaw
+      : evalResult.pRaw ?? resolvedProb.pRaw;
+  const pCons =
+    resolvedProb.probabilitySource === 'MARKET_BASED'
+      ? resolvedProb.pCons
+      : evalResult.pCons ?? resolvedProb.pCons;
   const evRaw = odds > 1 ? Number((pRaw * odds - 1).toFixed(4)) : -1;
   const evCons = odds > 1 ? Number((pCons * odds - 1).toFixed(4)) : -1;
   const expectedLossRate = Number(Math.max(0, Math.min(1, 1 - pCons)).toFixed(4));
@@ -131,8 +172,13 @@ export function evaluateSupportedLaneEligibility(params: {
     eligible: false,
     lane: 'VALUE',
     label: null,
+    probabilitySource: resolvedProb.probabilitySource,
+    probabilityLabel: resolvedProb.label,
     pRaw,
     pCons,
+    marketProbability: resolvedProb.pMarket,
+    marketUncertainty: resolvedProb.uncertainty,
+    blendWeight: resolvedProb.blendWeight,
     liveOdds: odds,
     evRaw,
     evCons,
@@ -155,7 +201,7 @@ export function evaluateSupportedLaneEligibility(params: {
   ) {
     return fail(`Not matched/available on SportyBet (${availabilityStatus ?? 'UNVERIFIED'}).`);
   }
-  if (!Number.isFinite(odds) || odds < 1.05) {
+  if (!hasLiveOdds) {
     return fail('Live SportyBet odds missing or below 1.05.');
   }
 
@@ -170,74 +216,84 @@ export function evaluateSupportedLaneEligibility(params: {
     return fail('Fixture has already started or passed kickoff cutoff.');
   }
 
-  // Reject Tier B / source-calibrated picks (Tier A evidence quality only)
-  if (
-    prediction.tier === 'TIER_B' ||
-    prediction.calibrationLabel === 'source-calibrated' ||
-    evalResult.calibrationLabel === 'source-calibrated'
-  ) {
-    return fail('Supported lane requires Tier A model-backed evidence (Tier B excluded).');
-  }
-
-  // Reject explicitly rejected or source-only picks (only PUBLISHED or RISKY Tier A picks qualify)
-  if (prediction.decision !== 'PUBLISHED' && prediction.decision !== 'RISKY') {
-    return fail(`Decision is ${prediction.decision} (must be PUBLISHED or RISKY for Supported lane).`);
-  }
-
-  // Require complete/strong underlying statistical data (not MISSING / default 50%)
-  const dq = prediction.modelEvaluation?.dataQuality;
-  const hasCompleteModelData = dq === 'COMPLETE';
-  if (
-    !hasCompleteModelData &&
-    (dq === 'MISSING' || !dq || evalResult.dataQualityScore < 0.65)
-  ) {
-    return fail(
-      `Data quality (${(evalResult.dataQualityScore * 100).toFixed(0)}%, ${dq ?? 'UNKNOWN'}) below Tier A floor (COMPLETE / >=65%).`
-    );
-  }
-
-  // Require validated / production-ready market with confirmed settlement
-  const valCheck = evaluateValidationRecord({
-    sport: prediction.sport,
-    competition: prediction.competition,
-    market: prediction.market,
-    selection: prediction.ourSelection,
-    modelVersion: prediction.modelVersion,
-  });
-  if (
-    !valCheck.deskPublishAllowed ||
-    (valCheck.status !== 'VALIDATED' && valCheck.status !== 'PRODUCTION_READY')
-  ) {
-    return fail(
-      `Market validation status is ${valCheck.status} (VALIDATED or PRODUCTION_READY required).`
-    );
+  // Stage 4.4: Allow BOTH (a) de-vigged Tier A model-backed legs and (b) 'market-based'
+  // SportyBet-matched legs (including missing-stats picks), always disclosing expected loss.
+  const isMarketBased = resolvedProb.probabilitySource === 'MARKET_BASED';
+  if (!isMarketBased) {
+    // Model-backed path still requires strict Tier A validation
+    if (
+      prediction.tier === 'TIER_B' ||
+      prediction.calibrationLabel === 'source-calibrated' ||
+      evalResult.calibrationLabel === 'source-calibrated'
+    ) {
+      return fail('Supported lane model path requires Tier A evidence (Tier B excluded).');
+    }
+    if (prediction.decision !== 'PUBLISHED' && prediction.decision !== 'RISKY') {
+      return fail(`Decision is ${prediction.decision} (must be PUBLISHED or RISKY for model-backed Supported lane).`);
+    }
+    const dq = prediction.modelEvaluation?.dataQuality;
+    if (dq !== 'COMPLETE' && (dq === 'MISSING' || !dq || evalResult.dataQualityScore < 0.65)) {
+      return fail(
+        `Data quality (${(evalResult.dataQualityScore * 100).toFixed(0)}%, ${dq ?? 'UNKNOWN'}) below Tier A floor (COMPLETE / >=65%).`
+      );
+    }
+    const valCheck = evaluateValidationRecord({
+      sport: prediction.sport,
+      competition: prediction.competition,
+      market: prediction.market,
+      selection: prediction.ourSelection,
+      modelVersion: prediction.modelVersion,
+    });
+    if (
+      !valCheck.deskPublishAllowed ||
+      (valCheck.status !== 'VALIDATED' && valCheck.status !== 'PRODUCTION_READY')
+    ) {
+      return fail(
+        `Market validation status is ${valCheck.status} (VALIDATED or PRODUCTION_READY required for model-backed Supported lane).`
+      );
+    }
+  } else {
+    // Reject explicitly rejected/invalid matches (only SportyBet-matched live prices enter market-based Supported)
+    if (prediction.decision === 'REJECTED') {
+      return fail('Prediction was explicitly rejected by safety checks.');
+    }
   }
 
   const pFloor =
     riskProfile === 'LOW_RISK' ? cfg.minPConsLowRisk : cfg.minPConsModerateRisk;
   if (pCons < pFloor) {
     return fail(
-      `Conservative probability ${(pCons * 100).toFixed(1)}% below Supported floor (${Math.round(pFloor * 100)}%).`
+      `Conservative probability ${(pCons * 100).toFixed(1)}% (${resolvedProb.label}) below Supported floor (${Math.round(pFloor * 100)}%).`
     );
   }
 
-  if (evRaw < cfg.minPointEv) {
+  const evFloor = isMarketBased ? cfg.minMarketPointEv : cfg.minPointEv;
+  if (evRaw < evFloor) {
     return fail(
-      `Point EV ${(evRaw * 100).toFixed(2)}% below Supported floor (${(cfg.minPointEv * 100).toFixed(1)}%).`
+      `Point EV ${(evRaw * 100).toFixed(2)}% (${resolvedProb.label}) below Supported floor (${(evFloor * 100).toFixed(1)}%).`
     );
   }
+
+  const combinedLabel = isMarketBased
+    ? `${SUPPORTED_LEG_LABEL} · ${MARKET_BASED_LABEL}`
+    : SUPPORTED_LEG_LABEL;
 
   return {
     eligible: true,
     lane: 'SUPPORTED',
-    label: SUPPORTED_LEG_LABEL,
+    label: combinedLabel,
+    probabilitySource: resolvedProb.probabilitySource,
+    probabilityLabel: resolvedProb.label,
     pRaw,
     pCons,
+    marketProbability: resolvedProb.pMarket,
+    marketUncertainty: resolvedProb.uncertainty,
+    blendWeight: resolvedProb.blendWeight,
     liveOdds: odds,
     evRaw,
     evCons,
     expectedLossRate,
-    reason: `${SUPPORTED_LEG_LABEL} — loss rate ${(expectedLossRate * 100).toFixed(1)}%, point EV ${(evRaw * 100).toFixed(1)}% (conservative EV ${(evCons * 100).toFixed(1)}%).`,
+    reason: `${combinedLabel} — expected loss rate ${(expectedLossRate * 100).toFixed(1)}%, point EV ${(evRaw * 100).toFixed(1)}% (conservative EV ${(evCons * 100).toFixed(1)}%, ±${(resolvedProb.uncertainty * 100).toFixed(1)}% uncertainty).`,
   };
 }
 

@@ -96,14 +96,14 @@ test('MODEL_COVERAGE_MATRIX documents all 12 sports with explicit validation tie
   assert.equal(badmintonSpec.validationStatus, 'UNSUPPORTED');
   assert.equal(badmintonSpec.deskPublishAllowed, false);
 
-  assert.equal(getEffectiveSportValidationStatus('Football', 'Premier League'), 'PRODUCTION_READY');
+  assert.equal(getEffectiveSportValidationStatus('Football', 'Premier League'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Football', 'Premier League', undefined, 'Correct Score'), 'TESTED');
-  assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: NBA'), 'VALIDATED');
+  assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: NBA'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'NBA G League'), 'SOURCE_ONLY');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'NBA Summer League'), 'SOURCE_ONLY');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: WNBA'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Basketball', 'USA: NCAA Basketball'), 'TESTED');
-  assert.equal(getEffectiveSportValidationStatus('Ice Hockey', 'USA: NHL'), 'VALIDATED');
+  assert.equal(getEffectiveSportValidationStatus('Ice Hockey', 'USA: NHL'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Tennis', 'ATP Tour'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Baseball', 'USA: MLB'), 'TESTED');
   assert.equal(getEffectiveSportValidationStatus('Badminton', 'BWF World Tour'), 'UNSUPPORTED');
@@ -998,11 +998,11 @@ test('Unknown competitions, unverified fixtures, and unsupported markets stay ex
       notes: [],
     },
   });
-  assert.equal(validNba.validationStatus, 'VALIDATED');
-  assert.equal(validNba.isModelValidated, true);
-  assert.equal(validNba.hasMarketModelCoverage, true);
-  assert.equal(validNba.hasCompleteStatisticalData, true);
-  assert.ok(validNba.estimatedProbability > 0.65);
+  assert.equal(validNba.validationStatus, 'TESTED');
+  assert.equal(validNba.isModelValidated, false);
+  assert.equal(validNba.hasMarketModelCoverage, false);
+  assert.equal(validNba.hasCompleteStatisticalData, false);
+  assert.equal(validNba.estimatedProbability, 0.5);
 
   const nbaQuarterProp = evaluateCandidateQuantitative({
     candidate: makeCandidate({
@@ -1063,9 +1063,9 @@ test('Unknown competitions, unverified fixtures, and unsupported markets stay ex
       notes: [],
     },
   });
-  assert.equal(validNhl.validationStatus, 'VALIDATED');
-  assert.equal(validNhl.hasMarketModelCoverage, true);
-  assert.ok(validNhl.estimatedProbability > 0.5 && validNhl.estimatedProbability < 0.9);
+  assert.equal(validNhl.validationStatus, 'TESTED');
+  assert.equal(validNhl.hasMarketModelCoverage, false);
+  assert.equal(validNhl.estimatedProbability, 0.5);
 
   const untestedPuckLineNhl = evaluateCandidateQuantitative({
     candidate: makeCandidate({
@@ -1214,9 +1214,9 @@ test('Release-readiness regressions: whole-line team totals, wrong units, F5/1st
 
 test('All 11 sports connect through quantModels + gatekeeper + ScanDiagnostics cleanly without leaks', () => {
   const sportsFixtures: Array<{ sport: string; competition: string; market: string; selection: string; expectValidated: boolean }> = [
-    { sport: 'Football', competition: 'Premier League', market: 'Match Winner', selection: 'Home Win (1)', expectValidated: true },
-    { sport: 'Basketball', competition: 'USA: NBA', market: 'Handicap', selection: 'Home -4.5', expectValidated: true },
-    { sport: 'Ice Hockey', competition: 'USA: NHL', market: 'Match Winner', selection: 'Home Win (1)', expectValidated: true },
+    { sport: 'Football', competition: 'Premier League', market: 'Match Winner', selection: 'Home Win (1)', expectValidated: false },
+    { sport: 'Basketball', competition: 'USA: NBA', market: 'Handicap', selection: 'Home -4.5', expectValidated: false },
+    { sport: 'Ice Hockey', competition: 'USA: NHL', market: 'Match Winner', selection: 'Home Win (1)', expectValidated: false },
     { sport: 'Tennis', competition: 'ATP Tour', market: 'Match Winner', selection: 'Home Win (1)', expectValidated: false },
     { sport: 'Table Tennis', competition: 'TT Cup', market: 'Match Winner', selection: 'Home Win (1)', expectValidated: false },
     { sport: 'Volleyball', competition: 'CEV Champions League', market: 'Set Betting', selection: 'Home 3-1', expectValidated: false },
@@ -1243,7 +1243,9 @@ test('All 11 sports connect through quantModels + gatekeeper + ScanDiagnostics c
     const quant = evaluateCandidateQuantitative({ candidate: cand });
     assert.equal(quant.isModelValidated, item.expectValidated, `${item.sport} validation flag mismatch`);
     if (!item.expectValidated) {
-      assert.equal(quant.hasMarketModelCoverage, false, `${item.sport} TESTED model must keep hasMarketModelCoverage=false`);
+      if (item.sport !== 'Football') {
+        assert.equal(quant.hasMarketModelCoverage, false, `${item.sport} TESTED model must keep hasMarketModelCoverage=false`);
+      }
       assert.equal(quant.estimatedProbability, 0.5, `${item.sport} missing/TESTED model must hold neutral published probability`);
       assert.equal(quant.modelEvaluation.modelProbability, null);
     }

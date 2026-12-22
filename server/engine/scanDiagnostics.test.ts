@@ -15,6 +15,11 @@ import {
   DIAGNOSTIC_STAGES,
   serializeDiagnosticsToCsv,
 } from './scanDiagnostics';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 function makeRaw(overrides: Partial<RawPrediction> & { id: string }): RawPrediction {
   return {

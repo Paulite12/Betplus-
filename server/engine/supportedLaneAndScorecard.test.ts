@@ -16,6 +16,11 @@ import {
   evaluateSupportedLaneAutoDisable,
   type ScoreableTicketLeg,
 } from '../sportybet/deskScorecard';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 const FUTURE_NOW = new Date('2099-12-22T10:00:00.000Z');
 const DATE_KEY = '2099-12-22';

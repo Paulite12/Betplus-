@@ -325,12 +325,30 @@ export function evaluateValidationRecord(params: {
     };
   }
 
+  // Stage 4.4: Tier A requires beating or matching the de-vigged closing-odds baseline.
+  // Base-rate-only validation is explicitly disallowed.
+  const hasDeViggedBaseline =
+    typeof row.deViggedBaselineBrier === 'number' &&
+    Number.isFinite(row.deViggedBaselineBrier) &&
+    row.deViggedBaselineBrier > 0 &&
+    typeof row.skillVsDeVigged === 'number' &&
+    Number.isFinite(row.skillVsDeVigged) &&
+    (row.deViggedSampleSize ?? row.sampleSize) >= 30;
+  const beatsOrMatchesDeVigged =
+    hasDeViggedBaseline && (row.skillVsDeVigged as number) >= 0;
+
   const deskAllowed =
     (row.validationStatus === 'VALIDATED' || row.validationStatus === 'PRODUCTION_READY') &&
     row.settlementConfirmed &&
     row.sampleSize >= 30 &&
-    row.skillVsBaseline > 0 &&
+    beatsOrMatchesDeVigged &&
     Number.isFinite(row.logLoss);
+
+  const missingSummary = !hasDeViggedBaseline
+    ? `Held at TESTED: no de-vigged closing-odds baseline available (Stage 4.4 stops base-rate-only Tier A validation).`
+    : !beatsOrMatchesDeVigged
+      ? `Held at TESTED: model trails de-vigged closing-odds baseline (${((row.skillVsDeVigged as number) * 100).toFixed(2)}% Brier skill vs market).`
+      : row.missingEvidenceSummary;
 
   return {
     sport: params.sport,
@@ -343,7 +361,7 @@ export function evaluateValidationRecord(params: {
     deskPublishAllowed: deskAllowed,
     settlementConfirmed: row.settlementConfirmed,
     evidence: row,
-    missingEvidenceSummary: row.missingEvidenceSummary,
+    missingEvidenceSummary: missingSummary,
   };
 }
 
@@ -450,9 +468,16 @@ export function auditEmpiricalValidationCandidate(params: {
     competition: params.competition,
     market: params.market,
   });
+  if (!ev.deskPublishAllowed) {
+    return {
+      empiricalStatus: 'TESTED',
+      meetsSampleThreshold: true,
+      reason: `Held at TESTED: ${ev.missingEvidenceSummary}`,
+    };
+  }
   return {
-    empiricalStatus: ev.status === 'PRODUCTION_READY' ? 'PRODUCTION_READY' : ev.status === 'VALIDATED' ? 'VALIDATED' : 'VALIDATED',
+    empiricalStatus: ev.status === 'PRODUCTION_READY' ? 'PRODUCTION_READY' : 'VALIDATED',
     meetsSampleThreshold: true,
-    reason: `Empirical sample (${params.settledSampleSize} >= ${minSamples}), Brier (${params.brierScore}), and settlement verified.`,
+    reason: `Empirical sample (${params.settledSampleSize} >= ${minSamples}), Brier (${params.brierScore}), de-vigged baseline check, and settlement verified.`,
   };
 }

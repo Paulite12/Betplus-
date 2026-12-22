@@ -9,15 +9,16 @@ import {
 import { ACTIVE_MODEL_VERSION } from '../modelVersion';
 
 test('evaluateValidationRecord enforces per-(sport, competitionGroup, marketFamily, modelVersion) granularity', () => {
-  // Validated markets from empirical backtestEvidence.json
+  // Stage 4.4: real production backtestEvidence.json holds all families at TESTED
+  // because none currently match/beat the de-vigged closing-odds baseline.
   const fb1x2 = evaluateValidationRecord({
     sport: 'Football',
     competition: 'England: Premier League',
     market: 'Match Result (1X2)',
     selection: 'Arsenal Win (1)',
   });
-  assert.equal(fb1x2.deskPublishAllowed, true);
-  assert.equal(fb1x2.status, 'PRODUCTION_READY');
+  assert.equal(fb1x2.deskPublishAllowed, false);
+  assert.equal(fb1x2.status, 'TESTED');
   assert.ok((fb1x2.evidence?.sampleSize ?? 0) >= 30);
 
   const nbaMl = evaluateValidationRecord({
@@ -26,8 +27,8 @@ test('evaluateValidationRecord enforces per-(sport, competitionGroup, marketFami
     market: 'Match Winner (incl. OT)',
     selection: 'Boston Celtics Win',
   });
-  assert.equal(nbaMl.deskPublishAllowed, true);
-  assert.ok(nbaMl.status === 'VALIDATED' || nbaMl.status === 'PRODUCTION_READY');
+  assert.equal(nbaMl.deskPublishAllowed, false);
+  assert.equal(nbaMl.status, 'TESTED');
 
   const nhlMl = evaluateValidationRecord({
     sport: 'Ice Hockey',
@@ -35,7 +36,8 @@ test('evaluateValidationRecord enforces per-(sport, competitionGroup, marketFami
     market: 'Match Winner (incl. OT)',
     selection: 'Edmonton Oilers Win',
   });
-  assert.equal(nhlMl.deskPublishAllowed, true);
+  assert.equal(nhlMl.deskPublishAllowed, false);
+  assert.equal(nhlMl.status, 'TESTED');
 
   // Markets held at TESTED due to negative/insufficient backtest skill or Stage 5 settlement holds
   const fbBtts = evaluateValidationRecord({

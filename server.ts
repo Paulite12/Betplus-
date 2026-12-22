@@ -40,6 +40,7 @@ import {
   getScanDiagnosticsByDate,
   getSetting,
   getSettledPredictionsForCalibration,
+  getSettledPredictionsForLift,
   getSportyBetAllTimeHistory,
   getSportyBetApprovalsByDate,
   getSportyBetPerformance,
@@ -1555,6 +1556,28 @@ async function startServer() {
       const legRows = await getDeskScorecardLegRows();
       const scorecard = await checkAndPersistSupportedLaneAutoDisable(legRows);
       res.json({ ok: true, scorecard });
+    })
+  );
+
+  app.get(
+    '/api/models/market-blends',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const { loadMarketBlendBundle } = await import('./server/engine/marketBlend');
+      res.json(loadMarketBlendBundle());
+    })
+  );
+
+  app.get(
+    '/api/diagnostics/measured-lift',
+    asyncHandler(async (req: Request, res: Response) => {
+      const includeBackfilled = String(req.query.includeBackfilled ?? 'false').toLowerCase() === 'true';
+      const { computeMeasuredLiftReport } = await import('./server/engine/measuredLift');
+      if (!isPostgresConfigured()) {
+        res.json(computeMeasuredLiftReport([], { includeBackfilled }));
+        return;
+      }
+      const rows = await getSettledPredictionsForLift();
+      res.json(computeMeasuredLiftReport(rows, { includeBackfilled }));
     })
   );
 

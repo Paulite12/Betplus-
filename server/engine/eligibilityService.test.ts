@@ -11,6 +11,11 @@ import {
   evaluateEligibility,
   isOddsSnapshotFresh,
 } from './eligibilityService';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 const FUTURE_NOW = new Date('2099-12-03T10:00:00.000Z');
 

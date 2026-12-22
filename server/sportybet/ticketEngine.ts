@@ -182,6 +182,11 @@ export interface EvaluatedPoolCandidate {
   laneLabel?: string | null;
   expectedLossRate?: number | null;
   evRaw?: number;
+  probabilitySource?: 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
+  probabilityLabel?: string | null;
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  blendWeight?: number | null;
 }
 
 export function resolveCandidateQualificationTier(
@@ -728,10 +733,18 @@ function buildSingleTicketForProfileAndTier(params: {
           if (!(enforceConcentrationCap && usage >= maxUsagePerLeg)) {
             eligibleForProfile.push({
               ...item,
+              pRaw: supp.pRaw,
+              pCons: supp.pCons,
+              evCons: supp.evCons,
               lane: 'SUPPORTED',
               laneLabel: supp.label,
               expectedLossRate: supp.expectedLossRate,
               evRaw: supp.evRaw,
+              probabilitySource: supp.probabilitySource,
+              probabilityLabel: supp.probabilityLabel,
+              marketProbability: supp.marketProbability,
+              marketUncertainty: supp.marketUncertainty,
+              blendWeight: supp.blendWeight,
               // Slight ranking priority behind Value legs
               compositeScore: Number((item.compositeScore - 0.35).toFixed(5)),
             });
@@ -1150,16 +1163,21 @@ function buildSingleTicketForProfileAndTier(params: {
       expectedLossRate,
       legEvRaw,
       legEvCons,
+      probabilitySource: c.probabilitySource ?? (isSupported ? 'MARKET_BASED' : 'MODEL_BLEND'),
+      probabilityLabel: c.probabilityLabel ?? (isSupported ? 'market-based' : 'model-blend'),
+      marketProbability: c.marketProbability ?? snap?.marketProbability ?? null,
+      marketUncertainty: c.marketUncertainty ?? snap?.marketUncertainty ?? null,
+      blendWeight: c.blendWeight ?? null,
       legExplanation: isSupported
-        ? formatSupportedLegExplanation({
+        ? `${formatSupportedLegExplanation({
             pRaw: c.pRaw,
             pCons: c.pCons,
             liveOdds: c.liveOdds,
             evRaw: legEvRaw,
             evCons: legEvCons,
             expectedLossRate,
-          })
-        : `Model pRaw=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (+${(c.evCons * 100).toFixed(1)}% EV).`,
+          })}${c.probabilityLabel === 'market-based' ? ' [market-based]' : ''}`
+        : `Blended pRaw=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (+${(c.evCons * 100).toFixed(1)}% EV).`,
     };
   });
   const supportedLegCount = legs.filter((l) => l.lane === 'SUPPORTED').length;

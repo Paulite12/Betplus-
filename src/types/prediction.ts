@@ -707,6 +707,14 @@ export interface SportyBetVerificationRecord {
   matchConfidence?: number | null;
   matchDetails?: string | null;
   availabilityStatus: SportyBetAvailabilityStatus;
+  marketOutcomeOdds?: number[];
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  marketPCons?: number | null;
+  exactBookDeVig?: boolean;
+  probabilitySource?: 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
+  blendWeight?: number | null;
+  expectedLossRate?: number | null;
   notes: string;
   verifiedAt: string;
 }
@@ -1210,6 +1218,10 @@ export interface OddsSnapshotRecord {
   sportybetOdds: number;
   sourceOdds: number | null;
   availabilityStatus: SportyBetAvailabilityStatus;
+  marketOutcomeOdds?: number[];
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  exactBookDeVig?: boolean;
   fetchedAt: string;
   expiresAt: string;
 }
@@ -1277,6 +1289,11 @@ export interface Stage4TicketLeg {
   expectedLossRate?: number | null;
   legEvRaw?: number | null;
   legEvCons?: number | null;
+  probabilitySource?: 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
+  probabilityLabel?: string | null;
+  marketProbability?: number | null;
+  marketUncertainty?: number | null;
+  blendWeight?: number | null;
 }
 
 export interface DeskLaneScorecard {
@@ -1309,6 +1326,45 @@ export interface DeskScorecardResponse {
     VALUE: DeskLaneScorecard;
     SUPPORTED: DeskLaneScorecard;
   };
+}
+
+export interface MeasuredLiftMetrics {
+  sampleSize: number;
+  wins: number;
+  losses: number;
+  hitRate: number | null;
+  brierScore: number | null;
+  roi: number | null;
+  avgOdds: number | null;
+}
+
+export interface MeasuredLiftSourceRow {
+  sourceId: string;
+  allPicks: MeasuredLiftMetrics;
+  retainedPicks: MeasuredLiftMetrics;
+  /** Positive means retained beats all picks. */
+  hitRateLift: number | null;
+  /** Positive means retained has lower (better) Brier score than all picks. */
+  brierLift: number | null;
+  /** Positive means retained has higher flat-unit ROI than all picks. */
+  roiLift: number | null;
+  hasMeasuredPositiveLift: boolean;
+  note: string;
+}
+
+export interface MeasuredLiftResponse {
+  generatedAt: string;
+  includeBackfilled: boolean;
+  totalSettledPredictions: number;
+  totalRetainedSettled: number;
+  overall: {
+    allPicks: MeasuredLiftMetrics;
+    retainedPicks: MeasuredLiftMetrics;
+    hitRateLift: number | null;
+    brierLift: number | null;
+    roiLift: number | null;
+  };
+  bySource: MeasuredLiftSourceRow[];
 }
 
 export interface RejectedAlternativeRecord {

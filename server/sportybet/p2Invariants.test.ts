@@ -15,6 +15,11 @@ import {
 } from './ticketEngine';
 import { refreshStage4TicketsWithDriftDetection, type Stage4DeskDeps } from './deskService';
 import type { SportyBetRawEvent } from './slipBuilder';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 const DATE_KEY = '2099-12-10';
 const NOW = new Date('2099-12-10T10:00:00.000Z');

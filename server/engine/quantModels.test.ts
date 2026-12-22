@@ -5,6 +5,11 @@ import {
   evaluateCandidateQuantitative,
 } from './quantModels';
 import type { DeduplicatedCandidate } from '../collectors/deduplicator';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 function makeCandidate(overrides: Partial<DeduplicatedCandidate> = {}): DeduplicatedCandidate {
   return {

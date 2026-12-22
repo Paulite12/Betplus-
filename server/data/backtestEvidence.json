@@ -1,7 +1,7 @@
 {
   "generatedAt": "2026-12-17T09:09:05.945Z",
   "modelVersion": "v2.4.0-durable-multi-sport",
-  "methodology": "Strictly chronological walk-forward out-of-sample evaluation (burn-in >= 4/5 prior games; team statistics updated strictly post-match).",
+  "methodology": "Strictly chronological walk-forward out-of-sample evaluation. Stage 4.4 requires matching or beating the de-vigged closing-odds baseline (skillVsDeVigged >= 0) for Tier A (VALIDATED / PRODUCTION_READY); base-rate-only validation is disabled.",
   "datasetsUsed": [
     "https://www.football-data.co.uk/mmz4281/2425/E0.csv",
     "https://www.football-data.co.uk/mmz4281/2425/D1.csv",
@@ -110,10 +110,10 @@
       "ece": 0.0268,
       "baselineBrier": 0.22352,
       "skillVsBaseline": 0.11292,
-      "validationStatus": "PRODUCTION_READY",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): trails de-vigged closing-odds baseline (-5.72% Brier skill vs market; blend w=0).",
       "calibrationBins": [
         {
           "binLabel": "10-20%",
@@ -172,7 +172,8 @@
       ],
       "deViggedBaselineBrier": 0.18755,
       "skillVsDeVigged": -0.05722,
-      "deViggedSampleSize": 1512
+      "deViggedSampleSize": 1512,
+      "previousBaseRateStatus": "PRODUCTION_READY"
     },
     {
       "sport": "Football",
@@ -186,10 +187,10 @@
       "ece": 0.02885,
       "baselineBrier": 0.24787,
       "skillVsBaseline": 0.17404,
-      "validationStatus": "PRODUCTION_READY",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): trails de-vigged closing-odds baseline (-10.43% Brier skill vs market; blend w=0).",
       "calibrationBins": [
         {
           "binLabel": "0-10%",
@@ -254,7 +255,8 @@
       ],
       "deViggedBaselineBrier": 0.18539,
       "skillVsDeVigged": -0.10431,
-      "deViggedSampleSize": 1143
+      "deViggedSampleSize": 1143,
+      "previousBaseRateStatus": "PRODUCTION_READY"
     },
     {
       "sport": "Football",
@@ -268,10 +270,10 @@
       "ece": 0.02418,
       "baselineBrier": 0.24491,
       "skillVsBaseline": 0.11225,
-      "validationStatus": "PRODUCTION_READY",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "0-10%",
@@ -333,7 +335,8 @@
           "avgPred": 0.9069,
           "empiricalRate": 0.5
         }
-      ]
+      ],
+      "previousBaseRateStatus": "PRODUCTION_READY"
     },
     {
       "sport": "Football",
@@ -347,10 +350,10 @@
       "ece": 0.02418,
       "baselineBrier": 0.24491,
       "skillVsBaseline": 0.11233,
-      "validationStatus": "PRODUCTION_READY",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): trails de-vigged closing-odds baseline (-7.82% Brier skill vs market; blend w=0).",
       "calibrationBins": [
         {
           "binLabel": "0-10%",
@@ -415,7 +418,8 @@
       ],
       "deViggedBaselineBrier": 0.20163,
       "skillVsDeVigged": -0.07821,
-      "deViggedSampleSize": 1512
+      "deViggedSampleSize": 1512,
+      "previousBaseRateStatus": "PRODUCTION_READY"
     },
     {
       "sport": "Football",
@@ -429,10 +433,10 @@
       "ece": 0.03797,
       "baselineBrier": 0.21958,
       "skillVsBaseline": 0.0832,
-      "validationStatus": "PRODUCTION_READY",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "0-10%",
@@ -488,7 +492,8 @@
           "avgPred": 0.8363,
           "empiricalRate": 0.8
         }
-      ]
+      ],
+      "previousBaseRateStatus": "PRODUCTION_READY"
     },
     {
       "sport": "Football",
@@ -502,10 +507,10 @@
       "ece": 0.04308,
       "baselineBrier": 0.24524,
       "skillVsBaseline": 0.07238,
-      "validationStatus": "PRODUCTION_READY",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "None — full out-of-sample sample, positive Brier skill, low ECE, and Stage 5 settlement confirmed.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "0-10%",
@@ -561,7 +566,8 @@
           "avgPred": 0.8276,
           "empiricalRate": 0.8
         }
-      ]
+      ],
+      "previousBaseRateStatus": "PRODUCTION_READY"
     },
     {
       "sport": "Football",
@@ -575,10 +581,10 @@
       "ece": 0.04103,
       "baselineBrier": 0.24994,
       "skillVsBaseline": 0.01124,
-      "validationStatus": "VALIDATED",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.377Z",
-      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): trails de-vigged closing-odds baseline (-4.66% Brier skill vs market; blend w=0).",
       "calibrationBins": [
         {
           "binLabel": "10-20%",
@@ -631,7 +637,8 @@
       ],
       "deViggedBaselineBrier": 0.23716,
       "skillVsDeVigged": -0.04656,
-      "deViggedSampleSize": 1496
+      "deViggedSampleSize": 1496,
+      "previousBaseRateStatus": "VALIDATED"
     },
     {
       "sport": "Basketball",
@@ -645,10 +652,10 @@
       "ece": 0.05372,
       "baselineBrier": 0.25046,
       "skillVsBaseline": 0.13479,
-      "validationStatus": "VALIDATED",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.707Z",
-      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "10-20%",
@@ -698,7 +705,8 @@
           "avgPred": 0.8111,
           "empiricalRate": 1
         }
-      ]
+      ],
+      "previousBaseRateStatus": "VALIDATED"
     },
     {
       "sport": "Basketball",
@@ -712,10 +720,10 @@
       "ece": 0.04992,
       "baselineBrier": 0.2486,
       "skillVsBaseline": 0.13017,
-      "validationStatus": "VALIDATED",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.707Z",
-      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "20-30%",
@@ -759,7 +767,8 @@
           "avgPred": 0.8283,
           "empiricalRate": 0.9583
         }
-      ]
+      ],
+      "previousBaseRateStatus": "VALIDATED"
     },
     {
       "sport": "Basketball",
@@ -773,10 +782,10 @@
       "ece": 0.0529,
       "baselineBrier": 0.23271,
       "skillVsBaseline": 0.07322,
-      "validationStatus": "VALIDATED",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.707Z",
-      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "30-40%",
@@ -814,7 +823,8 @@
           "avgPred": 0.8254,
           "empiricalRate": 0.9265
         }
-      ]
+      ],
+      "previousBaseRateStatus": "VALIDATED"
     },
     {
       "sport": "Ice Hockey",
@@ -889,10 +899,10 @@
       "ece": 0.04516,
       "baselineBrier": 0.25001,
       "skillVsBaseline": 0.00988,
-      "validationStatus": "VALIDATED",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.779Z",
-      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "10-20%",
@@ -936,7 +946,8 @@
           "avgPred": 0.7423,
           "empiricalRate": 0.3333
         }
-      ]
+      ],
+      "previousBaseRateStatus": "VALIDATED"
     },
     {
       "sport": "Ice Hockey",
@@ -950,10 +961,10 @@
       "ece": 0.03036,
       "baselineBrier": 0.24788,
       "skillVsBaseline": 0.02154,
-      "validationStatus": "VALIDATED",
+      "validationStatus": "TESTED",
       "settlementConfirmed": true,
       "evaluatedAt": "2026-12-17T09:09:05.779Z",
-      "missingEvidenceSummary": "Validated out-of-sample with positive Brier skill and confirmed settlement.",
+      "missingEvidenceSummary": "Held at TESTED (Stage 4.4): no de-vigged closing-odds baseline available; base-rate-only Tier A validation stopped.",
       "calibrationBins": [
         {
           "binLabel": "20-30%",
@@ -997,7 +1008,8 @@
           "avgPred": 0.8427,
           "empiricalRate": 0.5
         }
-      ]
+      ],
+      "previousBaseRateStatus": "VALIDATED"
     },
     {
       "sport": "Ice Hockey",

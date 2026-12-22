@@ -916,6 +916,65 @@ export async function getSettledPredictionsForCalibration(options?: {
   return mapped;
 }
 
+export async function getSettledPredictionsForLift(): Promise<
+  Array<{
+    id: string;
+    sourceIds: string[];
+    decision: string;
+    estimatedProbability: number | null;
+    odds: number | null;
+    status: string;
+    isBackfilled: boolean;
+  }>
+> {
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    rows = (await db
+      .prepare(
+        `SELECT id, source_ids_json, decision, estimated_probability, odds, status,
+                COALESCE(is_backfilled, 0) AS is_backfilled
+         FROM analyzed_predictions
+         WHERE status IN ('WON', 'LOST') AND is_latest_revision = 1`
+      )
+      .all()) as Array<Record<string, unknown>>;
+  } catch {
+    rows = (await db
+      .prepare(
+        `SELECT id, source_ids_json, decision, estimated_probability, odds, status
+         FROM analyzed_predictions
+         WHERE status IN ('WON', 'LOST') AND is_latest_revision = 1`
+      )
+      .all()) as Array<Record<string, unknown>>;
+  }
+
+  return rows.map((r) => {
+    let sourceIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.source_ids_json || '[]'));
+      if (Array.isArray(parsed)) {
+        sourceIds = parsed.map((s) => String(s)).filter(Boolean);
+      }
+    } catch {
+      sourceIds = [];
+    }
+    const probNum =
+      r.estimated_probability !== null && r.estimated_probability !== undefined
+        ? Number(r.estimated_probability)
+        : null;
+    const oddsNum =
+      r.odds !== null && r.odds !== undefined ? Number(r.odds) : null;
+    return {
+      id: String(r.id),
+      sourceIds,
+      decision: String(r.decision || ''),
+      estimatedProbability: probNum !== null && Number.isFinite(probNum) ? probNum : null,
+      odds: oddsNum !== null && Number.isFinite(oddsNum) && oddsNum > 1 ? oddsNum : null,
+      status: String(r.status || ''),
+      isBackfilled: Number(r.is_backfilled ?? 0) === 1,
+    };
+  });
+}
+
 export async function getHistoricalCalibrationAdjustments(): Promise<Map<string, number>> {
   const rows = await db
     .prepare(

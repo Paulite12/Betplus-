@@ -18,6 +18,11 @@ import {
   verifySignedAnonSessionToken,
 } from './customTickets';
 import { computeLegSetHash } from './ticketEngine';
+import { before as __s44Before, after as __s44After } from 'node:test';
+import { enableSyntheticTierAForTests, resetSyntheticTierAForTests } from '../testing/mockValidatedTierA';
+__s44Before(() => enableSyntheticTierAForTests());
+__s44After(() => resetSyntheticTierAForTests());
+
 
 function makePred(
   id: string,

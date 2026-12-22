@@ -15,6 +15,7 @@ import type {
   AnalyzedPrediction,
   BackgroundJobRecord,
   DeskScorecardResponse,
+  MeasuredLiftResponse,
   ModelValidationRegistryRow,
   SportyBetApprovalStatus,
   SportyBetDeskResponse,
@@ -84,6 +85,21 @@ export function SportyBetDesk({
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [deskData, setDeskData] = useState<SportyBetDeskResponse | null>(null);
   const [scorecard, setScorecard] = useState<DeskScorecardResponse | null>(null);
+  const [measuredLift, setMeasuredLift] = useState<MeasuredLiftResponse | null>(null);
+  const [marketBlends, setMarketBlends] = useState<Array<{
+    sport: string;
+    marketFamily: string;
+    selectionSide: string;
+    lineBucket: string;
+    sampleSize: number;
+    marketOnlyBrier: number | null;
+    modelOnlyBrier: number | null;
+    walkForwardBlendBrier: number | null;
+    skillBlendVsMarket: number | null;
+    activeWeight: number;
+    useBlend: boolean;
+    deViggedBaselineAvailable: boolean;
+  }>>([]);
   const [dailyPredictions, setDailyPredictions] = useState<AnalyzedPrediction[]>([]);
   const [historyData, setHistoryData] = useState<SportyBetHistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -147,11 +163,13 @@ export function SportyBetDesk({
       setLoading(true);
       try {
         const target = dateKeyToLoad || 'today';
-        const [deskRes, dailyRes, valRes, scoreRes] = await Promise.all([
+        const [deskRes, dailyRes, valRes, scoreRes, liftRes, blendRes] = await Promise.all([
           fetch(`/api/sportybet/desk/${target}`),
           fetch(`/api/daily/${target}`),
           fetch('/api/models/validation-registry'),
           fetch('/api/sportybet/scorecard'),
+          fetch('/api/diagnostics/measured-lift'),
+          fetch('/api/models/market-blends'),
         ]);
         if (deskRes.ok) {
           const data = (await deskRes.json()) as SportyBetDeskResponse;
@@ -168,6 +186,14 @@ export function SportyBetDesk({
         if (scoreRes.ok) {
           const scoreData = (await scoreRes.json()) as DeskScorecardResponse;
           setScorecard(scoreData);
+        }
+        if (liftRes.ok) {
+          const liftData = (await liftRes.json()) as MeasuredLiftResponse;
+          setMeasuredLift(liftData);
+        }
+        if (blendRes.ok) {
+          const blendData = (await blendRes.json()) as { rows?: typeof marketBlends };
+          setMarketBlends(blendData.rows ?? []);
         }
         await fetchHistory();
       } finally {
@@ -1838,6 +1864,73 @@ export function SportyBetDesk({
             Auto-disable triggers on Supported after n ≥ {scorecard.thresholds.minSettledForAutoDisable} settled legs if Brier &gt;{' '}
             {scorecard.thresholds.maxBrierScore.toFixed(2)}, ROI &lt; {(scorecard.thresholds.minRoi * 100).toFixed(0)}%, or actual hit rate falls &gt;{' '}
             {(scorecard.thresholds.maxCalibrationGap * 100).toFixed(0)}pp below predicted.
+          </div>
+        )}
+      </section>
+
+      {/* Stage 4.4 Measured Lift & Walk-Forward Blend Status */}
+      <section
+        data-testid="measured-lift-panel"
+        className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+            Measured Lift &amp; Market-Aware Blend Audit
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+            Compares BetPulse-retained picks against all settled picks from each source (hit rate, Brier score, flat-unit ROI). No lift is claimed without positive out-of-sample evidence.
+          </p>
+        </div>
+        {measuredLift && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+                <tr>
+                  <th className="px-5 py-2.5 font-medium">Source</th>
+                  <th className="px-3 py-2.5 text-right font-medium">All (n)</th>
+                  <th className="px-3 py-2.5 text-right font-medium">All Hit / Brier / ROI</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Retained (n)</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Retained Hit / Brier / ROI</th>
+                  <th className="px-5 py-2.5 text-right font-medium">Lift (Hit / Brier / ROI)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {measuredLift.bySource.map((row) => (
+                  <tr key={row.sourceId}>
+                    <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">
+                      {row.sourceId}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-600 dark:text-slate-300">
+                      {row.allPicks.sampleSize}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-600 dark:text-slate-300">
+                      {row.allPicks.hitRate !== null ? `${(row.allPicks.hitRate * 100).toFixed(1)}%` : '—'} /{' '}
+                      {row.allPicks.brierScore !== null ? row.allPicks.brierScore.toFixed(4) : '—'} /{' '}
+                      {row.allPicks.roi !== null ? `${row.allPicks.roi >= 0 ? '+' : ''}${(row.allPicks.roi * 100).toFixed(1)}%` : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-600 dark:text-slate-300">
+                      {row.retainedPicks.sampleSize}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-600 dark:text-slate-300">
+                      {row.retainedPicks.hitRate !== null ? `${(row.retainedPicks.hitRate * 100).toFixed(1)}%` : '—'} /{' '}
+                      {row.retainedPicks.brierScore !== null ? row.retainedPicks.brierScore.toFixed(4) : '—'} /{' '}
+                      {row.retainedPicks.roi !== null ? `${row.retainedPicks.roi >= 0 ? '+' : ''}${(row.retainedPicks.roi * 100).toFixed(1)}%` : '—'}
+                    </td>
+                    <td className="px-5 py-2.5 text-right text-slate-700 dark:text-slate-200">
+                      {row.hitRateLift !== null ? `${row.hitRateLift >= 0 ? '+' : ''}${(row.hitRateLift * 100).toFixed(1)}pp` : '—'} /{' '}
+                      {row.brierLift !== null ? `${row.brierLift >= 0 ? '+' : ''}${row.brierLift.toFixed(4)}` : '—'} /{' '}
+                      {row.roiLift !== null ? `${row.roiLift >= 0 ? '+' : ''}${(row.roiLift * 100).toFixed(1)}%` : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {marketBlends.length > 0 && (
+          <div className="border-t border-slate-100 px-5 py-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            Walk-forward model/market blend active families:{' '}
+            {marketBlends.filter((b) => b.useBlend).length} / {marketBlends.filter((b) => b.deViggedBaselineAvailable).length} closing-odds families beat or matched the de-vigged market (remaining families default to market-based w=0).
           </div>
         )}
       </section>
