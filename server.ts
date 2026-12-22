@@ -97,6 +97,14 @@ import {
   getNonFootballResearchOverview,
 } from './server/engine/nonFootballResearch';
 import {
+  evaluateMatchWithPersistedRatings,
+  getRatingsLeagueSummary,
+  getRatingsMaxAgeDays,
+  loadCachedRatingPool,
+  refreshEntityRatings,
+} from './server/engine/ratingsEngine';
+import { buildFootballRejectionBreakdown } from './server/engine/footballRejectionBreakdown';
+import {
   buildBlockedSportMarketReadiness,
   evaluateSourceCalibratedTierB,
   getTopCalibrationSegments,
@@ -633,6 +641,27 @@ async function startServer() {
     })
   );
 
+  app.get(
+    '/api/admin/ratings/summary',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const summary = await getRatingsLeagueSummary();
+      res.json({ ok: true, maxAgeDays: getRatingsMaxAgeDays(), leagues: summary });
+    })
+  );
+
+  app.post(
+    '/api/admin/ratings/refresh',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const includeHistoricalSeed = Boolean(req.body?.includeHistoricalSeed);
+      const outcome = await refreshEntityRatings({ includeHistoricalSeed });
+      res.json({ ok: true, maxAgeDays: getRatingsMaxAgeDays(), ...outcome });
+    })
+  );
+
   app.post(
     '/api/admin/backfill-history/revert',
     requireAdminIfConfigured,
@@ -985,26 +1014,42 @@ async function startServer() {
         return;
       }
 
-      const [report, rawCountsBySource, rawPredictionsAnalyzed, rawPredictions, sportybetVerifications] =
-        await Promise.all([
-          getDailyReport(dateKey),
-          getRawCountsBySource(dateKey),
-          getAnalyzedPredictionsByDate(dateKey, { limit: predLimit, offset: predOffset }),
-          includeRaw
-            ? getRawPredictionsByDate(dateKey, {
-                limit: rawLimit,
-                offset: rawOffset,
-                includeExtraContext: includeRawContext,
-              })
-            : Promise.resolve([]),
-          getSportyBetVerificationsByDate(dateKey),
-        ]);
+      const [
+        report,
+        rawCountsBySource,
+        rawPredictionsAnalyzed,
+        rawPredictions,
+        sportybetVerifications,
+        ratingPool,
+        ratingsSummary,
+      ] = await Promise.all([
+        getDailyReport(dateKey),
+        getRawCountsBySource(dateKey),
+        getAnalyzedPredictionsByDate(dateKey, { limit: predLimit, offset: predOffset }),
+        includeRaw
+          ? getRawPredictionsByDate(dateKey, {
+              limit: rawLimit,
+              offset: rawOffset,
+              includeExtraContext: includeRawContext,
+            })
+          : Promise.resolve([]),
+        getSportyBetVerificationsByDate(dateKey),
+        loadCachedRatingPool(),
+        getRatingsLeagueSummary(),
+      ]);
 
-      // Attach Stage 4.2 experimental / source-only assessments for non-football picks (read-only; never alters Desk eligibility)
+      const maxAgeDays = getRatingsMaxAgeDays();
+      // Attach Stage 4.2 experimental / stale / source-only assessments for non-football picks (read-only; never alters Desk eligibility)
       const predictions = rawPredictionsAnalyzed.map((p) => {
-        const experimentalAssessment = buildExperimentalNonFootballAssessment(p);
+        const matchRating = evaluateMatchWithPersistedRatings(p, ratingPool, {
+          maxAgeDays,
+          referenceDateKey: dateKey,
+        });
+        const experimentalAssessment = buildExperimentalNonFootballAssessment(p, matchRating);
         return experimentalAssessment ? { ...p, experimentalAssessment } : p;
       });
+
+      const footballRejectionBreakdown = buildFootballRejectionBreakdown(rawPredictionsAnalyzed);
 
       res.json({
         dateKey,
@@ -1015,6 +1060,8 @@ async function startServer() {
         rawCountsBySource,
         sportybetVerifications,
         nonFootballResearch,
+        footballRejectionBreakdown,
+        ratingsSummary,
       });
     })
   );
@@ -2313,6 +2360,19 @@ async function startServer() {
     void (async () => {
       try {
         await initDatabase();
+        void (async () => {
+          const existing = await getRatingsLeagueSummary();
+          if (existing.length === 0) {
+            console.log('[ratings] entity_ratings empty on startup; seeding open historical datasets + live feeds...');
+            const seeded = await refreshEntityRatings({ includeHistoricalSeed: true });
+            console.log(
+              '[ratings] Initial seed complete:',
+              seeded.results.map((r) => `${r.leagueKey}:${r.matchesApplied}m/${r.entitiesUpdated}e${r.skippedReason ? ` (${r.skippedReason})` : ''}`).join(', ')
+            );
+          }
+        })().catch((err) => {
+          console.warn('[ratings] Startup seed warning:', err);
+        });
         await startSchedulers();
         await ensureTodayDataOnStartup();
       } catch (err) {

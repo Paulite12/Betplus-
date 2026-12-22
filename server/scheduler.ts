@@ -33,6 +33,7 @@ import {
   updateScanLog,
 } from './db';
 import { analyzeCandidates } from './engine/analyzer';
+import { refreshEntityRatings } from './engine/ratingsEngine';
 import { runResultsVerification } from './engine/resultsTracker';
 import { buildScanDiagnostics } from './engine/scanDiagnostics';
 import {
@@ -708,11 +709,19 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
         checkpointPatch: { message: 'Querying independent score providers...' },
       });
       const summary = await runScheduledResultsCheck(payload.targetDateKey);
+      // Incrementally update persisted non-football Elo ratings from free live feeds (non-blocking)
+      let ratingsApplied = 0;
+      try {
+        const ratRes = await refreshEntityRatings({ includeHistoricalSeed: false });
+        ratingsApplied = ratRes.results.reduce((s, r) => s + r.matchesApplied, 0);
+      } catch (err) {
+        console.warn('[ratingsEngine] Incremental live update skipped:', err instanceof Error ? err.message : err);
+      }
       await completeBackgroundJob({
         jobId: job.id,
         workerId: WORKER_ID,
-        summary: `Results verification complete: ${summary.checked} checked, ${summary.settled} settled, ${summary.unconfirmed} unconfirmed, ${summary.stillPending} pending.`,
-        checkpointPatch: { details: summary },
+        summary: `Results verification complete: ${summary.checked} checked, ${summary.settled} settled, ${summary.unconfirmed} unconfirmed, ${summary.stillPending} pending${ratingsApplied > 0 ? `, ${ratingsApplied} rating matches applied` : ''}.`,
+        checkpointPatch: { details: { ...summary, ratingsMatchesApplied: ratingsApplied } },
       });
       return;
     }

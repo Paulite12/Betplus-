@@ -51,6 +51,8 @@ export const ALL_PUBLIC_TABLES = [
   'result_retry_queue',
   'daily_immutable_reports',
   'backfill_audit_log',
+  'entity_ratings',
+  'rating_matches_applied',
 ] as const;
 
 export const BASELINE_UP_STATEMENTS: string[] = [

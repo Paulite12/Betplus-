@@ -298,8 +298,36 @@ export interface NonFootballResearchOverview {
   sources: NonFootballResearchSourceRow[];
 }
 
+export interface NonFootballMatchRatingDetail {
+  matched: boolean;
+  matchStatus: 'MATCHED' | 'STALE' | 'UNMATCHED_ENTITY' | 'AMBIGUOUS_ENTITY' | 'NO_DATASET';
+  homeEntityName: string | null;
+  awayEntityName: string | null;
+  homeElo: number | null;
+  awayElo: number | null;
+  homeMatchesPlayed: number | null;
+  awayMatchesPlayed: number | null;
+  homeAsOfDate: string | null;
+  awayAsOfDate: string | null;
+  oldestAsOfDate: string | null;
+  ageDays: number | null;
+  maxAgeDays: number;
+  surfaceUsed: string | null;
+  homeAdvantageApplied: number | null;
+  pHome: number | null;
+  pAway: number | null;
+  selectedDirection: 'HOME' | 'AWAY' | 'MATCH_WINNER_REFERENCE';
+  independentProbability: number | null;
+  sourceName: string | null;
+  sourceLicense: string | null;
+  note: string;
+}
+
 export interface ExperimentalNonFootballAssessment {
-  badge: 'Experimental (not validated)' | 'No independent data: source-only';
+  badge:
+    | 'Experimental (not validated)'
+    | 'No independent data: source-only'
+    | 'No independent data (stale)';
   hasIndependentData: boolean;
   leagueLabel: string;
   modelName: string | null;
@@ -313,6 +341,53 @@ export interface ExperimentalNonFootballAssessment {
   missingDataReason: string | null;
   ineligibleReason: string;
   backtest: NonFootballBacktestMetrics | null;
+  matchRating?: NonFootballMatchRatingDetail | null;
+}
+
+export type FootballRejectionReasonCode =
+  | 'MISSING_STATS_OR_DEFAULT_PROB'
+  | 'AI_REVIEW_REJECTED'
+  | 'NEGATIVE_EV'
+  | 'HIGH_VARIANCE_RISKY'
+  | 'MODEL_CONFLICT'
+  | 'MARKET_UNMODELLED'
+  | 'MODEL_TESTED_NOT_VALIDATED'
+  | 'OTHER';
+
+export interface FootballRejectionBreakdown {
+  totalFootball: number;
+  qualified: number;
+  nonQualified: number;
+  byDecision: {
+    RISKY: number;
+    SOURCE_ONLY: number;
+    REJECTED: number;
+  };
+  reasons: Array<{
+    code: FootballRejectionReasonCode;
+    label: string;
+    primaryCount: number;
+    triggeredCount: number;
+    sharePercent: number;
+  }>;
+  byMarket: Array<{
+    market: string;
+    count: number;
+    topReasonCode: FootballRejectionReasonCode;
+    topReasonLabel: string;
+  }>;
+}
+
+export interface RatingsLeagueSummary {
+  sport: string;
+  leagueKey: string;
+  entitiesCount: number;
+  matchesApplied: number;
+  latestMatchDate: string | null;
+  oldestMatchDate: string | null;
+  staleEntitiesCount: number;
+  maxAgeDays: number;
+  sourceLicense: string;
 }
 
 export interface BackfillPreviewReport {

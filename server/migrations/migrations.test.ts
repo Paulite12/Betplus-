@@ -11,6 +11,7 @@ import {
 } from './stage4CompleteUpgrade';
 import { STAGE3_UP_STATEMENTS } from './stage3Collection';
 import { STAGE4_UP_STATEMENTS } from './stage4BetBuilder';
+import { RATINGS_STORE_UP_STATEMENTS } from './ratingsStore';
 import { FRESH_DB_MIGRATION_ORDER } from './runner';
 import { resolvePostgresSslConfig } from '../postgresDb';
 
@@ -121,6 +122,7 @@ test('fresh PostgreSQL boot order creates all tables before ALTER/INDEX/TRIGGER/
     'durable_jobs_schema',
     'stage3_collection_schema',
     'stage4_bet_builder_schema',
+    'entity_ratings_store_v1',
     'stage4_complete_upgrade_and_rls',
   ]);
 
@@ -144,6 +146,7 @@ test('fresh PostgreSQL boot order creates all tables before ALTER/INDEX/TRIGGER/
     ...DURABLE_JOBS_STATEMENTS,
     ...STAGE3_UP_STATEMENTS,
     ...STAGE4_UP_STATEMENTS,
+    ...RATINGS_STORE_UP_STATEMENTS,
     ...STAGE4_COMPLETE_UP_STATEMENTS,
     ...buildRlsHardeningStatements(ALL_PUBLIC_TABLES),
   ];

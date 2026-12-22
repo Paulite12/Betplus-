@@ -4,6 +4,7 @@ import type {
   AnalyzedPrediction,
   ExperimentalNonFootballAssessment,
   NonFootballBacktestMetrics,
+  NonFootballMatchRatingDetail,
   NonFootballResearchOverview,
   NonFootballSourceAuditEntry,
 } from '../../src/types/prediction';
@@ -464,7 +465,8 @@ export function buildExperimentalNonFootballAssessment(
   prediction: Pick<
     AnalyzedPrediction,
     'sport' | 'competition' | 'market' | 'decision' | 'tier' | 'modelEvaluation'
-  >
+  >,
+  matchRating: NonFootballMatchRatingDetail | null = null
 ): ExperimentalNonFootballAssessment | null {
   const sport = (prediction.sport || '').trim();
   if (!sport || sport.toLowerCase() === 'football' || sport.toLowerCase() === 'unknown') {
@@ -481,55 +483,131 @@ export function buildExperimentalNonFootballAssessment(
     prediction.decision === 'PUBLISHED' &&
     (prediction.tier === 'TIER_A' || prediction.tier === 'TIER_B');
 
-  // If an audited league has verified historical results + zero-odds backtest, show Experimental badge.
-  if (audit && audit.verifiedFreeSource && backtest) {
-    const evidenceFor: string[] = [
-      `Verified historical results: ${audit.provider} (${backtest.totalHistoricalMatches.toLocaleString()} matches, ${backtest.minDate} to ${backtest.maxDate}).`,
-      `Zero-odds walk-forward Elo backtest (${backtest.sampleSize.toLocaleString()} OOS): ${(backtest.hitRate * 100).toFixed(1)}% hit rate, Brier ${backtest.brierScore.toFixed(4)} vs ${backtest.baselineBrier.toFixed(4)} baseline (${backtest.skillVsBaseline >= 0 ? '+' : ''}${(backtest.skillVsBaseline * 100).toFixed(1)}% skill, ECE ${backtest.ece.toFixed(4)}).`,
-    ];
-    if (hasModelProb) {
+  // Freshness gate override: if persisted ratings matched both entities but oldest rating exceeds limit, withhold probability.
+  if (matchRating && matchRating.matchStatus === 'STALE') {
+    const compLabel = audit?.league || prediction.competition || sport;
+    const staleDetail = `Rating as-of: ${matchRating.homeEntityName ?? 'Home'} ${matchRating.homeAsOfDate ?? 'unknown'} (${matchRating.homeMatchesPlayed ?? 0} matches) / ${matchRating.awayEntityName ?? 'Away'} ${matchRating.awayAsOfDate ?? 'unknown'} (${matchRating.awayMatchesPlayed ?? 0} matches) — oldest rating is ${matchRating.ageDays ?? '?'} days old (> ${matchRating.maxAgeDays}-day freshness limit).`;
+    return {
+      badge: 'No independent data (stale)',
+      hasIndependentData: false,
+      leagueLabel: compLabel,
+      modelName: backtest?.modelName ?? 'Zero-odds Elo',
+      usesOdds: false,
+      sourceName: matchRating.sourceName ?? audit?.provider ?? null,
+      termsStatus: audit?.termsStatus ?? 'NON_COMMERCIAL_OPEN_DATA',
+      terms: matchRating.sourceLicense ?? audit?.terms ?? null,
+      recencyNote: staleDetail,
+      evidenceFor: backtest
+        ? [
+            `Historical dataset verified (${backtest.totalHistoricalMatches.toLocaleString()} matches), but live ratings exceeded the ${matchRating.maxAgeDays}-day freshness gate.`,
+          ]
+        : [],
+      evidenceAgainst: [
+        staleDetail,
+        ...(backtest ? [backtest.deViggedBaselineNote] : []),
+      ],
+      missingDataReason: staleDetail,
+      ineligibleReason: `Desk eligibility unchanged: ratings are stale (>${matchRating.maxAgeDays} days) so no live independent probability is issued.`,
+      backtest,
+      matchRating,
+    };
+  }
+
+  // Strict matching guard: unmatched or ambiguous entity gets NO independent probability analysis.
+  if (
+    matchRating &&
+    (matchRating.matchStatus === 'UNMATCHED_ENTITY' ||
+      matchRating.matchStatus === 'AMBIGUOUS_ENTITY')
+  ) {
+    const compLabel = audit?.league || prediction.competition || sport;
+    return {
+      badge: 'No independent data: source-only',
+      hasIndependentData: false,
+      leagueLabel: compLabel,
+      modelName: null,
+      usesOdds: false,
+      sourceName: matchRating.sourceName ?? audit?.provider ?? null,
+      termsStatus: audit?.termsStatus ?? 'NO_VERIFIED_FREE_SOURCE',
+      terms: matchRating.sourceLicense ?? audit?.terms ?? null,
+      recencyNote: audit?.recency ?? 'Unmatched under strict identity check',
+      evidenceFor: [],
+      evidenceAgainst: [
+        matchRating.note,
+        ...(backtest ? [backtest.deViggedBaselineNote] : []),
+      ],
+      missingDataReason: matchRating.note,
+      ineligibleReason:
+        'Desk eligibility unchanged: strict player/team matching did not uniquely match both sides, so no independent probability was computed.',
+      backtest,
+      matchRating,
+    };
+  }
+
+  // If an audited league has verified historical results + zero-odds backtest (or fresh matched Elo), show Experimental badge.
+  if ((audit && audit.verifiedFreeSource && backtest) || (matchRating && matchRating.matchStatus === 'MATCHED')) {
+    const evidenceFor: string[] = [];
+    if (matchRating && matchRating.matchStatus === 'MATCHED' && matchRating.independentProbability !== null) {
+      const adjLabel = matchRating.surfaceUsed
+        ? `65% overall / 35% ${matchRating.surfaceUsed}`
+        : matchRating.homeAdvantageApplied
+          ? `+${matchRating.homeAdvantageApplied} home Elo`
+          : 'overall Elo';
+      evidenceFor.push(
+        `Zero-odds per-match Elo (${adjLabel}): ${(matchRating.independentProbability * 100).toFixed(1)}% (${matchRating.selectedDirection === 'MATCH_WINNER_REFERENCE' ? 'match-winner ref for home side' : `selected ${matchRating.selectedDirection.toLowerCase()}`}) — ${matchRating.homeEntityName} ${matchRating.homeElo} (${matchRating.homeMatchesPlayed} matches, as-of ${matchRating.homeAsOfDate}) vs ${matchRating.awayEntityName} ${matchRating.awayElo} (${matchRating.awayMatchesPlayed} matches, as-of ${matchRating.awayAsOfDate}).`
+      );
+    }
+    if (backtest && audit) {
+      evidenceFor.push(
+        `Verified historical results: ${audit.provider} (${backtest.totalHistoricalMatches.toLocaleString()} matches, ${backtest.minDate} to ${backtest.maxDate}).`,
+        `Zero-odds walk-forward Elo backtest (${backtest.sampleSize.toLocaleString()} OOS): ${(backtest.hitRate * 100).toFixed(1)}% hit rate, Brier ${backtest.brierScore.toFixed(4)} vs ${backtest.baselineBrier.toFixed(4)} baseline (${backtest.skillVsBaseline >= 0 ? '+' : ''}${(backtest.skillVsBaseline * 100).toFixed(1)}% skill, ECE ${backtest.ece.toFixed(4)}).`
+      );
+    }
+    if (hasModelProb && !(matchRating && matchRating.matchStatus === 'MATCHED')) {
       evidenceFor.push(
         `Independent fixture estimate available: ${((prediction.modelEvaluation!.modelProbability ?? 0) * 100).toFixed(1)}% (zero odds used in rating model).`
       );
     }
 
-    const evidenceAgainst: string[] = [
-      backtest.deViggedBaselineNote,
-      `Source terms: ${audit.terms}`,
-    ];
-    if (audit.league === 'DEL2 (Germany)' || backtest.sampleSize < 100) {
+    const evidenceAgainst: string[] = [];
+    if (backtest) evidenceAgainst.push(backtest.deViggedBaselineNote);
+    if (audit) evidenceAgainst.push(`Source terms: ${audit.terms}`);
+    if (audit?.league === 'DEL2 (Germany)' || (backtest && backtest.sampleSize < 100)) {
       evidenceAgainst.push(
-        `Insufficient recency/sample size (${backtest.sampleSize} OOS pairs; ${audit.recency}).`
+        `Insufficient recency/sample size (${backtest?.sampleSize ?? 0} OOS pairs; ${audit?.recency ?? ''}).`
       );
     }
-    if (!hasModelProb) {
+    if (!hasModelProb && !(matchRating && matchRating.matchStatus === 'MATCHED')) {
       evidenceAgainst.push(
-        'No live fixture-level player/team rating lookup matched for this specific matchup yet.'
+        matchRating?.note || 'No live fixture-level player/team rating lookup matched for this specific matchup yet.'
       );
     }
-    if (audit.termsStatus === 'OPT_IN_UNOFFICIAL_FEED') {
+    if (audit?.termsStatus === 'OPT_IN_UNOFFICIAL_FEED') {
       evidenceAgainst.push(
         'Feed is undocumented/opt-in only (disabled by default unless explicitly enabled).'
       );
     }
 
+    const leagueLabel = audit?.league || prediction.competition || sport;
     return {
       badge: 'Experimental (not validated)',
       hasIndependentData: true,
-      leagueLabel: audit.league,
-      modelName: backtest.modelName,
+      leagueLabel,
+      modelName: backtest?.modelName ?? 'Zero-odds Elo',
       usesOdds: false,
-      sourceName: audit.provider,
-      termsStatus: audit.termsStatus,
-      terms: audit.terms,
-      recencyNote: audit.recency,
+      sourceName: matchRating?.sourceName ?? audit?.provider ?? null,
+      termsStatus: audit?.termsStatus ?? 'NON_COMMERCIAL_OPEN_DATA',
+      terms: matchRating?.sourceLicense ?? audit?.terms ?? null,
+      recencyNote: matchRating?.oldestAsOfDate
+        ? `Ratings as-of ${matchRating.oldestAsOfDate} (${matchRating.ageDays ?? 0}d old, limit ${matchRating.maxAgeDays}d)`
+        : audit?.recency ?? null,
       evidenceFor,
       evidenceAgainst,
       missingDataReason: null,
       ineligibleReason: isNbaOrNhlValidated
         ? 'Already eligible through validated model scope.'
-        : `Desk eligibility unchanged: ${audit.league} is research-only (${audit.missingForValidation}).`,
+        : `Desk eligibility unchanged: ${leagueLabel} is research-only (${audit?.missingForValidation ?? 'lacks closing-odds benchmark and confirmed settlement'}).`,
       backtest,
+      matchRating,
     };
   }
 
@@ -567,6 +645,7 @@ export function buildExperimentalNonFootballAssessment(
     ineligibleReason:
       'Desk eligibility unchanged: lacks verified independent historical data, de-vigged odds benchmark, and confirmed settlement.',
     backtest: null,
+    matchRating,
   };
 }
 

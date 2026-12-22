@@ -13,11 +13,17 @@ import {
   getMigrationCatalog,
 } from './stage4CompleteUpgrade';
 
+import {
+  RATINGS_STORE_MIGRATION_VERSION,
+  ensureRatingsSchema,
+} from './ratingsStore';
+
 export const FRESH_DB_MIGRATION_ORDER = [
   'baseline_core_schema',
   'durable_jobs_schema',
   'stage3_collection_schema',
   'stage4_bet_builder_schema',
+  'entity_ratings_store_v1',
   'stage4_complete_upgrade_and_rls',
 ] as const;
 
@@ -60,6 +66,7 @@ export async function runAllMigrationsWithLock(): Promise<MigrationStatusReport>
     await ensureDurableJobsSchema();
     await ensureStage3SchemaAndSeed();
     await ensureStage4SchemaAndMigrate();
+    await ensureRatingsSchema();
     await ensureStage4CompleteUpgrade();
   });
 
@@ -92,6 +99,7 @@ export async function inspectSchemaAndRlsStatus(): Promise<MigrationStatusReport
         BASELINE_MIGRATION_VERSION,
         STAGE4_COMPLETE_MIGRATION_VERSION,
         AUTO_BOOKING_CODES_MIGRATION_VERSION,
+        RATINGS_STORE_MIGRATION_VERSION,
       ],
       missingTables: [...ALL_PUBLIC_TABLES],
       rlsUnprotectedTables: [...ALL_PUBLIC_TABLES],

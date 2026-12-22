@@ -217,9 +217,11 @@ export function PredictionCard({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span
                 className={`font-semibold ${
-                  prediction.experimentalAssessment.hasIndependentData
+                  prediction.experimentalAssessment.badge === 'Experimental (not validated)'
                     ? 'text-amber-700 dark:text-amber-400'
-                    : 'text-slate-600 dark:text-slate-300'
+                    : prediction.experimentalAssessment.badge === 'No independent data (stale)'
+                      ? 'text-rose-700 dark:text-rose-400'
+                      : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
                 {prediction.experimentalAssessment.badge}
@@ -237,6 +239,38 @@ export function PredictionCard({
                 </>
               )}
             </div>
+            {prediction.experimentalAssessment.matchRating &&
+              (prediction.experimentalAssessment.matchRating.matchStatus === 'MATCHED' ||
+                prediction.experimentalAssessment.matchRating.matchStatus === 'STALE') && (
+                <p className="font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-300">
+                  {prediction.experimentalAssessment.matchRating.matchStatus === 'MATCHED' &&
+                  prediction.experimentalAssessment.matchRating.independentProbability !== null ? (
+                    <>
+                      Zero-odds Elo Prob:{' '}
+                      <strong className="text-slate-900 dark:text-white">
+                        {(
+                          prediction.experimentalAssessment.matchRating.independentProbability * 100
+                        ).toFixed(1)}
+                        %
+                      </strong>
+                      {prediction.experimentalAssessment.matchRating.surfaceUsed
+                        ? ` (${prediction.experimentalAssessment.matchRating.surfaceUsed} adj)`
+                        : prediction.experimentalAssessment.matchRating.homeAdvantageApplied
+                          ? ` (+${prediction.experimentalAssessment.matchRating.homeAdvantageApplied} home)`
+                          : ''}{' '}
+                      ·{' '}
+                    </>
+                  ) : null}
+                  {prediction.experimentalAssessment.matchRating.homeEntityName}:{' '}
+                  {prediction.experimentalAssessment.matchRating.homeElo} (
+                  {prediction.experimentalAssessment.matchRating.homeMatchesPlayed} matches, as-of{' '}
+                  {prediction.experimentalAssessment.matchRating.homeAsOfDate ?? '—'}) ·{' '}
+                  {prediction.experimentalAssessment.matchRating.awayEntityName}:{' '}
+                  {prediction.experimentalAssessment.matchRating.awayElo} (
+                  {prediction.experimentalAssessment.matchRating.awayMatchesPlayed} matches, as-of{' '}
+                  {prediction.experimentalAssessment.matchRating.awayAsOfDate ?? '—'})
+                </p>
+              )}
             <p className="text-slate-600 dark:text-slate-400">
               <span className="font-semibold text-slate-700 dark:text-slate-300">Why not ticket-eligible:</span>{' '}
               {prediction.experimentalAssessment.ineligibleReason}

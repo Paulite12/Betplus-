@@ -3,7 +3,9 @@ import { AlertCircle, ChevronDown, ChevronUp, Play, Search, Sun, Moon } from 'lu
 import type {
   AnalyzedPrediction,
   DailyReport,
+  FootballRejectionBreakdown,
   NonFootballResearchOverview,
+  RatingsLeagueSummary,
   RawPrediction,
   ScanDiagnosticsReport,
   SourceCoverageReport,
@@ -27,6 +29,8 @@ interface DailyDashboardProps {
   rawPredictions: RawPrediction[];
   rawCountsBySource?: Record<string, number>;
   nonFootballResearch?: NonFootballResearchOverview | null;
+  footballRejectionBreakdown?: FootballRejectionBreakdown | null;
+  ratingsSummary?: RatingsLeagueSummary[];
   diagnostics?: ScanDiagnosticsReport | null;
   sportybetVerifications?: SportyBetVerificationRecord[];
   loading: boolean;
@@ -51,6 +55,8 @@ export function DailyDashboard({
   rawPredictions,
   rawCountsBySource = {},
   nonFootballResearch = null,
+  footballRejectionBreakdown = null,
+  ratingsSummary = [],
   diagnostics = null,
   sportybetVerifications = [],
   loading,
@@ -501,6 +507,91 @@ export function DailyDashboard({
             ))
           )}
 
+          {footballRejectionBreakdown && footballRejectionBreakdown.nonQualified > 0 && (
+            <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+              <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                    Football Non-Qualification Reason-Code Breakdown
+                  </h2>
+                  <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                    {footballRejectionBreakdown.qualified} qualified ·{' '}
+                    {footballRejectionBreakdown.nonQualified} excluded of{' '}
+                    {footballRejectionBreakdown.totalFootball} analyzed (
+                    {footballRejectionBreakdown.byDecision.REJECTED} rejected ·{' '}
+                    {footballRejectionBreakdown.byDecision.SOURCE_ONLY} source-only ·{' '}
+                    {footballRejectionBreakdown.byDecision.RISKY} high risk)
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Primary reason sums to {footballRejectionBreakdown.nonQualified}; triggered count reflects overlapping filters on the same pick.
+                </p>
+              </div>
+              <div className="grid gap-0 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+                <div className="lg:col-span-3 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                      <tr>
+                        <th className="px-4 py-2 font-medium">Reason Code</th>
+                        <th className="px-3 py-2 font-medium">Explanation</th>
+                        <th className="px-3 py-2 font-medium text-right">Primary</th>
+                        <th className="px-3 py-2 font-medium text-right">Share</th>
+                        <th className="px-4 py-2 font-medium text-right">Triggered</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {footballRejectionBreakdown.reasons.map((row) => (
+                        <tr key={row.code}>
+                          <td className="px-4 py-2 font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                            {row.code}
+                          </td>
+                          <td className="px-3 py-2 text-slate-600 dark:text-slate-400">
+                            {row.label}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                            {row.primaryCount}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {row.sharePercent.toFixed(1)}%
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                            {row.triggeredCount}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="lg:col-span-2 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                      <tr>
+                        <th className="px-4 py-2 font-medium">Market Family</th>
+                        <th className="px-3 py-2 font-medium text-right">Excluded</th>
+                        <th className="px-4 py-2 font-medium">Top Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {footballRejectionBreakdown.byMarket.map((m) => (
+                        <tr key={m.market}>
+                          <td className="px-4 py-2 font-medium text-slate-800 dark:text-slate-200">
+                            {m.market}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                            {m.count}
+                          </td>
+                          <td className="px-4 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                            {m.topReasonCode}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
+
           {nonFootballResearch && nonFootballResearch.sources.length > 0 && (
             <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
               <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
@@ -577,6 +668,52 @@ export function DailyDashboard({
                     })}
                   </tbody>
                 </table>
+              </div>
+              {ratingsSummary.length > 0 && (
+                <div className="border-t border-slate-200 px-5 py-3 text-xs dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/20">
+                  <div className="font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Persisted Entity Ratings Pool (PostgreSQL)
+                  </div>
+                  <div className="flex flex-wrap gap-x-5 gap-y-1 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+                    {ratingsSummary.map((rs) => (
+                      <span key={rs.leagueKey}>
+                        <strong className="text-slate-800 dark:text-slate-200">{rs.leagueKey}</strong>:{' '}
+                        {rs.entitiesCount.toLocaleString()} entities · {rs.matchesApplied.toLocaleString()} matches · latest{' '}
+                        {rs.latestMatchDate ?? '—'} · stale {rs.staleEntitiesCount}/{rs.entitiesCount} (&gt;{rs.maxAgeDays}d)
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="border-t border-slate-200 px-5 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                <strong>Data Attribution:</strong> Tennis datasets via{' '}
+                <a
+                  href="https://github.com/Kadantte/tennis_atp"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  Kadantte/tennis_atp
+                </a>{' '}
+                &amp;{' '}
+                <a
+                  href="https://github.com/Aneeshers/tennis-sackmann-archive"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  Aneeshers/tennis-sackmann-archive
+                </a>{' '}
+                (CC BY-NC-SA 4.0, non-commercial research with attribution). Ice Hockey (DEL/DEL2) via{' '}
+                <a
+                  href="https://www.openligadb.de"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  OpenLigaDB
+                </a>{' '}
+                (ODbL 1.0). Live tennis scores via ESPN public scoreboard.
               </div>
             </section>
           )}

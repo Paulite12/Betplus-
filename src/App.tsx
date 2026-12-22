@@ -3,7 +3,9 @@ import { Menu, Play, X } from 'lucide-react';
 import type {
   AnalyzedPrediction,
   DailyReport,
+  FootballRejectionBreakdown,
   NonFootballResearchOverview,
+  RatingsLeagueSummary,
   RawPrediction,
   ScanDiagnosticsReport,
   SportyBetVerificationRecord,
@@ -69,6 +71,8 @@ export default function App() {
   const [rawPredictions, setRawPredictions] = useState<RawPrediction[]>([]);
   const [rawCountsBySource, setRawCountsBySource] = useState<Record<string, number>>({});
   const [nonFootballResearch, setNonFootballResearch] = useState<NonFootballResearchOverview | null>(null);
+  const [footballRejectionBreakdown, setFootballRejectionBreakdown] = useState<FootballRejectionBreakdown | null>(null);
+  const [ratingsSummary, setRatingsSummary] = useState<RatingsLeagueSummary[]>([]);
   const [diagnostics, setDiagnostics] = useState<ScanDiagnosticsReport | null>(null);
   const [sportybetVerifications, setSportybetVerifications] = useState<SportyBetVerificationRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -100,6 +104,8 @@ export default function App() {
           rawPredictions: RawPrediction[];
           rawCountsBySource?: Record<string, number>;
           nonFootballResearch?: NonFootballResearchOverview | null;
+          footballRejectionBreakdown?: FootballRejectionBreakdown | null;
+          ratingsSummary?: RatingsLeagueSummary[];
           sportybetVerifications?: SportyBetVerificationRecord[];
         };
         setReport(d.report);
@@ -107,6 +113,8 @@ export default function App() {
         setRawPredictions(d.rawPredictions ?? []);
         setRawCountsBySource(d.rawCountsBySource ?? {});
         setNonFootballResearch(d.nonFootballResearch ?? null);
+        setFootballRejectionBreakdown(d.footballRejectionBreakdown ?? null);
+        setRatingsSummary(d.ratingsSummary ?? []);
         setSportybetVerifications(d.sportybetVerifications ?? []);
       }
       if (diagRes.ok) {
@@ -336,6 +344,8 @@ export default function App() {
             rawPredictions={rawPredictions}
             rawCountsBySource={rawCountsBySource}
             nonFootballResearch={nonFootballResearch}
+            footballRejectionBreakdown={footballRejectionBreakdown}
+            ratingsSummary={ratingsSummary}
             diagnostics={diagnostics}
             sportybetVerifications={sportybetVerifications}
             loading={loading}
@@ -368,7 +378,18 @@ export default function App() {
 
       <footer className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2">
         <span>BetPulse AI — Independent Multi-Sport Prediction, SportyBet Desk &amp; Results System</span>
-        <span>All probabilities are statistical estimates, never guarantees.</span>
+        <span>
+          Open data: Tennis via Sackmann forks (CC BY-NC-SA 4.0) · Ice Hockey via{' '}
+          <a
+            href="https://www.openligadb.de"
+            target="_blank"
+            rel="noreferrer"
+            className="underline hover:text-slate-700 dark:hover:text-slate-200"
+          >
+            OpenLigaDB
+          </a>{' '}
+          (ODbL 1.0). All probabilities are statistical estimates, never guarantees.
+        </span>
       </footer>
     </div>
   );
