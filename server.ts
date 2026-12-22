@@ -167,6 +167,12 @@ import {
   verifyAllSportyBetHistoryCodes,
   verifyExistingOrManualBookingCode,
 } from './server/sportybet/deskService';
+import { getDeskScorecardLegRows } from './server/db';
+import {
+  buildDeskScorecard,
+  checkAndPersistSupportedLaneAutoDisable,
+  resetSupportedLaneAutoDisable,
+} from './server/sportybet/deskScorecard';
 import type { Stage4RiskProfile, Stage4TargetTier } from './src/types/prediction';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1524,6 +1530,31 @@ async function startServer() {
         return;
       }
       res.json({ categories: await getSportyBetPerformance() });
+    })
+  );
+
+  app.get(
+    '/api/sportybet/scorecard',
+    asyncHandler(async (_req: Request, res: Response) => {
+      if (!isPostgresConfigured()) {
+        res.json(buildDeskScorecard([]));
+        return;
+      }
+      const legRows = await getDeskScorecardLegRows();
+      const scorecard = await checkAndPersistSupportedLaneAutoDisable(legRows);
+      res.json(scorecard);
+    })
+  );
+
+  app.post(
+    '/api/admin/supported-lane/reset',
+    requireAdminIfConfigured,
+    requireDatabaseConfigured,
+    asyncHandler(async (_req: Request, res: Response) => {
+      await resetSupportedLaneAutoDisable('admin');
+      const legRows = await getDeskScorecardLegRows();
+      const scorecard = await checkAndPersistSupportedLaneAutoDisable(legRows);
+      res.json({ ok: true, scorecard });
     })
   );
 

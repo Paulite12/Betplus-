@@ -14,6 +14,7 @@ import {
 import type {
   AnalyzedPrediction,
   BackgroundJobRecord,
+  DeskScorecardResponse,
   ModelValidationRegistryRow,
   SportyBetApprovalStatus,
   SportyBetDeskResponse,
@@ -82,6 +83,7 @@ export function SportyBetDesk({
   const [selectedDate, setSelectedDate] = useState<string>(lagosDateKey || 'today');
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [deskData, setDeskData] = useState<SportyBetDeskResponse | null>(null);
+  const [scorecard, setScorecard] = useState<DeskScorecardResponse | null>(null);
   const [dailyPredictions, setDailyPredictions] = useState<AnalyzedPrediction[]>([]);
   const [historyData, setHistoryData] = useState<SportyBetHistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -145,10 +147,11 @@ export function SportyBetDesk({
       setLoading(true);
       try {
         const target = dateKeyToLoad || 'today';
-        const [deskRes, dailyRes, valRes] = await Promise.all([
+        const [deskRes, dailyRes, valRes, scoreRes] = await Promise.all([
           fetch(`/api/sportybet/desk/${target}`),
           fetch(`/api/daily/${target}`),
           fetch('/api/models/validation-registry'),
+          fetch('/api/sportybet/scorecard'),
         ]);
         if (deskRes.ok) {
           const data = (await deskRes.json()) as SportyBetDeskResponse;
@@ -161,6 +164,10 @@ export function SportyBetDesk({
         if (valRes.ok) {
           const valData = (await valRes.json()) as { rows?: ModelValidationRegistryRow[] };
           setValidationRows(valData.rows ?? []);
+        }
+        if (scoreRes.ok) {
+          const scoreData = (await scoreRes.json()) as DeskScorecardResponse;
+          setScorecard(scoreData);
         }
         await fetchHistory();
       } finally {
@@ -1006,6 +1013,14 @@ export function SportyBetDesk({
                                 <div className="text-slate-700 dark:text-slate-300">
                                   {leg.market}: <strong>{leg.selection}</strong>
                                 </div>
+                                {leg.lane === 'SUPPORTED' && (
+                                  <div className="mt-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                    {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss rate{' '}
+                                    {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}% · EV{' '}
+                                    {formatEv(leg.legEvRaw ?? leg.pRaw * leg.odds - 1)} (cons{' '}
+                                    {formatEv(leg.legEvCons ?? leg.pCons * leg.odds - 1)})
+                                  </div>
+                                )}
                               </div>
                               <div className="text-right font-mono tabular-nums shrink-0">
                                 <div className="font-bold text-emerald-700 dark:text-emerald-400">{leg.odds.toFixed(2)}</div>
@@ -1338,7 +1353,16 @@ export function SportyBetDesk({
                                 </div>
                               </td>
                               <td className="px-3 py-2 text-slate-800 dark:text-slate-200">
-                                {leg.market}: <strong>{leg.selection}</strong>
+                                <div>
+                                  {leg.market}: <strong>{leg.selection}</strong>
+                                </div>
+                                {leg.lane === 'SUPPORTED' && (
+                                  <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                    {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss{' '}
+                                    {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}% · EV{' '}
+                                    {formatEv(leg.legEvRaw ?? leg.pRaw * leg.odds - 1)}
+                                  </div>
+                                )}
                               </td>
                               <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
                                 {(leg.pRaw * 100).toFixed(0)}% → {(leg.pCons * 100).toFixed(0)}%
@@ -1709,6 +1733,114 @@ export function SportyBetDesk({
         dateKey={effectiveDate || lagosDateKey}
         stage4Tickets={stage4Tickets}
       />
+
+      {/* Desk Scorecard: Predicted vs Actual Hit Rate, Brier Score, and ROI per lane */}
+      <section
+        data-testid="desk-lane-scorecard"
+        className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Desk Scorecard by Lane
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Predicted vs actual hit rate, Brier score, and flat-unit ROI for Value and Supported legs.
+            </p>
+          </div>
+          {scorecard && (
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              Supported lane:{' '}
+              <span
+                className={
+                  scorecard.supportedLaneAutoDisabled
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : scorecard.supportedLaneEnabled
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                }
+              >
+                {scorecard.supportedLaneAutoDisabled
+                  ? 'Auto-disabled'
+                  : scorecard.supportedLaneEnabled
+                    ? 'Enabled'
+                    : 'Disabled (flag off)'}
+              </span>
+            </div>
+          )}
+        </div>
+        {scorecard?.supportedLaneAutoDisabled && scorecard.supportedLaneAutoDisableReason && (
+          <div className="border-b border-rose-200 bg-rose-50 px-5 py-2.5 text-xs text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-300">
+            Auto-disable triggered: {scorecard.supportedLaneAutoDisableReason}
+          </div>
+        )}
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800/50 dark:text-slate-300">
+              <tr>
+                <th className="px-5 py-2.5 font-medium">Lane</th>
+                <th className="px-3 py-2.5 font-medium text-right">Settled (W–L)</th>
+                <th className="px-3 py-2.5 font-medium text-right">Pending</th>
+                <th className="px-3 py-2.5 font-medium text-right">Predicted</th>
+                <th className="px-3 py-2.5 font-medium text-right">Actual</th>
+                <th className="px-3 py-2.5 font-medium text-right">Gap</th>
+                <th className="px-3 py-2.5 font-medium text-right">Brier</th>
+                <th className="px-5 py-2.5 font-medium text-right">ROI</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono tabular-nums">
+              {(['VALUE', 'SUPPORTED'] as const).map((laneKey) => {
+                const row = scorecard?.lanes[laneKey];
+                return (
+                  <tr key={laneKey}>
+                    <td className="px-5 py-3 font-sans font-semibold text-slate-900 dark:text-white">
+                      {laneKey === 'VALUE' ? 'Value (EV_cons ≥ 0)' : 'Supported (slightly below fair price)'}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-700 dark:text-slate-300">
+                      {row ? `${row.sampleSize} (${row.wins}–${row.losses})` : '0 (0–0)'}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-500">
+                      {row ? row.pendingCount : 0}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-700 dark:text-slate-300">
+                      {row?.predictedHitRate !== null && row?.predictedHitRate !== undefined
+                        ? formatPercent(row.predictedHitRate)
+                        : '—'}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-700 dark:text-slate-300">
+                      {row?.actualHitRate !== null && row?.actualHitRate !== undefined
+                        ? formatPercent(row.actualHitRate)
+                        : '—'}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-700 dark:text-slate-300">
+                      {row?.calibrationGap !== null && row?.calibrationGap !== undefined
+                        ? `${row.calibrationGap >= 0 ? '+' : ''}${(row.calibrationGap * 100).toFixed(1)}pp`
+                        : '—'}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-700 dark:text-slate-300">
+                      {row?.brierScore !== null && row?.brierScore !== undefined
+                        ? row.brierScore.toFixed(4)
+                        : '—'}
+                    </td>
+                    <td className="px-5 py-3 text-right text-slate-700 dark:text-slate-300">
+                      {row?.roi !== null && row?.roi !== undefined
+                        ? `${row.roi >= 0 ? '+' : ''}${(row.roi * 100).toFixed(1)}%`
+                        : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {scorecard && (
+          <div className="border-t border-slate-100 px-5 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            Auto-disable triggers on Supported after n ≥ {scorecard.thresholds.minSettledForAutoDisable} settled legs if Brier &gt;{' '}
+            {scorecard.thresholds.maxBrierScore.toFixed(2)}, ROI &lt; {(scorecard.thresholds.minRoi * 100).toFixed(0)}%, or actual hit rate falls &gt;{' '}
+            {(scorecard.thresholds.maxCalibrationGap * 100).toFixed(0)}pp below predicted.
+          </div>
+        )}
+      </section>
 
       {/* Unified History — Current BetPulse System Booking Codes Only */}
       <section

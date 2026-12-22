@@ -1248,6 +1248,8 @@ export interface CandidateEvaluationRecord {
   createdAt: string;
 }
 
+export type TicketLane = 'VALUE' | 'SUPPORTED';
+
 export interface Stage4TicketLeg {
   id: string;
   ticketId: string;
@@ -1270,6 +1272,43 @@ export interface Stage4TicketLeg {
   sportybetOutcomeId: string;
   correlationGroup: string;
   legExplanation: string;
+  lane?: TicketLane;
+  laneLabel?: string | null;
+  expectedLossRate?: number | null;
+  legEvRaw?: number | null;
+  legEvCons?: number | null;
+}
+
+export interface DeskLaneScorecard {
+  lane: TicketLane;
+  sampleSize: number;
+  wins: number;
+  losses: number;
+  pendingCount: number;
+  voidCount: number;
+  predictedHitRate: number | null;
+  actualHitRate: number | null;
+  calibrationGap: number | null;
+  brierScore: number | null;
+  roi: number | null;
+}
+
+export interface DeskScorecardResponse {
+  generatedAt: string;
+  supportedLaneEnabled: boolean;
+  supportedLaneFlagOn: boolean;
+  supportedLaneAutoDisabled: boolean;
+  supportedLaneAutoDisableReason: string | null;
+  thresholds: {
+    minSettledForAutoDisable: number;
+    maxBrierScore: number;
+    minRoi: number;
+    maxCalibrationGap: number;
+  };
+  lanes: {
+    VALUE: DeskLaneScorecard;
+    SUPPORTED: DeskLaneScorecard;
+  };
 }
 
 export interface RejectedAlternativeRecord {
@@ -1305,6 +1344,7 @@ export interface Stage4Ticket {
   expectedValue: number;
   evCons?: number;
   evidenceQuality?: string;
+  supportedLegCount?: number;
   expiresAt?: string | null;
   lastRefreshedAt?: string | null;
   refreshCadenceMinutes?: number | null;

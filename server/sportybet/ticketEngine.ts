@@ -29,6 +29,13 @@ import {
   evaluateSourceCalibratedTierB,
   type SourceCalibrationSegmentStats,
 } from '../engine/sourceCalibration';
+import {
+  evaluateSupportedLaneEligibility,
+  formatSupportedLegExplanation,
+  getSupportedLaneConfig,
+  isSupportedTicketEvAcceptable,
+  type SupportedLaneConfig,
+} from '../engine/supportedLane';
 import { resolveSelectionSide } from '../logic/marketMath';
 import { parseClockTime, zonedWallClockToUtcDate } from '../logic/timeWindow';
 import { ACTIVE_MODEL_VERSION } from '../modelVersion';
@@ -171,6 +178,10 @@ export interface EvaluatedPoolCandidate {
   compositeScore: number;
   homeTeam: string;
   awayTeam: string;
+  lane?: 'VALUE' | 'SUPPORTED';
+  laneLabel?: string | null;
+  expectedLossRate?: number | null;
+  evRaw?: number;
 }
 
 export function resolveCandidateQualificationTier(
@@ -579,12 +590,14 @@ interface BeamState {
   usedFixtures: Set<string>;
   sportCounts: Map<string, number>;
   tierBCount: number;
+  supportedCount: number;
   combinedOdds: number;
   pNaive: number;
   pJoint: number;
   correlationHaircut: number;
   correlationNotes: string;
   evJoint: number;
+  evJointPoint: number;
   avgDataQuality: number;
   diversityScore: number;
   usagePenalty: number;
@@ -662,6 +675,7 @@ function buildSingleTicketForProfileAndTier(params: {
   legUsageCounts?: Map<string, number>;
   maxUsagePerLeg?: number;
   enforceConcentrationCap?: boolean;
+  supportedLaneConfig?: SupportedLaneConfig;
 }): Stage4Ticket {
   const {
     dateKey,
@@ -675,14 +689,16 @@ function buildSingleTicketForProfileAndTier(params: {
     legUsageCounts,
     maxUsagePerLeg = Number.MAX_SAFE_INTEGER,
     enforceConcentrationCap = false,
+    supportedLaneConfig,
   } = params;
   const nowIso = now.toISOString();
 
   const riskCfg = RISK_PROFILE_CONFIG[riskProfile];
   const tierCfg = TARGET_TIER_CONFIG[targetTier];
   const maxLegs = Math.max(1, Math.min(riskCfg.maxLegs, Math.min(25, maxSelectionsCap)));
+  const suppCfg = supportedLaneConfig ?? getSupportedLaneConfig();
 
-  // Split RETAINED candidates meeting risk profile & Tier A/B rules vs excluded candidates
+  // Split RETAINED candidates meeting risk profile & Tier A/B rules (plus optional flag-gated Supported legs) vs excluded candidates
   const eligibleForProfile: EvaluatedPoolCandidate[] = [];
   const rejectedForTicket: Array<{
     cand: EvaluatedPoolCandidate;
@@ -693,6 +709,36 @@ function buildSingleTicketForProfileAndTier(params: {
 
   for (const item of evaluatedPool) {
     if (!item.evalResult.ok) {
+      // Check opt-in Supported lane ONLY when flag is active & profile permits (never CALCULATED_RISK)
+      if (suppCfg.enabled && suppCfg.allowedRiskProfiles.includes(riskProfile)) {
+        const snap = item.input.oddsSnapshot;
+        const avail = snap?.availabilityStatus ?? item.input.candidate.availabilityStatus;
+        const supp = evaluateSupportedLaneEligibility({
+          prediction: item.prediction,
+          evalResult: item.evalResult,
+          riskProfile,
+          liveOdds: item.liveOdds,
+          availabilityStatus: avail,
+          oddsSnapshot: snap ?? null,
+          config: suppCfg,
+          now,
+        });
+        if (supp.eligible) {
+          const usage = legUsageCounts?.get(item.prediction.id) ?? 0;
+          if (!(enforceConcentrationCap && usage >= maxUsagePerLeg)) {
+            eligibleForProfile.push({
+              ...item,
+              lane: 'SUPPORTED',
+              laneLabel: supp.label,
+              expectedLossRate: supp.expectedLossRate,
+              evRaw: supp.evRaw,
+              // Slight ranking priority behind Value legs
+              compositeScore: Number((item.compositeScore - 0.35).toFixed(5)),
+            });
+            continue;
+          }
+        }
+      }
       rejectedForTicket.push({
         cand: item,
         reasonText: item.evalResult.reason,
@@ -847,19 +893,32 @@ function buildSingleTicketForProfileAndTier(params: {
       poissonMatricesByFixture
     );
     const evJoint = Number((jp.pJoint * c.liveOdds - 1).toFixed(4));
+    const evJointPoint = Number((Math.min(0.95, Math.max(0.01, c.pRaw)) * jp.correlationHaircut * c.liveOdds - 1).toFixed(4));
     const tierBCount = c.qualificationTier === 'TIER_B' ? 1 : 0;
+    const supportedCount = c.lane === 'SUPPORTED' ? 1 : 0;
+    if (supportedCount > 0) {
+      const check = isSupportedTicketEvAcceptable({
+        riskProfile,
+        supportedLegCount: supportedCount,
+        ticketEvPoint: evJointPoint,
+        config: suppCfg,
+      });
+      if (!check.ok) continue;
+    }
     const usage = legUsageCounts?.get(c.prediction.id) ?? 0;
     const baseState = {
       indices: [i],
       usedFixtures: new Set([c.prediction.fixtureKey]),
       sportCounts: new Map([[c.prediction.sport.toLowerCase(), 1]]),
       tierBCount,
+      supportedCount,
       combinedOdds: Number(c.liveOdds.toFixed(2)),
       pNaive: jp.pNaive,
       pJoint: jp.pJoint,
       correlationHaircut: jp.correlationHaircut,
       correlationNotes: jp.notes,
       evJoint,
+      evJointPoint,
       avgDataQuality: c.evalResult.dataQualityScore,
       diversityScore: 1,
       usagePenalty: enforceConcentrationCap ? usage * 0.02 : 0,
@@ -868,6 +927,50 @@ function buildSingleTicketForProfileAndTier(params: {
       ...baseState,
       beamScore: scoreBeamForTier({ state: baseState, tierCfg, maxLegs }),
     });
+  }
+  if (beam.length === 0) {
+    return {
+      id: ticketId,
+      dateKey,
+      riskProfile,
+      targetTier,
+      version,
+      isActive: true,
+      status: 'UNAVAILABLE',
+      combinedOdds: 0,
+      pNaive: 0,
+      pJoint: 0,
+      pCons: 0,
+      pAllLose: 0,
+      uncertaintyLow: 0,
+      uncertaintyHigh: 0,
+      correlationHaircut: 1,
+      expectedValue: 0,
+      evCons: 0,
+      evidenceQuality: 'NONE',
+      supportedLegCount: 0,
+      expiresAt: nowIso,
+      lastRefreshedAt: nowIso,
+      refreshCadenceMinutes: 180,
+      driftStatus: 'OK',
+      legSetHash: computeLegSetHash([]),
+      shortfallReason: `No verified legs passed ${riskCfg.label} ticket-level EV checks.`,
+      explanation: `No qualifying selections available for ${riskCfg.label} · ${tierCfg.label}.`,
+      policyVersion: ACTIVE_POLICY_VERSION,
+      modelVersion: ACTIVE_MODEL_VERSION,
+      bookingCode: null,
+      shareUrl: null,
+      bookingCodeStatus: 'NONE',
+      bookingCodeVerifiedAt: null,
+      bookingCodeError: null,
+      settlementStatus: 'PENDING',
+      approvalStatus: 'PENDING',
+      snapshotBundleHash: buildTicketSnapshotBundleHash([]),
+      legs: [],
+      rejectedAlternatives: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
   }
   beam.sort((a, b) => b.beamScore - a.beamScore);
   beam = beam.slice(0, BEAM_WIDTH);
@@ -900,6 +1003,8 @@ function buildSingleTicketForProfileAndTier(params: {
         if (nextIndices.length >= 3 && nextTierBCount / nextIndices.length > riskCfg.maxTierBShare + 1e-6) {
           continue;
         }
+        const nextSupportedCount = parent.supportedCount + (cand.lane === 'SUPPORTED' ? 1 : 0);
+        if (nextSupportedCount > suppCfg.maxSupportedLegsPerTicket) continue;
 
         const nextOdds = Number((parent.combinedOdds * cand.liveOdds).toFixed(2));
         if (targetTier !== 'MAX_REASONABLE' && nextOdds > tierCfg.maxOdds * 1.18) {
@@ -926,7 +1031,23 @@ function buildSingleTicketForProfileAndTier(params: {
         }
 
         const evJoint = Number((jp.pJoint * nextOdds - 1).toFixed(4));
-        if (evJoint < 0) continue;
+        const pNaivePoint = nextIndices.reduce(
+          (acc, idx) => acc * Math.min(0.95, Math.max(0.01, beamCandidates[idx].pRaw)),
+          1
+        );
+        const pJointPoint = Math.min(0.95, Math.max(0.0001, pNaivePoint * jp.correlationHaircut));
+        const evJointPoint = Number((pJointPoint * nextOdds - 1).toFixed(4));
+        if (nextSupportedCount === 0) {
+          if (evJoint < 0) continue;
+        } else {
+          const suppCheck = isSupportedTicketEvAcceptable({
+            riskProfile,
+            supportedLegCount: nextSupportedCount,
+            ticketEvPoint: evJointPoint,
+            config: suppCfg,
+          });
+          if (!suppCheck.ok) continue;
+        }
 
         const sportCounts = new Map(parent.sportCounts);
         const spLow = cand.prediction.sport.toLowerCase();
@@ -947,12 +1068,14 @@ function buildSingleTicketForProfileAndTier(params: {
           usedFixtures: new Set([...parent.usedFixtures, cand.prediction.fixtureKey]),
           sportCounts,
           tierBCount: nextTierBCount,
+          supportedCount: nextSupportedCount,
           combinedOdds: nextOdds,
           pNaive: jp.pNaive,
           pJoint: jp.pJoint,
           correlationHaircut: jp.correlationHaircut,
           correlationNotes: jp.notes,
           evJoint,
+          evJointPoint,
           avgDataQuality,
           diversityScore,
           usagePenalty,
@@ -997,6 +1120,10 @@ function buildSingleTicketForProfileAndTier(params: {
     const p = c.prediction;
     const snap = c.input.oddsSnapshot;
     const correlationGroup = `${p.sport.toLowerCase()}::${p.competition.toLowerCase()}`;
+    const isSupported = c.lane === 'SUPPORTED';
+    const legEvRaw = Number((c.pRaw * c.liveOdds - 1).toFixed(4));
+    const legEvCons = Number((c.pCons * c.liveOdds - 1).toFixed(4));
+    const expectedLossRate = Number(Math.max(0, Math.min(1, 1 - c.pCons)).toFixed(4));
     return {
       id: `${ticketId}_leg_${pos + 1}`,
       ticketId,
@@ -1018,9 +1145,24 @@ function buildSingleTicketForProfileAndTier(params: {
       sportybetSpecifier: snap?.sportybetSpecifier ?? c.input.candidate.sportybetSpecifier,
       sportybetOutcomeId: snap?.sportybetOutcomeId ?? c.input.candidate.sportybetOutcomeId,
       correlationGroup,
-      legExplanation: `Model pRaw=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (+${(c.evCons * 100).toFixed(1)}% EV).`,
+      lane: isSupported ? 'SUPPORTED' : 'VALUE',
+      laneLabel: isSupported ? c.laneLabel ?? 'Supported (slightly below fair price)' : null,
+      expectedLossRate,
+      legEvRaw,
+      legEvCons,
+      legExplanation: isSupported
+        ? formatSupportedLegExplanation({
+            pRaw: c.pRaw,
+            pCons: c.pCons,
+            liveOdds: c.liveOdds,
+            evRaw: legEvRaw,
+            evCons: legEvCons,
+            expectedLossRate,
+          })
+        : `Model pRaw=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (+${(c.evCons * 100).toFixed(1)}% EV).`,
     };
   });
+  const supportedLegCount = legs.filter((l) => l.lane === 'SUPPORTED').length;
 
   // Determine honest SHORTFALL vs READY status (NEVER pad weak legs)
   let status: Stage4Ticket['status'] = 'READY';
@@ -1084,7 +1226,10 @@ function buildSingleTicketForProfileAndTier(params: {
     `${riskCfg.label} · ${tierCfg.label}: Selected ${legs.length} leg(s) across ${distinctSports.join(', ')} ` +
     `at ${chosenState.combinedOdds.toFixed(2)}x combined odds. ` +
     `pNaive=${(chosenState.pNaive * 100).toFixed(2)}% adjusted by ${chosenState.correlationHaircut.toFixed(3)}x haircut ` +
-    `-> pJoint=${(chosenState.pJoint * 100).toFixed(2)}% (EV ${chosenState.evJoint >= 0 ? '+' : ''}${(chosenState.evJoint * 100).toFixed(1)}%).`;
+    `-> pJoint=${(chosenState.pJoint * 100).toFixed(2)}% (EV ${chosenState.evJoint >= 0 ? '+' : ''}${(chosenState.evJoint * 100).toFixed(1)}%).` +
+    (supportedLegCount > 0
+      ? ` Includes ${supportedLegCount} Supported leg(s) slightly below fair price (ticket point EV ${chosenState.evJointPoint >= 0 ? '+' : ''}${(chosenState.evJointPoint * 100).toFixed(1)}%).`
+      : '');
 
   const poolByPredId = new Map(evaluatedPool.map((item) => [item.prediction.id, item]));
   const telemetry = computeTicketRiskTelemetry(legs, chosenState.pJoint, chosenState.evJoint, poolByPredId);
@@ -1116,6 +1261,7 @@ function buildSingleTicketForProfileAndTier(params: {
     expectedValue: chosenState.evJoint,
     evCons: telemetry.evCons,
     evidenceQuality: telemetry.evidenceQuality,
+    supportedLegCount,
     expiresAt: refreshSchedule.expiresAt,
     lastRefreshedAt: refreshSchedule.lastRefreshedAt,
     refreshCadenceMinutes: refreshSchedule.refreshCadenceMinutes,
@@ -1150,6 +1296,7 @@ export function buildStage4Tickets(params: {
   nextVersions?: Partial<Record<`${Stage4RiskProfile}:${Stage4TargetTier}`, number>>;
   onlyRiskProfiles?: Stage4RiskProfile[];
   onlyTargetTiers?: Stage4TargetTier[];
+  supportedLaneConfig?: SupportedLaneConfig;
   now?: Date;
 }): {
   candidateEvaluations: CandidateEvaluationRecord[];
@@ -1168,6 +1315,7 @@ export function buildStage4Tickets(params: {
     nextVersions = {},
     onlyRiskProfiles = STAGE4_RISK_PROFILES,
     onlyTargetTiers = STAGE4_TARGET_TIERS,
+    supportedLaneConfig,
     now = new Date(),
   } = params;
 
@@ -1290,6 +1438,7 @@ export function buildStage4Tickets(params: {
         legUsageCounts,
         maxUsagePerLeg,
         enforceConcentrationCap: canDiversifyProfile,
+        supportedLaneConfig,
       });
 
       if (canDiversifyProfile && built.legs.length === 0) {
@@ -1305,6 +1454,7 @@ export function buildStage4Tickets(params: {
           legUsageCounts,
           maxUsagePerLeg,
           enforceConcentrationCap: false,
+          supportedLaneConfig,
         });
       }
 

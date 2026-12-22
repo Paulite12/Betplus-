@@ -57,6 +57,11 @@ import {
   loadCachedSourceCalibrationTable,
   type SourceCalibrationSegmentStats,
 } from '../engine/sourceCalibration';
+import {
+  evaluateSupportedLaneEligibility,
+  getSupportedLaneConfig,
+} from '../engine/supportedLane';
+import { loadSupportedLaneAutoDisableState } from './deskScorecard';
 import { rankQualifiedSingles } from '../engine/evidenceClassifier';
 import { runResultsVerification } from '../engine/resultsTracker';
 import { assertAutomationAllowed, recordAuditEvent } from '../safety/controlPlane';
@@ -1488,6 +1493,17 @@ export async function buildStage4TicketsForDate(
     nextVersions[normKey] = v;
   }
 
+  const autoDisableState = await loadSupportedLaneAutoDisableState().catch(() => ({
+    autoDisabled: false,
+    reason: null,
+    triggeredAt: null,
+    sampleSize: 0,
+    brierScore: null,
+    roi: null,
+    calibrationGap: null,
+  }));
+  const supportedLaneConfig = getSupportedLaneConfig(process.env, autoDisableState.autoDisabled);
+
   const built = buildStage4Tickets({
     dateKey,
     candidates: candidateInputs,
@@ -1497,6 +1513,7 @@ export async function buildStage4TicketsForDate(
     nextVersions,
     onlyRiskProfiles: params.onlyRiskProfiles,
     onlyTargetTiers: params.onlyTargetTiers,
+    supportedLaneConfig,
     now,
   });
 
@@ -1854,11 +1871,36 @@ export async function approveStage4Ticket(
         policyVersion: ACTIVE_POLICY_VERSION,
         now,
       });
-      if (!check.ok || (check.pCons ?? 0) < riskCfg.minPCons) {
+      let legApproved = check.ok && (check.pCons ?? 0) >= riskCfg.minPCons;
+      let legFailReason = check.reason;
+      if (!legApproved && leg.lane === 'SUPPORTED') {
+        const autoDis = await loadSupportedLaneAutoDisableState().catch(() => ({
+          autoDisabled: false,
+          reason: null,
+          triggeredAt: null,
+          sampleSize: 0,
+          brierScore: null,
+          roi: null,
+          calibrationGap: null,
+        }));
+        const suppCheck = evaluateSupportedLaneEligibility({
+          prediction: pred,
+          evalResult: check,
+          riskProfile: ticket.riskProfile,
+          liveOdds: snap.sportybetOdds,
+          availabilityStatus: snap.availabilityStatus,
+          oddsSnapshot: snap,
+          config: getSupportedLaneConfig(process.env, autoDis.autoDisabled),
+          now,
+        });
+        legApproved = suppCheck.eligible;
+        legFailReason = suppCheck.reason;
+      }
+      if (!legApproved) {
         return {
           ok: false,
           ticket,
-          message: `Leg ${leg.fixture} failed approval check: ${check.reason}`,
+          message: `Leg ${leg.fixture} failed approval check: ${legFailReason}`,
         };
       }
       boundItems.push({
@@ -2086,8 +2128,34 @@ export async function generateCodeForStage4Ticket(
       now,
     });
 
-    if (!evalCheck.ok || (evalCheck.pCons ?? 0) < riskCfg.minPCons) {
-      const msg = `Pre-mint eligibility failed on ${leg.fixture}: ${evalCheck.reason}`;
+    let mintOk = evalCheck.ok && (evalCheck.pCons ?? 0) >= riskCfg.minPCons;
+    let mintFailReason = evalCheck.reason;
+    if (!mintOk && leg.lane === 'SUPPORTED') {
+      const autoDis = await loadSupportedLaneAutoDisableState().catch(() => ({
+        autoDisabled: false,
+        reason: null,
+        triggeredAt: null,
+        sampleSize: 0,
+        brierScore: null,
+        roi: null,
+        calibrationGap: null,
+      }));
+      const suppMint = evaluateSupportedLaneEligibility({
+        prediction: pred,
+        evalResult: evalCheck,
+        riskProfile: ticket.riskProfile,
+        liveOdds: mapped.odds,
+        availabilityStatus: mapped.status,
+        oddsSnapshot: freshSnap,
+        config: getSupportedLaneConfig(process.env, autoDis.autoDisabled),
+        now,
+      });
+      mintOk = suppMint.eligible;
+      mintFailReason = suppMint.reason;
+    }
+
+    if (!mintOk) {
+      const msg = `Pre-mint eligibility failed on ${leg.fixture}: ${mintFailReason}`;
       await d.updateStage4TicketBookingFields({
         id: ticket.id,
         bookingCodeStatus: 'FAILED',
@@ -2168,6 +2236,7 @@ export async function generateCodeForStage4Ticket(
           calibrationTable: mintCalTable,
         })
       : null;
+    const legMeta = ticket.legs.find((l) => l.predictionId === sel.predictionId);
     const postCheck = evaluateEligibility({
       prediction: pred,
       liveOdds: shareOdd,
@@ -2180,8 +2249,32 @@ export async function generateCodeForStage4Ticket(
       policyVersion: ACTIVE_POLICY_VERSION,
       now,
     });
-    if (!postCheck.ok) {
-      const msg = `Rejected after SportyBet share-odds verification on ${sel.fixture}: ${postCheck.reason}`;
+    let postOk = postCheck.ok;
+    let postFailReason = postCheck.reason;
+    if (!postOk && pred && legMeta?.lane === 'SUPPORTED') {
+      const autoDis = await loadSupportedLaneAutoDisableState().catch(() => ({
+        autoDisabled: false,
+        reason: null,
+        triggeredAt: null,
+        sampleSize: 0,
+        brierScore: null,
+        roi: null,
+        calibrationGap: null,
+      }));
+      const suppPost = evaluateSupportedLaneEligibility({
+        prediction: pred,
+        evalResult: postCheck,
+        riskProfile: ticket.riskProfile,
+        liveOdds: shareOdd,
+        availabilityStatus: 'VERIFIED',
+        config: getSupportedLaneConfig(process.env, autoDis.autoDisabled),
+        now,
+      });
+      postOk = suppPost.eligible;
+      postFailReason = suppPost.reason;
+    }
+    if (!postOk) {
+      const msg = `Rejected after SportyBet share-odds verification on ${sel.fixture}: ${postFailReason}`;
       await d.updateStage4TicketBookingFields({
         id: ticket.id,
         bookingCode: null,

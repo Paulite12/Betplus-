@@ -1995,6 +1995,7 @@ export async function getNextStage4TicketVersionMap(
 export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promise<void> {
   if (!isPostgresConfigured() || tickets.length === 0) return;
   await ensureStage4SchemaAndMigrate();
+  await ensureTicketLegLaneColumns();
   await db.transaction(async () => {
     const deactivateStmt = db.prepare(
       `UPDATE betpulse_tickets SET is_active = 0
@@ -2017,8 +2018,9 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         sport, competition, fixture, start_time, market, selection,
         p_raw, p_cons, odds, odds_snapshot_id, sportybet_event_id,
         sportybet_market_id, sportybet_specifier, sportybet_outcome_id,
-        correlation_group, leg_explanation
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        correlation_group, leg_explanation,
+        lane, lane_label, expected_loss_rate, leg_ev_raw, leg_ev_cons
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insRejStmt = db.prepare(
       `INSERT INTO betpulse_rejected_alternatives (
@@ -2088,7 +2090,12 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
           leg.sportybetSpecifier ?? '',
           leg.sportybetOutcomeId,
           leg.correlationGroup,
-          leg.legExplanation
+          leg.legExplanation,
+          leg.lane ?? 'VALUE',
+          leg.laneLabel ?? null,
+          leg.expectedLossRate ?? Number(Math.max(0, Math.min(1, 1 - leg.pCons)).toFixed(4)),
+          leg.legEvRaw ?? Number((leg.pRaw * leg.odds - 1).toFixed(4)),
+          leg.legEvCons ?? Number((leg.pCons * leg.odds - 1).toFixed(4))
         );
       }
       for (const rej of t.rejectedAlternatives) {
@@ -2157,6 +2164,20 @@ async function hydrateStage4Tickets(
       sportybetOutcomeId: String(r.sportybet_outcome_id),
       correlationGroup: String(r.correlation_group ?? ''),
       legExplanation: String(r.leg_explanation ?? ''),
+      lane: r.lane === 'SUPPORTED' ? 'SUPPORTED' : 'VALUE',
+      laneLabel: r.lane_label ? String(r.lane_label) : null,
+      expectedLossRate:
+        r.expected_loss_rate !== null && r.expected_loss_rate !== undefined
+          ? Number(r.expected_loss_rate)
+          : Number(Math.max(0, Math.min(1, 1 - Number(r.p_cons))).toFixed(4)),
+      legEvRaw:
+        r.leg_ev_raw !== null && r.leg_ev_raw !== undefined
+          ? Number(r.leg_ev_raw)
+          : Number((Number(r.p_raw) * Number(r.odds) - 1).toFixed(4)),
+      legEvCons:
+        r.leg_ev_cons !== null && r.leg_ev_cons !== undefined
+          ? Number(r.leg_ev_cons)
+          : Number((Number(r.p_cons) * Number(r.odds) - 1).toFixed(4)),
     });
     legsByTicket.set(tid, list);
   }
@@ -2235,9 +2256,63 @@ async function hydrateStage4Tickets(
       approvalStatus: app?.approvalStatus ?? 'PENDING',
       snapshotBundleHash: app?.snapshotBundleHash,
       legs: legsByTicket.get(id) ?? [],
+      supportedLegCount: (legsByTicket.get(id) ?? []).filter((l) => l.lane === 'SUPPORTED').length,
       rejectedAlternatives: rejByTicket.get(id) ?? [],
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
+    };
+  });
+}
+
+let ticketLegLaneColumnsEnsured = false;
+async function ensureTicketLegLaneColumns(): Promise<void> {
+  if (ticketLegLaneColumnsEnsured || !isPostgresConfigured()) return;
+  const stmts = [
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS lane TEXT DEFAULT 'VALUE'`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS lane_label TEXT`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS expected_loss_rate DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS leg_ev_raw DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS leg_ev_cons DOUBLE PRECISION`,
+  ];
+  for (const sql of stmts) {
+    await db.exec(sql).catch(() => {});
+  }
+  ticketLegLaneColumnsEnsured = true;
+}
+
+export async function getDeskScorecardLegRows(): Promise<
+  Array<{ lane: 'VALUE' | 'SUPPORTED'; pCons: number; odds: number; outcome: 'WON' | 'LOST' | 'PENDING' | 'VOID' }>
+> {
+  if (!isPostgresConfigured()) return [];
+  await ensureStage4SchemaAndMigrate();
+  await ensureTicketLegLaneColumns();
+  const rows = (await db
+    .prepare(
+      `SELECT DISTINCT ON (l.prediction_id, COALESCE(l.lane, 'VALUE'))
+         COALESCE(l.lane, 'VALUE') AS lane,
+         l.p_cons AS p_cons,
+         l.odds AS odds,
+         COALESCE(ap.status, 'PENDING') AS outcome
+       FROM betpulse_ticket_legs l
+       INNER JOIN betpulse_tickets t ON t.id = l.ticket_id
+       LEFT JOIN analyzed_predictions ap ON ap.id = l.prediction_id
+       WHERE t.is_active = 1
+       ORDER BY l.prediction_id, COALESCE(l.lane, 'VALUE'), t.created_at DESC`
+    )
+    .all()
+    .catch(() => [])) as Array<Record<string, unknown>>;
+
+  return rows.map((r) => {
+    const rawOutcome = String(r.outcome ?? 'PENDING').toUpperCase();
+    const outcome: 'WON' | 'LOST' | 'PENDING' | 'VOID' =
+      rawOutcome === 'WON' || rawOutcome === 'LOST' || rawOutcome === 'VOID'
+        ? rawOutcome
+        : 'PENDING';
+    return {
+      lane: r.lane === 'SUPPORTED' ? 'SUPPORTED' : 'VALUE',
+      pCons: Number(r.p_cons ?? 0),
+      odds: Number(r.odds ?? 1),
+      outcome,
     };
   });
 }
