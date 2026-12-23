@@ -26,6 +26,11 @@ import {
 import { rankQualifiedSingles } from '../engine/evidenceClassifier';
 import type { PoissonMarketMatrix, Stage4QuantitativeMetrics } from '../engine/quantModels';
 import {
+  computeSourceReturnAdjustment,
+  resolvePredictionSourceTrackRecord,
+  type SourceTrackRecord,
+} from '../engine/measuredLift';
+import {
   evaluateSourceCalibratedTierB,
   type SourceCalibrationSegmentStats,
 } from '../engine/sourceCalibration';
@@ -35,8 +40,11 @@ import {
   getMaxSupportedLegsForProfile,
   getMinExpectedReturnForProfile,
   getSupportedLaneConfig,
+  hasConfirmedResultTracking,
   isSupportedTicketEvAcceptable,
   MARKET_BASED_LABEL,
+  MAX_UNTRACKED_MARKET_LEGS_PER_TICKET,
+  RESULTS_TRACKING_UNAVAILABLE_LABEL,
   SUPPORTED_LEG_LABEL,
   type SupportedLaneConfig,
 } from '../engine/supportedLane';
@@ -195,6 +203,8 @@ export interface EvaluatedPoolCandidate {
   pushProbability?: number | null;
   deVigMethod?: Stage4TicketLeg['deVigMethod'];
   blendWeight?: number | null;
+  resultsTrackingAvailable?: boolean;
+  resultsTrackingNote?: string | null;
 }
 
 export function resolveCandidateQualificationTier(
@@ -604,6 +614,7 @@ interface BeamState {
   sportCounts: Map<string, number>;
   tierBCount: number;
   supportedCount: number;
+  untrackedMarketCount: number;
   combinedOdds: number;
   pNaive: number;
   pJoint: number;
@@ -689,6 +700,7 @@ function buildSingleTicketForProfileAndTier(params: {
   maxUsagePerLeg?: number;
   enforceConcentrationCap?: boolean;
   supportedLaneConfig?: SupportedLaneConfig;
+  sourceTrackRecords?: Map<string, SourceTrackRecord>;
 }): Stage4Ticket {
   const {
     dateKey,
@@ -703,6 +715,7 @@ function buildSingleTicketForProfileAndTier(params: {
     maxUsagePerLeg = Number.MAX_SAFE_INTEGER,
     enforceConcentrationCap = false,
     supportedLaneConfig,
+    sourceTrackRecords,
   } = params;
   const nowIso = now.toISOString();
 
@@ -739,8 +752,14 @@ function buildSingleTicketForProfileAndTier(params: {
         if (supp.eligible) {
           const usage = legUsageCounts?.get(item.prediction.id) ?? 0;
           if (!(enforceConcentrationCap && usage >= maxUsagePerLeg)) {
-            // Prefer lower-margin markets ahead of higher-margin markets (e.g. 3.5% beats 8%)
+            // Prefer lower-margin markets ahead of higher-margin markets (e.g. 3.5% beats 8%),
+            // nudged gently by each source's real Bayesian-shrunk settled ROI.
             const marginPenalty = (supp.marketMargin ?? 0.06) * 3.0;
+            const srcTrack = resolvePredictionSourceTrackRecord(
+              item.prediction.sourceIds,
+              sourceTrackRecords
+            );
+            const srcAdj = computeSourceReturnAdjustment(srcTrack) * 0.025;
             eligibleForProfile.push({
               ...item,
               pRaw: supp.pRaw,
@@ -759,8 +778,10 @@ function buildSingleTicketForProfileAndTier(params: {
               pushProbability: supp.pushProbability,
               deVigMethod: supp.deVigMethod,
               blendWeight: supp.blendWeight,
-              // Slight ranking priority behind Value legs, strongly favoring lower-margin markets
-              compositeScore: Number((item.compositeScore - 0.35 - marginPenalty).toFixed(5)),
+              resultsTrackingAvailable: supp.resultsTrackingAvailable,
+              resultsTrackingNote: supp.resultsTrackingNote,
+              // Slight ranking priority behind Value legs, strongly favoring lower-margin markets & stronger real track record
+              compositeScore: Number((item.compositeScore - 0.35 - marginPenalty + srcAdj).toFixed(5)),
             });
             continue;
           }
@@ -928,6 +949,9 @@ function buildSingleTicketForProfileAndTier(params: {
     const evJointPoint = Number((singleReturn100 / 100 - 1).toFixed(4));
     const tierBCount = c.qualificationTier === 'TIER_B' ? 1 : 0;
     const supportedCount = c.lane === 'SUPPORTED' ? 1 : 0;
+    const isUntrackedMarketLeg =
+      c.probabilitySource === 'MARKET_BASED' && c.resultsTrackingAvailable === false;
+    const untrackedMarketCount = isUntrackedMarketLeg ? 1 : 0;
     if (supportedCount > 0) {
       const check = isSupportedTicketEvAcceptable({
         riskProfile,
@@ -945,6 +969,7 @@ function buildSingleTicketForProfileAndTier(params: {
       sportCounts: new Map([[c.prediction.sport.toLowerCase(), 1]]),
       tierBCount,
       supportedCount,
+      untrackedMarketCount,
       combinedOdds: Number(c.liveOdds.toFixed(2)),
       pNaive: jp.pNaive,
       pJoint: jp.pJoint,
@@ -1039,6 +1064,10 @@ function buildSingleTicketForProfileAndTier(params: {
         const nextSupportedCount = parent.supportedCount + (cand.lane === 'SUPPORTED' ? 1 : 0);
         const maxSupportedForProfile = getMaxSupportedLegsForProfile(riskProfile, suppCfg);
         if (nextSupportedCount > maxSupportedForProfile) continue;
+        const candUntrackedMarket =
+          cand.probabilitySource === 'MARKET_BASED' && cand.resultsTrackingAvailable === false;
+        const nextUntrackedCount = parent.untrackedMarketCount + (candUntrackedMarket ? 1 : 0);
+        if (nextUntrackedCount > MAX_UNTRACKED_MARKET_LEGS_PER_TICKET) continue;
 
         const nextOdds = Number((parent.combinedOdds * cand.liveOdds).toFixed(2));
         if (targetTier !== 'MAX_REASONABLE' && nextOdds > tierCfg.maxOdds * 1.18) {
@@ -1115,6 +1144,7 @@ function buildSingleTicketForProfileAndTier(params: {
           sportCounts,
           tierBCount: nextTierBCount,
           supportedCount: nextSupportedCount,
+          untrackedMarketCount: nextUntrackedCount,
           combinedOdds: nextOdds,
           pNaive: jp.pNaive,
           pJoint: jp.pJoint,
@@ -1189,6 +1219,10 @@ function buildSingleTicketForProfileAndTier(params: {
       probSource === 'MARKET_BASED'
         ? MARKET_BASED_LABEL
         : c.probabilityLabel ?? 'model-blend';
+    const trackingAvailable =
+      c.resultsTrackingAvailable ??
+      hasConfirmedResultTracking(p.sport, p.market, p.ourSelection);
+    const trackingNote = trackingAvailable ? null : RESULTS_TRACKING_UNAVAILABLE_LABEL;
     return {
       id: `${ticketId}_leg_${pos + 1}`,
       ticketId,
@@ -1224,6 +1258,8 @@ function buildSingleTicketForProfileAndTier(params: {
       pushProbability: pushProb,
       deVigMethod,
       blendWeight: c.blendWeight ?? null,
+      resultsTrackingAvailable: trackingAvailable,
+      resultsTrackingNote: trackingNote,
       legExplanation: isSupported
         ? `${formatSupportedLegExplanation({
             pRaw: c.pRaw,
@@ -1234,7 +1270,7 @@ function buildSingleTicketForProfileAndTier(params: {
             expectedLossRate,
             marketMargin,
             expectedReturnPer100,
-          })}${probSource === 'MARKET_BASED' ? ` [${MARKET_BASED_LABEL}]` : ''}`
+          })}${probSource === 'MARKET_BASED' ? ` [${MARKET_BASED_LABEL}]` : ''}${!trackingAvailable ? ` [${RESULTS_TRACKING_UNAVAILABLE_LABEL}]` : ''}`
         : `Blended hit=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (E[return]=${expectedReturnPer100.toFixed(1)}/100, EV +${(c.evCons * 100).toFixed(1)}%).`,
     };
   });
@@ -1411,6 +1447,7 @@ export function buildStage4Tickets(params: {
   onlyRiskProfiles?: Stage4RiskProfile[];
   onlyTargetTiers?: Stage4TargetTier[];
   supportedLaneConfig?: SupportedLaneConfig;
+  sourceTrackRecords?: Map<string, SourceTrackRecord>;
   now?: Date;
 }): {
   candidateEvaluations: CandidateEvaluationRecord[];
@@ -1430,6 +1467,7 @@ export function buildStage4Tickets(params: {
     onlyRiskProfiles = STAGE4_RISK_PROFILES,
     onlyTargetTiers = STAGE4_TARGET_TIERS,
     supportedLaneConfig,
+    sourceTrackRecords,
     now = new Date(),
   } = params;
 
@@ -1553,6 +1591,7 @@ export function buildStage4Tickets(params: {
         maxUsagePerLeg,
         enforceConcentrationCap: canDiversifyProfile,
         supportedLaneConfig,
+        sourceTrackRecords,
       });
 
       if (canDiversifyProfile && built.legs.length === 0) {
@@ -1569,6 +1608,7 @@ export function buildStage4Tickets(params: {
           maxUsagePerLeg,
           enforceConcentrationCap: false,
           supportedLaneConfig,
+          sourceTrackRecords,
         });
       }
 
@@ -1599,6 +1639,9 @@ export function buildStage4Tickets(params: {
       pushProb !== null
         ? Number((100 * (s.pCons * (1 - pushProb) * s.odds + pushProb)).toFixed(2))
         : Number((100 * s.pCons * s.odds).toFixed(2));
+    const srcTrack = matched
+      ? resolvePredictionSourceTrackRecord(matched.prediction.sourceIds, sourceTrackRecords)
+      : null;
     return {
       ...s,
       expectedReturnPer100: ret100,
@@ -1609,6 +1652,16 @@ export function buildStage4Tickets(params: {
       probabilitySource: 'MODEL_BLEND' as const,
       probabilityLabel: 'model-blend',
       lane: 'VALUE' as const,
+      sourceIds: matched?.prediction.sourceIds,
+      sourceTrackRecord: srcTrack
+        ? {
+            sourceId: srcTrack.sourceId,
+            sampleSize: srcTrack.sampleSize,
+            hitRate: srcTrack.hitRate,
+            roi: srcTrack.roi,
+            shrunkRoi: srcTrack.shrunkRoi,
+          }
+        : null,
     };
   });
 
@@ -1642,6 +1695,17 @@ export function buildStage4Tickets(params: {
         pushProb !== null
           ? Number((pCons * (1 - pushProb) * e.liveOdds + pushProb - 1).toFixed(4))
           : Number((pCons * e.liveOdds - 1).toFixed(4));
+      const trackingAvailable = hasConfirmedResultTracking(
+        e.prediction.sport,
+        e.prediction.market,
+        e.prediction.ourSelection
+      );
+      const trackingNote = trackingAvailable ? null : RESULTS_TRACKING_UNAVAILABLE_LABEL;
+      const srcTrack = resolvePredictionSourceTrackRecord(
+        e.prediction.sourceIds,
+        sourceTrackRecords
+      );
+      const srcAdj = computeSourceReturnAdjustment(srcTrack);
       return {
         predictionId: e.prediction.id,
         fixture: e.prediction.fixture,
@@ -1666,14 +1730,30 @@ export function buildStage4Tickets(params: {
         evidenceLevel: e.evidenceLevel,
         tier: e.qualificationTier,
         calibrationLabel: MARKET_BASED_LABEL,
-        compositeScore: Number((ret100 - (margin ?? 0.06) * 200 + evRaw * 10).toFixed(4)),
-        explanation: `${MARKET_BASED_LABEL} · E[return]=${ret100.toFixed(1)}/100${margin !== null ? `, margin=${(margin * 100).toFixed(2)}%` : ''}, hit ${(mp * 100).toFixed(1)}% (±${(unc * 100).toFixed(1)}%).`,
-        mainRiskWarning: 'Derived from SportyBet bookmaker odds (not independent model edge). Expected return is below 100/100 due to margin.',
+        resultsTrackingAvailable: trackingAvailable,
+        resultsTrackingNote: trackingNote,
+        sourceIds: e.prediction.sourceIds,
+        sourceTrackRecord: srcTrack
+          ? {
+              sourceId: srcTrack.sourceId,
+              sampleSize: srcTrack.sampleSize,
+              hitRate: srcTrack.hitRate,
+              roi: srcTrack.roi,
+              shrunkRoi: srcTrack.shrunkRoi,
+            }
+          : null,
+        compositeScore: Number((ret100 + srcAdj - (margin ?? 0.06) * 200 + evRaw * 10).toFixed(4)),
+        explanation: `${MARKET_BASED_LABEL} · E[return]=${ret100.toFixed(1)}/100${margin !== null ? `, margin=${(margin * 100).toFixed(2)}%` : ''}, hit ${(mp * 100).toFixed(1)}% (±${(unc * 100).toFixed(1)}%).${!trackingAvailable ? ` [${RESULTS_TRACKING_UNAVAILABLE_LABEL}]` : ''}`,
+        mainRiskWarning: !trackingAvailable
+          ? `Derived from SportyBet bookmaker odds (not independent model edge). ${RESULTS_TRACKING_UNAVAILABLE_LABEL}; excluded from Supported lane scorecard.`
+          : 'Derived from SportyBet bookmaker odds (not independent model edge). Expected return is below 100/100 due to margin.',
       };
     })
     .sort((a, b) => {
+      const scoreDiff = (b.compositeScore ?? 0) - (a.compositeScore ?? 0);
+      if (Math.abs(scoreDiff) >= 0.25) return scoreDiff;
       const retDiff = (b.expectedReturnPer100 ?? 0) - (a.expectedReturnPer100 ?? 0);
-      if (Math.abs(retDiff) >= 0.5) return retDiff;
+      if (Math.abs(retDiff) >= 0.25) return retDiff;
       return (a.marketMargin ?? 1) - (b.marketMargin ?? 1);
     })
     .slice(0, 30);

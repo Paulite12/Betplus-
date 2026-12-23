@@ -36,6 +36,7 @@ import { analyzeCandidates } from './engine/analyzer';
 import { refreshEntityRatings } from './engine/ratingsEngine';
 import { runResultsVerification } from './engine/resultsTracker';
 import { buildScanDiagnostics } from './engine/scanDiagnostics';
+import { getSupportedLaneConfig, shouldAutoBuildDeskAfterScan } from './engine/supportedLane';
 import {
   claimNextBackgroundJob,
   completeBackgroundJob,
@@ -66,6 +67,7 @@ const WORKER_ID = `worker_${process.pid}_${crypto.randomBytes(3).toString('hex')
 let dailyCronTask: ScheduledTask | null = null;
 let nightlyResultsCronTask: ScheduledTask | null = null;
 let resultsIntervalCronTask: ScheduledTask | null = null;
+let deskRefreshCronTask: ScheduledTask | null = null;
 let workerTimer: NodeJS.Timeout | null = null;
 let workerLoopBusy = false;
 
@@ -465,9 +467,15 @@ export async function runDailyAnalysisPipeline(options: {
     // without requiring manual approval (never places bets; still gated by kill switch, feature flags, probe & circuit breaker).
     let sportybetSummary = 'skipped — no published predictions';
     const deskGate = await assertAutomationAllowed('AUTO_DESK');
+    const supportedCfg = getSupportedLaneConfig();
+    const shouldBuildDesk = shouldAutoBuildDeskAfterScan({
+      totalPublished,
+      totalAnalyzed: analyzed.length,
+      supportedLaneEnabled: supportedCfg.enabled,
+    });
     if (!deskGate.allowed) {
       sportybetSummary = `desk paused (${deskGate.reason ?? 'safety control'})`;
-    } else if (totalPublished > 0) {
+    } else if (shouldBuildDesk) {
       const deskRes = await buildDailySportyBetDesk({ dateKey }).catch((err) => {
         console.warn('[sportybet] post-scan automatic desk build warn:', err);
         return null;
@@ -890,6 +898,10 @@ export async function startSchedulers(): Promise<void> {
     resultsIntervalCronTask.stop();
     resultsIntervalCronTask = null;
   }
+  if (deskRefreshCronTask) {
+    deskRefreshCronTask.stop();
+    deskRefreshCronTask = null;
+  }
 
   const authority = getSchedulerAuthority();
   if (authority !== 'in_process') {
@@ -959,6 +971,30 @@ export async function startSchedulers(): Promise<void> {
     { timezone: 'Africa/Lagos' }
   );
 
+  // Periodic SportyBet desk verification & ticket refresh (every 2 hours Lagos time)
+  deskRefreshCronTask = cron.schedule(
+    '0 */2 * * *',
+    () => {
+      const lagosDateKey = getLagosDateKey();
+      const slot = Math.floor(Date.now() / (120 * 60_000));
+      void (async () => {
+        const deskGate = await assertAutomationAllowed('AUTO_DESK');
+        if (!deskGate.allowed) return;
+        const preds = await getAnalyzedPredictionsByDate(lagosDateKey);
+        if (preds.length === 0) return;
+        await enqueueBackgroundJob({
+          jobType: 'SPORTYBET_BUILD',
+          dateKey: lagosDateKey,
+          idempotencyKey: `sportybet-build:${lagosDateKey}:slot-${slot}`,
+          payload: {},
+          maxAttempts: 2,
+        });
+        kickBackgroundWorker();
+      })().catch((e) => console.warn('[scheduler] Periodic desk refresh enqueue warn:', e));
+    },
+    { timezone: 'Africa/Lagos' }
+  );
+
   // Non-blocking startup self-check: verify SportyBet capability probe and refresh empty Desk once per date.
   setTimeout(() => {
     void (async () => {
@@ -970,17 +1006,31 @@ export async function startSchedulers(): Promise<void> {
           console.log(`[scheduler] Startup SportyBet capability probe: ${freshProbe.status}`);
         }
         const lagosDateKey = getLagosDateKey();
-        const verifications = await getSportyBetVerificationsByDate(lagosDateKey);
+        const [verifications, todayPreds] = await Promise.all([
+          getSportyBetVerificationsByDate(lagosDateKey),
+          getAnalyzedPredictionsByDate(lagosDateKey),
+        ]);
         const deskGate = await assertAutomationAllowed('AUTO_DESK');
         if (deskGate.allowed && verifications.length === 0) {
-          console.log(`[scheduler] Empty SportyBet Desk for ${lagosDateKey}; enqueueing refresh scan...`);
-          await enqueueBackgroundJob({
-            jobType: 'DAILY_SCAN',
-            dateKey: lagosDateKey,
-            idempotencyKey: `daily-scan:${lagosDateKey}:stage4-v24-refresh`,
-            payload: { triggerType: 'STARTUP_REFRESH' },
-            maxAttempts: 2,
-          });
+          if (todayPreds.length > 0) {
+            console.log(`[scheduler] Empty SportyBet Desk for ${lagosDateKey} (${todayPreds.length} predictions exist); enqueueing SPORTYBET_BUILD...`);
+            await enqueueBackgroundJob({
+              jobType: 'SPORTYBET_BUILD',
+              dateKey: lagosDateKey,
+              idempotencyKey: `sportybet-build:${lagosDateKey}:startup-empty-desk`,
+              payload: {},
+              maxAttempts: 2,
+            });
+          } else {
+            console.log(`[scheduler] Empty SportyBet Desk & slate for ${lagosDateKey}; enqueueing refresh scan...`);
+            await enqueueBackgroundJob({
+              jobType: 'DAILY_SCAN',
+              dateKey: lagosDateKey,
+              idempotencyKey: `daily-scan:${lagosDateKey}:stage4-v24-refresh`,
+              payload: { triggerType: 'STARTUP_REFRESH' },
+              maxAttempts: 2,
+            });
+          }
           kickBackgroundWorker();
         } else {
           const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');

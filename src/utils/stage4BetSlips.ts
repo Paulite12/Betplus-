@@ -251,6 +251,121 @@ export function selectApprovedBetSlipTickets(
   return approved.filter((t) => t.targetTier === activeTier);
 }
 
+export interface DeskBetSlipItem {
+  ticket: Stage4Ticket;
+  isAutoBuilt: boolean;
+  alsoCovers: string[];
+}
+
+function getTicketLegDedupKey(t: Stage4Ticket): string {
+  if (t.legSetHash && t.legSetHash.trim().length > 0) return t.legSetHash;
+  return t.legs
+    .map((l) => `${l.predictionId}:${l.selection}`)
+    .sort()
+    .join('|');
+}
+
+function rankTicketForSlipDedup(t: Stage4Ticket): number {
+  let score = 0;
+  if (t.approvalStatus === 'APPROVED') score += 1000;
+  if (t.status === 'READY') score += 200;
+  else if (t.status === 'SHORTFALL') score += 100;
+  if (t.bookingCode && (t.bookingCodeStatus === 'VERIFIED' || t.bookingCodeStatus === 'GENERATED')) {
+    score += 40;
+  }
+  if (t.targetTier === 'MAX_REASONABLE') score += 15;
+  else if (t.targetTier === 'TWO_ODDS') score += 12;
+  else if (t.targetTier === 'THREE_TO_SEVEN_ODDS') score += 9;
+  else score += 6;
+  if (t.riskProfile === 'LOW_RISK') score += 3;
+  else if (t.riskProfile === 'MODERATE_RISK') score += 2;
+  else score += 1;
+  return score;
+}
+
+function formatDeskTicketShortLabel(t: Stage4Ticket): string {
+  const tierShort: Record<Stage4TargetTier, string> = {
+    TWO_ODDS: '2 Odds',
+    THREE_TO_SEVEN_ODDS: '3–7 Odds',
+    TEN_ODDS: '10 Odds',
+    MAX_REASONABLE: 'Max Reasonable',
+  };
+  return `${formatRiskProfileLabel(t.riskProfile)} · ${tierShort[t.targetTier]}`;
+}
+
+/**
+ * Automatically turns every non-empty built Desk ticket (READY or SHORTFALL,
+ * excluding REJECTED/UNAVAILABLE) into a ready-to-use Bet Slip without faking
+ * explicit human approval. In the ALL view, identical leg sets are collapsed
+ * into a single slip with `alsoCovers` showing any duplicate risk/tier slots.
+ */
+export function selectAutoBuiltDeskBetSlips(
+  stage4Tickets: Stage4Ticket[],
+  activeTier: 'ALL' | Stage4TargetTier = 'ALL'
+): DeskBetSlipItem[] {
+  const eligible = stage4Tickets.filter(
+    (t) =>
+      t.legs.length > 0 &&
+      t.approvalStatus !== 'REJECTED' &&
+      (t.status === 'READY' || t.status === 'SHORTFALL')
+  );
+  const scoped =
+    activeTier === 'ALL' ? eligible : eligible.filter((t) => t.targetTier === activeTier);
+
+  const grouped = new Map<string, Stage4Ticket[]>();
+  for (const t of scoped) {
+    const key = getTicketLegDedupKey(t);
+    const list = grouped.get(key) ?? [];
+    list.push(t);
+    grouped.set(key, list);
+  }
+
+  const items: DeskBetSlipItem[] = [];
+  for (const group of grouped.values()) {
+    const ordered = [...group].sort(
+      (a, b) => rankTicketForSlipDedup(b) - rankTicketForSlipDedup(a)
+    );
+    const primary = ordered[0];
+    const alsoCovers = Array.from(
+      new Set(ordered.slice(1).map((t) => formatDeskTicketShortLabel(t)))
+    );
+    items.push({
+      ticket: primary,
+      isAutoBuilt: primary.approvalStatus !== 'APPROVED',
+      alsoCovers,
+    });
+  }
+
+  return items.sort((a, b) => {
+    const approvedDelta =
+      (b.ticket.approvalStatus === 'APPROVED' ? 1 : 0) -
+      (a.ticket.approvalStatus === 'APPROVED' ? 1 : 0);
+    if (approvedDelta !== 0) return approvedDelta;
+
+    const readyDelta =
+      (b.ticket.status === 'READY' ? 1 : 0) - (a.ticket.status === 'READY' ? 1 : 0);
+    if (readyDelta !== 0) return readyDelta;
+
+    const hasCodeA =
+      a.ticket.bookingCode &&
+      (a.ticket.bookingCodeStatus === 'VERIFIED' || a.ticket.bookingCodeStatus === 'GENERATED')
+        ? 1
+        : 0;
+    const hasCodeB =
+      b.ticket.bookingCode &&
+      (b.ticket.bookingCodeStatus === 'VERIFIED' || b.ticket.bookingCodeStatus === 'GENERATED')
+        ? 1
+        : 0;
+    if (hasCodeB !== hasCodeA) return hasCodeB - hasCodeA;
+
+    const retA = a.ticket.expectedReturnPer100 ?? (1 + a.ticket.expectedValue) * 100;
+    const retB = b.ticket.expectedReturnPer100 ?? (1 + b.ticket.expectedValue) * 100;
+    if (retB !== retA) return retB - retA;
+
+    return b.ticket.combinedOdds - a.ticket.combinedOdds;
+  });
+}
+
 export function formatRiskProfileLabel(profile: Stage4Ticket['riskProfile']): string {
   if (profile === 'LOW_RISK') return 'Low Risk';
   if (profile === 'MODERATE_RISK') return 'Moderate Risk';

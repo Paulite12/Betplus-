@@ -46,6 +46,7 @@ import {
   formatRiskProfileLabel,
   getTicketKickoffStatus,
   selectApprovedBetSlipTickets,
+  selectAutoBuiltDeskBetSlips,
   summarizeApprovableCandidates,
 } from '../utils/stage4BetSlips';
 
@@ -56,8 +57,8 @@ interface SportyBetDeskProps {
 }
 
 const STAGE4_RISK_TABS: Array<{ id: Stage4RiskProfile; label: string; floor: string }> = [
-  { id: 'LOW_RISK', label: 'Low Risk', floor: '≤ 2 supported · E[ret] ≥ 86/100' },
-  { id: 'MODERATE_RISK', label: 'Moderate Risk', floor: '≤ 3 supported · E[ret] ≥ 80/100' },
+  { id: 'LOW_RISK', label: 'Low Risk', floor: 'pCons ≥ 65% · ≤ 2 supp · E[ret] ≥ 86/100' },
+  { id: 'MODERATE_RISK', label: 'Moderate Risk', floor: 'pCons ≥ 46% (~50%+) · ≤ 3 supp · E[ret] ≥ 80/100' },
   { id: 'CALCULATED_RISK', label: 'Calculated Risk', floor: 'No market-based legs · Value only' },
 ];
 
@@ -69,7 +70,7 @@ const STAGE4_TIER_LABELS: Record<Stage4TargetTier, string> = {
 };
 
 const APPROVED_SLIP_TIER_TABS: Array<{ id: 'ALL' | Stage4TargetTier; label: string }> = [
-  { id: 'ALL', label: 'All Approved Slips' },
+  { id: 'ALL', label: 'All Bet Slips' },
   { id: 'TWO_ODDS', label: '2 Odds' },
   { id: 'THREE_TO_SEVEN_ODDS', label: '3–7 Odds' },
   { id: 'TEN_ODDS', label: '10 Odds' },
@@ -115,6 +116,7 @@ export function SportyBetDesk({
   const [showUnavailable, setShowUnavailable] = useState(false);
   const [validationRows, setValidationRows] = useState<ModelValidationRegistryRow[]>([]);
   const [showValidationDrawer, setShowValidationDrawer] = useState(false);
+  const [showBlockedReadiness, setShowBlockedReadiness] = useState(false);
   const [selectedRiskProfile, setSelectedRiskProfile] = useState<Stage4RiskProfile>('LOW_RISK');
   const [expandedTicketIds, setExpandedTicketIds] = useState<Record<string, boolean>>({});
   const [copiedTicketId, setCopiedTicketId] = useState<string | null>(null);
@@ -573,8 +575,12 @@ export function SportyBetDesk({
     () => selectApprovedBetSlipTickets(stage4Tickets, 'ALL'),
     [stage4Tickets]
   );
-  const filteredApprovedSlips = useMemo(
-    () => selectApprovedBetSlipTickets(stage4Tickets, approvedSlipTier),
+  const autoBuiltDeskSlips = useMemo(
+    () => selectAutoBuiltDeskBetSlips(stage4Tickets, 'ALL'),
+    [stage4Tickets]
+  );
+  const filteredDeskSlips = useMemo(
+    () => selectAutoBuiltDeskBetSlips(stage4Tickets, approvedSlipTier),
     [stage4Tickets, approvedSlipTier]
   );
   const queueSummary = useMemo(
@@ -605,7 +611,7 @@ export function SportyBetDesk({
               BETPULSE SPORTYBET BETTING DESK — {formatBannerDisplayDate(deskData?.displayDate || 'TODAY')}
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
-              Step 1 verifies model-qualified picks (<strong>VERY STRONG, STRONG, MODERATE</strong>) against live SportyBet Nigeria odds and re-checks value at live prices. Step 2 builds BetPulse multi-sport tickets across all risk profiles and mints shareable booking codes for positive-EV qualified selections when the live probe is verified (<strong>HIGH RISK</strong>, <strong>SOURCE ONLY</strong>, and <strong>REJECTED</strong> are excluded).
+              Step 1 matches today&apos;s predictions against live SportyBet Nigeria odds. Step 2 automatically builds deduplicated <strong>Bet Slips</strong> from every verified Desk ticket—both strict <strong>Value</strong> picks and lower-margin <strong>Supported (market-based)</strong> legs—and mints live booking codes when the probe is verified. <strong>HIGH RISK</strong> and <strong>REJECTED</strong> picks are excluded.
             </p>
           </div>
 
@@ -666,9 +672,12 @@ export function SportyBetDesk({
             </div>
           </div>
           <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">User Approved</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Bet Slips Ready</div>
             <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-sky-700 dark:text-sky-400">
-              {approvedCount}
+              {autoBuiltDeskSlips.length}
+              <span className="ml-1.5 font-sans text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                ({approvedCount} approved)
+              </span>
             </div>
           </div>
           <div>
@@ -855,50 +864,373 @@ export function SportyBetDesk({
           )}
           {deskData.deskDiagnostics.blockedReadiness &&
             deskData.deskDiagnostics.blockedReadiness.length > 0 && (
-              <div
-                data-testid="desk-blocked-readiness"
-                className="mt-3 overflow-x-auto rounded-lg border border-slate-200/80 bg-white/90 dark:border-slate-700/80 dark:bg-slate-900/80"
-              >
-                <div className="border-b border-slate-200/80 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700/80 dark:text-slate-200">
-                  Blocked Sports &amp; Markets — Settled Readiness (min 25 settled for source-calibrated Tier B)
-                </div>
-                <table className="w-full text-left text-[11px]">
-                  <thead className="border-b border-slate-200/70 bg-slate-50/80 text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300">
-                    <tr>
-                      <th className="px-3 py-1.5 font-medium">Sport</th>
-                      <th className="px-3 py-1.5 font-medium">Market</th>
-                      <th className="px-3 py-1.5 font-medium text-right">Today</th>
-                      <th className="px-3 py-1.5 font-medium text-right">Settled</th>
-                      <th className="px-3 py-1.5 font-medium">Missing Piece</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {deskData.deskDiagnostics.blockedReadiness.slice(0, 12).map((row) => (
-                      <tr
-                        key={`${row.sport}::${row.marketFamily}`}
-                        className="text-slate-700 dark:text-slate-300"
-                      >
-                        <td className="px-3 py-1.5 font-medium text-slate-900 dark:text-white">
-                          {row.sport}
-                        </td>
-                        <td className="px-3 py-1.5">{row.marketFamily}</td>
-                        <td className="px-3 py-1.5 text-right font-mono tabular-nums">
-                          {row.candidateCount}
-                        </td>
-                        <td className="px-3 py-1.5 text-right font-mono tabular-nums">
-                          {row.progressLabel}
-                        </td>
-                        <td className="px-3 py-1.5 text-slate-600 dark:text-slate-400">
-                          {row.missingPieceSummary}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="mt-2.5">
+                <button
+                  type="button"
+                  data-testid="toggle-blocked-readiness-btn"
+                  onClick={() => setShowBlockedReadiness((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300/80 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 cursor-pointer"
+                >
+                  {showBlockedReadiness ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {showBlockedReadiness ? 'Hide' : 'Show'} Blocked Sports &amp; Markets (
+                    {deskData.deskDiagnostics.blockedReadiness.length})
+                  </span>
+                </button>
+                {showBlockedReadiness && (
+                  <div
+                    data-testid="desk-blocked-readiness"
+                    className="mt-2 overflow-x-auto rounded-lg border border-slate-200/80 bg-white/90 dark:border-slate-700/80 dark:bg-slate-900/80"
+                  >
+                    <div className="border-b border-slate-200/80 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700/80 dark:text-slate-200">
+                      Blocked Sports &amp; Markets — Settled Readiness (min 25 settled for source-calibrated Tier B)
+                    </div>
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="border-b border-slate-200/70 bg-slate-50/80 text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300">
+                        <tr>
+                          <th className="px-3 py-1.5 font-medium">Sport</th>
+                          <th className="px-3 py-1.5 font-medium">Market</th>
+                          <th className="px-3 py-1.5 font-medium text-right">Today</th>
+                          <th className="px-3 py-1.5 font-medium text-right">Settled</th>
+                          <th className="px-3 py-1.5 font-medium">Missing Piece</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                        {deskData.deskDiagnostics.blockedReadiness.slice(0, 12).map((row) => (
+                          <tr
+                            key={`${row.sport}::${row.marketFamily}`}
+                            className="text-slate-700 dark:text-slate-300"
+                          >
+                            <td className="px-3 py-1.5 font-medium text-slate-900 dark:text-white">
+                              {row.sport}
+                            </td>
+                            <td className="px-3 py-1.5">{row.marketFamily}</td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                              {row.candidateCount}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                              {row.progressLabel}
+                            </td>
+                            <td className="px-3 py-1.5 text-slate-600 dark:text-slate-400">
+                              {row.missingPieceSummary}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             )}
         </section>
       )}
+
+      {/* Bet Slips (Auto-Built from verified Desk tickets + User-Approved) */}
+      <section
+        id="approved-bet-slips"
+        data-testid="approved-bet-slips-section"
+        className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden"
+      >
+        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Bet Slips — Auto-Built &amp; Approved ({autoBuiltDeskSlips.length})
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Automatically built from every live verified SportyBet Desk ticket (identical leg sets collapsed once). Approved slips are marked <strong>APPROVED</strong>; unreviewed slips are marked <strong>AUTO-BUILT</strong> and keep their market-based label.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800/60 shrink-0">
+            {APPROVED_SLIP_TIER_TABS.map((tab) => {
+              const count =
+                tab.id === 'ALL'
+                  ? autoBuiltDeskSlips.length
+                  : selectAutoBuiltDeskBetSlips(stage4Tickets, tab.id).length;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-testid={`approved-slip-tab-${tab.id}`}
+                  onClick={() => setApprovedSlipTier(tab.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    approvedSlipTier === tab.id
+                      ? 'bg-slate-900 text-white dark:bg-emerald-700'
+                      : 'text-slate-600 hover:bg-white dark:text-slate-300 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {tab.label} ({count})
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {loading ? (
+            <div className="h-32 animate-pulse rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-800/40" />
+          ) : autoBuiltDeskSlips.length === 0 ? (
+            <div
+              data-testid="approved-bet-slips-empty"
+              className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-6 py-8 text-center dark:border-slate-700 dark:bg-slate-800/30"
+            >
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                No Auto-Built Bet Slips for {deskData?.displayDate || effectiveDate}
+              </h3>
+              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 max-w-xl mx-auto">
+                Click <strong>1. Verify Candidates</strong> and <strong>2. Build Tickets</strong> above to automatically build live SportyBet slips and mint booking codes.
+              </p>
+            </div>
+          ) : filteredDeskSlips.length === 0 ? (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-6 py-6 text-center text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/30 dark:text-slate-400">
+              No bet slips in this odds tier yet. Switch to <strong>All Bet Slips ({autoBuiltDeskSlips.length})</strong>.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {filteredDeskSlips.map(({ ticket: t, isAutoBuilt, alsoCovers }) => {
+                const slipFeedback = ticketFeedbackById[t.id];
+                const kickoffInfo = getTicketKickoffStatus(t, effectiveDate);
+                const approveBlockedByKickoff =
+                  kickoffInfo.hasStartedLeg || kickoffInfo.isExpiredCode;
+                const openUrl =
+                  t.shareUrl && (t.bookingCodeStatus === 'VERIFIED' || t.bookingCodeStatus === 'GENERATED')
+                    ? t.shareUrl
+                    : 'https://www.sportybet.com/ng/';
+                return (
+                  <article
+                    key={t.id}
+                    data-testid={`approved-bet-slip-${t.riskProfile}-${t.targetTier}`}
+                    className={`rounded-xl border bg-white dark:bg-slate-900 overflow-hidden ${
+                      isAutoBuilt
+                        ? 'border-sky-200/90 dark:border-sky-900/60'
+                        : 'border-emerald-200/80 dark:border-emerald-900/60'
+                    }`}
+                  >
+                    <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <span
+                            className={`font-semibold ${
+                              isAutoBuilt
+                                ? 'text-sky-700 dark:text-sky-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {isAutoBuilt ? 'AUTO-BUILT' : 'APPROVED'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={`font-semibold ${
+                              t.status === 'READY'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {t.status}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatRiskProfileLabel(t.riskProfile)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">v{t.version}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">{t.bookingCodeStatus ?? 'NONE'}</span>
+                        </div>
+                        <h3 className="mt-0.5 font-display text-base font-bold text-slate-900 dark:text-white">
+                          {STAGE4_TIER_LABELS[t.targetTier]} — {formatBannerDisplayDate(deskData?.displayDate || effectiveDate)}
+                        </h3>
+                        {alsoCovers.length > 0 && (
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            Also covers: {alsoCovers.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4 text-right font-mono tabular-nums">
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Legs</div>
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white">{t.legs.length}</div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Combined Odds</div>
+                          <div className="text-sm font-bold text-emerald-700 dark:text-emerald-400">{t.combinedOdds.toFixed(2)}x</div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Hit Prob</div>
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {((t.hitProbability ?? t.pJoint) * 100).toFixed(1)}%
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Avg Margin</div>
+                          <div className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                            {typeof t.avgMarketMargin === 'number'
+                              ? `${(t.avgMarketMargin * 100).toFixed(2)}%`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">E[Return]/100</div>
+                          <div
+                            className={`text-sm font-semibold ${
+                              (t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100) >= 100
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {(t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100).toFixed(1)}/100
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[680px] text-left text-xs">
+                        <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/70 dark:text-slate-300 border-b border-slate-100 dark:border-slate-800">
+                          <tr>
+                            <th className="px-4 py-2 font-medium">#</th>
+                            <th className="px-3 py-2 font-medium">Fixture &amp; Sport</th>
+                            <th className="px-3 py-2 font-medium">Market / Pick</th>
+                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Hit Prob</th>
+                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Margin</th>
+                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">E[Ret]/100</th>
+                            <th className="px-4 py-2 font-medium text-right whitespace-nowrap">Odds</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {t.legs.map((leg) => {
+                            const legRet100 =
+                              typeof leg.expectedReturnPer100 === 'number'
+                                ? leg.expectedReturnPer100
+                                : Number((100 * leg.pRaw * leg.odds).toFixed(1));
+                            return (
+                              <tr key={leg.id}>
+                                <td className="px-4 py-2 font-mono text-slate-500">{leg.legOrder}</td>
+                                <td className="px-3 py-2">
+                                  <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {leg.sport} · {leg.competition} · {leg.startTime} WAT
+                                  </div>
+                                </td>
+                                <td className="px-3 py-2 text-slate-800 dark:text-slate-200">
+                                  <div>
+                                    {leg.market}: <strong>{leg.selection}</strong>
+                                  </div>
+                                  {leg.lane === 'SUPPORTED' && (
+                                    <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                      {leg.laneLabel ?? 'Supported (slightly below fair price)'}
+                                      {!(leg.laneLabel ?? '').toLowerCase().includes('market-based') &&
+                                        ' · market-based (not independent)'}{' '}
+                                      · Loss {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}%
+                                    </div>
+                                  )}
+                                  {leg.resultsTrackingAvailable === false && (
+                                    <div className="mt-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                      Flag: {leg.resultsTrackingNote ?? 'results tracking not yet available'}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                  {(leg.pRaw * 100).toFixed(1)}%
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                  {typeof leg.marketMargin === 'number'
+                                    ? `${(leg.marketMargin * 100).toFixed(2)}%`
+                                    : '—'}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                                  {legRet100.toFixed(1)}/100
+                                </td>
+                                <td className="px-4 py-2 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                  {leg.odds.toFixed(2)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="border-t border-slate-100 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-800/30 flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="text-slate-500 dark:text-slate-400">Booking Code:</span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">
+                            {t.bookingCode ?? 'Not minted yet'}
+                          </span>
+                          {t.bookingCode && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(t.bookingCode ?? '');
+                                  setCopiedTicketId(t.id);
+                                  setTimeout(() => setCopiedTicketId(null), 1500);
+                                } catch {
+                                  // ignore
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 cursor-pointer"
+                            >
+                              {copiedTicketId === t.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                              <span>{copiedTicketId === t.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          )}
+                          <a
+                            href={openUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>Open SportyBet</span>
+                          </a>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleGenerateStage4Code(t.id)}
+                            className="rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-700 cursor-pointer"
+                          >
+                            {busyAction === `s4-code-${t.id}` ? 'Minting...' : 'Generate / Verify Code'}
+                          </button>
+                          {isAutoBuilt ? (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null || approveBlockedByKickoff}
+                              title={kickoffInfo.reason ?? 'Mark this auto-built slip as user-approved'}
+                              onClick={() => void handleApproveStage4Ticket(t.id, 'APPROVED')}
+                              className="rounded-md border border-emerald-600 bg-white px-3 py-1.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-500 dark:bg-slate-900 dark:text-emerald-300 cursor-pointer"
+                            >
+                              {busyAction === `s4-approve-${t.id}` ? 'Approving...' : 'Mark Approved'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleApproveStage4Ticket(t.id, 'PENDING')}
+                              className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 cursor-pointer"
+                            >
+                              Move to Auto-Built
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {slipFeedback && (
+                        <p className={`text-[11px] ${slipFeedback.tone === 'ok' ? 'text-emerald-700 dark:text-emerald-400' : slipFeedback.tone === 'warn' ? 'text-amber-700 dark:text-amber-300' : 'text-rose-700 dark:text-rose-400'}`}>
+                          {slipFeedback.text}
+                        </p>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Multi-Sport Ticket Builder Matrix (3 Risk Profiles x 4 Target Tiers) */}
       <section
@@ -1077,6 +1409,11 @@ export function SportyBetDesk({
                                     <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                                       {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss{' '}
                                       {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}%
+                                    </div>
+                                  )}
+                                  {leg.resultsTrackingAvailable === false && (
+                                    <div className="mt-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                      Flag: {leg.resultsTrackingNote ?? 'results tracking not yet available'} (excluded from Supported scorecard)
                                     </div>
                                   )}
                                 </div>
@@ -1277,260 +1614,6 @@ export function SportyBetDesk({
             })}
           </div>
         )}
-      </section>
-
-      {/* Bet Slips (Single Source of Truth: Approved BetPulse Tickets) */}
-      <section
-        id="approved-bet-slips"
-        data-testid="approved-bet-slips-section"
-        className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden"
-      >
-        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Bet Slips — Approved Tickets ({approvedBetSlipTickets.length})
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Only tickets you approve in <strong>Tickets to Approve</strong> above appear here, using the exact same legs, odds, and SportyBet booking code.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800/60 shrink-0">
-            {APPROVED_SLIP_TIER_TABS.map((tab) => {
-              const count =
-                tab.id === 'ALL'
-                  ? approvedBetSlipTickets.length
-                  : approvedBetSlipTickets.filter((t) => t.targetTier === tab.id).length;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  data-testid={`approved-slip-tab-${tab.id}`}
-                  onClick={() => setApprovedSlipTier(tab.id)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                    approvedSlipTier === tab.id
-                      ? 'bg-slate-900 text-white dark:bg-emerald-700'
-                      : 'text-slate-600 hover:bg-white dark:text-slate-300 dark:hover:bg-slate-700'
-                  }`}
-                >
-                  {tab.label} ({count})
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="p-5 space-y-4">
-          {loading ? (
-            <div className="h-32 animate-pulse rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-800/40" />
-          ) : approvedBetSlipTickets.length === 0 ? (
-            <div
-              data-testid="approved-bet-slips-empty"
-              className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-6 py-8 text-center dark:border-slate-700 dark:bg-slate-800/30"
-            >
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                No Approved Bet Slips for {deskData?.displayDate || effectiveDate}
-              </h3>
-              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 max-w-xl mx-auto">
-                Click <strong>Approve Ticket</strong> on any eligible ticket in <strong>Tickets to Approve</strong> above and it will appear right here with its legs, conservative EV, and shareable SportyBet booking code.
-              </p>
-            </div>
-          ) : filteredApprovedSlips.length === 0 ? (
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-6 py-6 text-center text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/30 dark:text-slate-400">
-              No approved bet slips in this odds tier yet. Switch to <strong>All Approved Slips ({approvedBetSlipTickets.length})</strong>.
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {filteredApprovedSlips.map((t) => {
-                const slipFeedback = ticketFeedbackById[t.id];
-                const openUrl =
-                  t.shareUrl && (t.bookingCodeStatus === 'VERIFIED' || t.bookingCodeStatus === 'GENERATED')
-                    ? t.shareUrl
-                    : 'https://www.sportybet.com/ng/';
-                return (
-                  <article
-                    key={t.id}
-                    data-testid={`approved-bet-slip-${t.riskProfile}-${t.targetTier}`}
-                    className="rounded-xl border border-emerald-200/80 bg-white dark:border-emerald-900/60 dark:bg-slate-900 overflow-hidden"
-                  >
-                    <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">APPROVED</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{formatRiskProfileLabel(t.riskProfile)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">v{t.version}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">{t.bookingCodeStatus ?? 'NONE'}</span>
-                        </div>
-                        <h3 className="mt-0.5 font-display text-base font-bold text-slate-900 dark:text-white">
-                          {STAGE4_TIER_LABELS[t.targetTier]} — {formatBannerDisplayDate(deskData?.displayDate || effectiveDate)}
-                        </h3>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-4 text-right font-mono tabular-nums">
-                        <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Legs</div>
-                          <div className="text-sm font-semibold text-slate-900 dark:text-white">{t.legs.length}</div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Combined Odds</div>
-                          <div className="text-sm font-bold text-emerald-700 dark:text-emerald-400">{t.combinedOdds.toFixed(2)}x</div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Hit Prob</div>
-                          <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                            {((t.hitProbability ?? t.pJoint) * 100).toFixed(1)}%
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Avg Margin</div>
-                          <div className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                            {typeof t.avgMarketMargin === 'number'
-                              ? `${(t.avgMarketMargin * 100).toFixed(2)}%`
-                              : '—'}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">E[Return]/100</div>
-                          <div
-                            className={`text-sm font-semibold ${
-                              (t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100) >= 100
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-amber-700 dark:text-amber-400'
-                            }`}
-                          >
-                            {(t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100).toFixed(1)}/100
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full min-w-[680px] text-left text-xs">
-                        <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/70 dark:text-slate-300 border-b border-slate-100 dark:border-slate-800">
-                          <tr>
-                            <th className="px-4 py-2 font-medium">#</th>
-                            <th className="px-3 py-2 font-medium">Fixture &amp; Sport</th>
-                            <th className="px-3 py-2 font-medium">Market / Pick</th>
-                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Hit Prob</th>
-                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Margin</th>
-                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">E[Ret]/100</th>
-                            <th className="px-4 py-2 font-medium text-right whitespace-nowrap">Odds</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                          {t.legs.map((leg) => {
-                            const legRet100 =
-                              typeof leg.expectedReturnPer100 === 'number'
-                                ? leg.expectedReturnPer100
-                                : Number((100 * leg.pRaw * leg.odds).toFixed(1));
-                            return (
-                              <tr key={leg.id}>
-                                <td className="px-4 py-2 font-mono text-slate-500">{leg.legOrder}</td>
-                                <td className="px-3 py-2">
-                                  <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
-                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                    {leg.sport} · {leg.competition} · {leg.startTime} WAT
-                                  </div>
-                                </td>
-                                <td className="px-3 py-2 text-slate-800 dark:text-slate-200">
-                                  <div>
-                                    {leg.market}: <strong>{leg.selection}</strong>
-                                  </div>
-                                  {leg.lane === 'SUPPORTED' && (
-                                    <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                                      {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss{' '}
-                                      {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}%
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                                  {(leg.pRaw * 100).toFixed(1)}%
-                                </td>
-                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                                  {typeof leg.marketMargin === 'number'
-                                    ? `${(leg.marketMargin * 100).toFixed(2)}%`
-                                    : '—'}
-                                </td>
-                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
-                                  {legRet100.toFixed(1)}/100
-                                </td>
-                                <td className="px-4 py-2 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                                  {leg.odds.toFixed(2)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    <div className="border-t border-slate-100 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-800/30 flex flex-col gap-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="text-slate-500 dark:text-slate-400">Booking Code:</span>
-                          <span className="font-mono font-bold text-slate-900 dark:text-white">
-                            {t.bookingCode ?? 'Not minted yet'}
-                          </span>
-                          {t.bookingCode && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                try {
-                                  await navigator.clipboard.writeText(t.bookingCode ?? '');
-                                  setCopiedTicketId(t.id);
-                                  setTimeout(() => setCopiedTicketId(null), 1500);
-                                } catch {
-                                  // ignore
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 cursor-pointer"
-                            >
-                              {copiedTicketId === t.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                              <span>{copiedTicketId === t.id ? 'Copied' : 'Copy'}</span>
-                            </button>
-                          )}
-                          <a
-                            href={openUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            <span>Open SportyBet</span>
-                          </a>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleGenerateStage4Code(t.id)}
-                            className="rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-700 cursor-pointer"
-                          >
-                            {busyAction === `s4-code-${t.id}` ? 'Minting...' : 'Generate / Verify Code'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleApproveStage4Ticket(t.id, 'PENDING')}
-                            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 cursor-pointer"
-                          >
-                            Move to Pending
-                          </button>
-                        </div>
-                      </div>
-                      {slipFeedback && (
-                        <p className={`text-[11px] ${slipFeedback.tone === 'ok' ? 'text-emerald-700 dark:text-emerald-400' : slipFeedback.tone === 'warn' ? 'text-amber-700 dark:text-amber-300' : 'text-rose-700 dark:text-rose-400'}`}>
-                          {slipFeedback.text}
-                        </p>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
       </section>
 
       {/* Candidate Verification & Explicit User Approval Queue */}
@@ -1795,16 +1878,49 @@ export function SportyBetDesk({
           </div>
         )}
 
-        {(deskData?.unavailableVerifications.length ?? 0) > 0 && (
-          <div className="border-t border-slate-100 px-5 py-2.5 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={() => setShowUnavailable((s) => !s)}
-              className="text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
-            >
-              {showUnavailable ? 'Hide' : 'Show'} {deskData?.unavailableVerifications.length} excluded/unavailable SportyBet checks
-            </button>
-            {showUnavailable && (
+        {((deskData?.unavailableVerifications.length ?? 0) > 0 ||
+          (deskData?.deskDiagnostics?.unknownCompetitions?.length ?? 0) > 0) && (
+          <div
+            data-testid="desk-matching-alerts"
+            className="border-t border-slate-100 px-5 py-2.5 dark:border-slate-800 space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              {(deskData?.unavailableVerifications.length ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowUnavailable((s) => !s)}
+                  className="text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                >
+                  {showUnavailable ? 'Hide' : 'Show'} {deskData?.unavailableVerifications.length} excluded/unavailable SportyBet checks
+                </button>
+              ) : (
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Sport classification &amp; matching alerts
+                </span>
+              )}
+              {(deskData?.deskDiagnostics?.unmatchedReasonBreakdown?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-amber-700 dark:text-amber-400">
+                  {deskData!.deskDiagnostics!.unmatchedReasonBreakdown!.map((item) => (
+                    <span key={item.code}>
+                      {item.code}: {item.count}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            {(deskData?.deskDiagnostics?.unknownCompetitions?.length ?? 0) > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                <div className="font-semibold">
+                  Unmapped / Unknown competitions ({deskData!.deskDiagnostics!.unknownCompetitions!.reduce((sum, x) => sum + x.count, 0)} pick(s)):
+                </div>
+                <div className="mt-0.5 text-amber-800 dark:text-amber-300">
+                  {deskData!.deskDiagnostics!.unknownCompetitions!
+                    .map((c) => `${c.competition} (${c.count})`)
+                    .join(' · ')}
+                </div>
+              </div>
+            )}
+            {showUnavailable && (deskData?.unavailableVerifications.length ?? 0) > 0 && (
               <div className="mt-2 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
                 {deskData?.unavailableVerifications.slice(0, 30).map((u) => (
                   <div key={u.id}>
@@ -1926,10 +2042,23 @@ export function SportyBetDesk({
           </table>
         </div>
         {scorecard && (
-          <div className="border-t border-slate-100 px-5 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
-            Auto-disable triggers on Supported after n ≥ {scorecard.thresholds.minSettledForAutoDisable} settled legs if Brier &gt;{' '}
-            {scorecard.thresholds.maxBrierScore.toFixed(2)}, ROI &lt; {(scorecard.thresholds.minRoi * 100).toFixed(0)}%, or actual hit rate falls &gt;{' '}
-            {(scorecard.thresholds.maxCalibrationGap * 100).toFixed(0)}pp below predicted.
+          <div className="border-t border-slate-100 px-5 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400 space-y-1">
+            <div>
+              Auto-disable triggers on Supported after n ≥ {scorecard.thresholds.minSettledForAutoDisable} settled legs if Brier &gt;{' '}
+              {scorecard.thresholds.maxBrierScore.toFixed(2)}, ROI &lt; {(scorecard.thresholds.minRoi * 100).toFixed(0)}%, or actual hit rate falls &gt;{' '}
+              {(scorecard.thresholds.maxCalibrationGap * 100).toFixed(0)}pp below predicted.
+              {(scorecard.lanes.SUPPORTED.excludedUntrackedCount ?? 0) > 0 && (
+                <>
+                  {' '}Excluded {scorecard.lanes.SUPPORTED.excludedUntrackedCount} leg(s) flagged &ldquo;results tracking not yet available&rdquo;.
+                </>
+              )}
+            </div>
+            <div className="font-mono text-slate-600 dark:text-slate-300">
+              Evidence progress: {scorecard.lanes.SUPPORTED.sampleSize} / {scorecard.thresholds.minSettledForAutoDisable} settled tracked Supported leg(s)
+              {scorecard.lanes.SUPPORTED.sampleSize < scorecard.thresholds.minSettledForAutoDisable
+                ? ' — collecting settled results before tuning floors or triggering auto-disable.'
+                : ' — minimum sample reached for scorecard evaluation.'}
+            </div>
           </div>
         )}
       </section>

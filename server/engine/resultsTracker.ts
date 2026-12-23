@@ -471,11 +471,170 @@ async function fetchEspnCompletedScoresForDate(
         }
       } catch {
         // ignore transient ESPN timeout
+        // continue scanning other targets
       }
     })
   );
 
+  if (sportsInDate.has('tennis')) {
+    const tennisMap = await fetchEspnTennisScoresForDate(dateKey);
+    for (const [k, v] of tennisMap.entries()) {
+      map.set(k, v);
+    }
+  }
+
   return map;
+}
+
+export interface EspnTennisScoreboardPayload {
+  events?: Array<{
+    name?: string;
+    groupings?: Array<{
+      grouping?: { displayName?: string; slug?: string };
+      competitions?: Array<{
+        date?: string;
+        status?: { type?: { name?: string; completed?: boolean } };
+        competitors?: Array<{
+          homeAway?: string;
+          winner?: boolean;
+          athlete?: { displayName?: string };
+          team?: { displayName?: string };
+          linescores?: Array<{ value?: number }>;
+        }>;
+      }>;
+    }>;
+  }>;
+}
+
+/**
+ * Pure parser for free ESPN ATP/WTA tennis scoreboard payloads.
+ * Only emits completed singles matches whose competition UTC date matches `dateKey`,
+ * storing canonical sets-won scores in both player orders so flipped feed listings still settle.
+ */
+export function parseEspnTennisScoreboard(
+  payload: EspnTennisScoreboardPayload,
+  dateKey: string,
+  tourLabel: 'ATP' | 'WTA'
+): Map<string, VerifiedOutcome> {
+  const map = new Map<string, VerifiedOutcome>();
+  for (const ev of payload.events ?? []) {
+    const tourName = ev.name || tourLabel;
+    for (const grp of ev.groupings ?? []) {
+      const grpName = (grp.grouping?.displayName ?? '').toLowerCase();
+      if (grpName.includes('doubles')) continue;
+      for (const comp of grp.competitions ?? []) {
+        const compDate = (comp.date ?? '').slice(0, 10);
+        if (compDate && compDate !== dateKey) continue;
+        const stType = comp.status?.type;
+        const stName = (stType?.name ?? '').toUpperCase();
+        const comps = comp.competitors ?? [];
+        if (comps.length !== 2) continue;
+
+        const home = comps.find((c) => c.homeAway === 'home') ?? comps[0];
+        const away = comps.find((c) => c.homeAway === 'away') ?? comps[1];
+        const hName = home?.athlete?.displayName || home?.team?.displayName;
+        const aName = away?.athlete?.displayName || away?.team?.displayName;
+        if (!hName || !aName) continue;
+        const hKey = canonicalTeamKey(hName);
+        const aKey = canonicalTeamKey(aName);
+        if (!hKey || !aKey || hKey === aKey) continue;
+
+        if (stName.includes('POSTPONED')) {
+          const out: VerifiedOutcome = {
+            homeScore: null,
+            awayScore: null,
+            eventState: 'POSTPONED',
+            provider: `ESPN ${tourLabel} tennis`,
+            notes: `Postponed per ESPN (${tourName}).`,
+          };
+          map.set(`tennis::${hKey}::${aKey}`, out);
+          map.set(`tennis::${aKey}::${hKey}`, out);
+          continue;
+        }
+        if (stName.includes('CANCELED') || stName.includes('CANCELLED')) {
+          const out: VerifiedOutcome = {
+            homeScore: null,
+            awayScore: null,
+            eventState: 'CANCELLED',
+            provider: `ESPN ${tourLabel} tennis`,
+            notes: `Cancelled per ESPN (${tourName}).`,
+          };
+          map.set(`tennis::${hKey}::${aKey}`, out);
+          map.set(`tennis::${aKey}::${hKey}`, out);
+          continue;
+        }
+        if (!stType?.completed || stName.includes('RETIRED') || stName.includes('WALKOVER')) {
+          continue;
+        }
+
+        const hLines = home.linescores ?? [];
+        const aLines = away.linescores ?? [];
+        let hSets = 0;
+        let aSets = 0;
+        const setCount = Math.min(hLines.length, aLines.length);
+        for (let i = 0; i < setCount; i++) {
+          const hg = Number(hLines[i]?.value ?? NaN);
+          const ag = Number(aLines[i]?.value ?? NaN);
+          if (Number.isFinite(hg) && Number.isFinite(ag)) {
+            if (hg > ag) hSets++;
+            else if (ag > hg) aSets++;
+          }
+        }
+        if (hSets === 0 && aSets === 0) {
+          if (home.winner === true) hSets = 1;
+          else if (away.winner === true) aSets = 1;
+          else continue;
+        }
+        if (hSets === aSets) continue;
+
+        map.set(`tennis::${hKey}::${aKey}`, {
+          homeScore: hSets,
+          awayScore: aSets,
+          eventState: 'FINISHED',
+          provider: `ESPN ${tourLabel} tennis`,
+          notes: `Verified ${tourName} singles score via ESPN (${hSets}-${aSets} sets).`,
+          scoreUnit: 'sets',
+          scoreScope: 'FINAL_INCL_OVERTIME',
+        });
+        map.set(`tennis::${aKey}::${hKey}`, {
+          homeScore: aSets,
+          awayScore: hSets,
+          eventState: 'FINISHED',
+          provider: `ESPN ${tourLabel} tennis`,
+          notes: `Verified ${tourName} singles score via ESPN (${aSets}-${hSets} sets).`,
+          scoreUnit: 'sets',
+          scoreScope: 'FINAL_INCL_OVERTIME',
+        });
+      }
+    }
+  }
+  return map;
+}
+
+async function fetchEspnTennisScoresForDate(dateKey: string): Promise<Map<string, VerifiedOutcome>> {
+  const combined = new Map<string, VerifiedOutcome>();
+  const yyyymmdd = dateKey.replace(/-/g, '');
+  const tours: Array<{ path: string; label: 'ATP' | 'WTA' }> = [
+    { path: 'tennis/atp', label: 'ATP' },
+    { path: 'tennis/wta', label: 'WTA' },
+  ];
+  await Promise.all(
+    tours.map(async (t) => {
+      try {
+        const res = await fetch(
+          `https://site.api.espn.com/apis/site/v2/sports/${t.path}/scoreboard?dates=${yyyymmdd}`,
+          { signal: AbortSignal.timeout(8000) }
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as EspnTennisScoreboardPayload;
+        const parsed = parseEspnTennisScoreboard(json, dateKey, t.label);
+        for (const [k, v] of parsed.entries()) combined.set(k, v);
+      } catch {
+        // ignore transient ESPN timeout
+      }
+    })
+  );
+  return combined;
 }
 
 export interface LeagueResultsProviderAudit {

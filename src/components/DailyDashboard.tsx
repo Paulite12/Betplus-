@@ -40,7 +40,7 @@ interface DailyDashboardProps {
   onToggleDarkMode: () => void;
 }
 
-type DashboardSubTab = 'today' | 'by-sport' | 'by-source' | 'audit' | 'diagnostics' | 'candidates';
+type DashboardSubTab = 'today' | 'matched' | 'by-sport' | 'by-source' | 'audit' | 'diagnostics' | 'candidates';
 
 const SOURCE_OPTIONS: Array<{ id: SourceId | 'ALL'; label: string }> = [
   { id: 'ALL', label: 'All Sources' },
@@ -65,7 +65,7 @@ export function DailyDashboard({
   darkMode,
   onToggleDarkMode,
 }: DailyDashboardProps) {
-  const [subTab, setSubTab] = useState<DashboardSubTab>('today');
+  const [subTab, setSubTab] = useState<DashboardSubTab | null>(null);
   const [sportFilter, setSportFilter] = useState<string>('ALL');
   const [sourceFilter, setSourceFilter] = useState<SourceId | 'ALL'>('ALL');
   const [confidenceFilter, setConfidenceFilter] = useState<string>('ALL');
@@ -89,11 +89,43 @@ export function DailyDashboard({
     });
   }, [predictions, report.modelVersion]);
 
+  const supportedMatchedList = useMemo(() => {
+    const publishedIds = new Set(publishedList.map((p) => p.id));
+    return predictions
+      .filter((p) => {
+        if (publishedIds.has(p.id)) return false;
+        if (p.decision === 'REJECTED') return false;
+        const v = verificationByPredId.get(p.id);
+        return Boolean(
+          v &&
+            (v.availabilityStatus === 'VERIFIED' || v.availabilityStatus === 'ODDS_CHANGED') &&
+            typeof v.sportybetOdds === 'number' &&
+            v.sportybetOdds >= 1.05
+        );
+      })
+      .sort((a, b) => {
+        const va = verificationByPredId.get(a.id);
+        const vb = verificationByPredId.get(b.id);
+        const ra = va?.expectedReturnPer100 ?? -1;
+        const rb = vb?.expectedReturnPer100 ?? -1;
+        if (Math.abs(rb - ra) >= 0.25) return rb - ra;
+        return (va?.marketMargin ?? 1) - (vb?.marketMargin ?? 1);
+      });
+  }, [predictions, publishedList, verificationByPredId]);
+
+  const activeSubTab: DashboardSubTab =
+    subTab ?? (publishedList.length === 0 && supportedMatchedList.length > 0 ? 'matched' : 'today');
+
   const availableSports = useMemo(() => {
-    const source = subTab === 'candidates' ? predictions : publishedList;
+    const source =
+      activeSubTab === 'candidates'
+        ? predictions
+        : activeSubTab === 'matched'
+          ? supportedMatchedList
+          : publishedList;
     const set = new Set<string>(source.map((p) => p.sport));
     return ['ALL', ...Array.from(set).sort()];
-  }, [subTab, predictions, publishedList]);
+  }, [activeSubTab, predictions, supportedMatchedList, publishedList]);
 
   const filteredPublished = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -115,6 +147,19 @@ export function DailyDashboard({
       return true;
     });
   }, [publishedList, sportFilter, sourceFilter, confidenceFilter, searchQuery]);
+
+  const filteredMatched = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return supportedMatchedList.filter((p) => {
+      if (sportFilter !== 'ALL' && p.sport !== sportFilter) return false;
+      if (sourceFilter !== 'ALL' && !p.sourceIds.includes(sourceFilter)) return false;
+      if (q) {
+        const hay = `${p.fixture} ${p.competition} ${p.market} ${p.ourSelection} ${p.sport}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [supportedMatchedList, sportFilter, sourceFilter, searchQuery]);
 
   const independentOverrideCount = useMemo(
     () =>
@@ -147,14 +192,15 @@ export function DailyDashboard({
   }, [predictions, sportFilter, sourceFilter, confidenceFilter, searchQuery]);
 
   const sportGroups = useMemo(() => {
+    const source = publishedList.length > 0 ? [...publishedList, ...supportedMatchedList] : supportedMatchedList;
     const map = new Map<string, AnalyzedPrediction[]>();
-    for (const p of publishedList) {
+    for (const p of source) {
       const list = map.get(p.sport) ?? [];
       list.push(p);
       map.set(p.sport, list);
     }
     return Array.from(map.entries()).sort((a, b) => b[1].length - a[1].length);
-  }, [publishedList]);
+  }, [publishedList, supportedMatchedList]);
 
   return (
     <div className="space-y-6">
@@ -206,7 +252,7 @@ export function DailyDashboard({
         </div>
 
         {/* Clean Tabular Pipeline Metrics Grid */}
-        <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-4">
+        <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-5 gap-4">
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400">Websites Scanned</div>
             <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
@@ -238,9 +284,15 @@ export function DailyDashboard({
             </div>
           </div>
           <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Desk Eligible</div>
-            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Value Eligible</div>
+            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
               {publishedList.length}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">SportyBet Matched</div>
+            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+              {supportedMatchedList.length}
             </div>
           </div>
           <div>
@@ -284,7 +336,8 @@ export function DailyDashboard({
         >
           {(
             [
-              { id: 'today', label: `Qualified Picks (${publishedList.length})` },
+              { id: 'matched', label: `SportyBet Matched (${supportedMatchedList.length})` },
+              { id: 'today', label: `Value Picks (${publishedList.length})` },
               { id: 'by-sport', label: `By Sport (${sportGroups.length})` },
               { id: 'by-source', label: 'By Source' },
               { id: 'audit', label: 'Daily Source Audit' },
@@ -296,15 +349,16 @@ export function DailyDashboard({
               key={t.id}
               type="button"
               role="tab"
-              aria-selected={subTab === t.id}
+              aria-selected={activeSubTab === t.id}
               onClick={() => {
                 if (t.id !== 'candidates' && (confidenceFilter === 'HIGH RISK' || confidenceFilter === 'REJECTED')) {
                   setConfidenceFilter('ALL');
                 }
+                setSportFilter('ALL');
                 setSubTab(t.id);
               }}
               className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                subTab === t.id
+                activeSubTab === t.id
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
               }`}
@@ -314,7 +368,7 @@ export function DailyDashboard({
           ))}
         </div>
 
-        {(subTab === 'today' || subTab === 'candidates') && (
+        {(activeSubTab === 'today' || activeSubTab === 'matched' || activeSubTab === 'candidates') && (
           <div className="relative w-full sm:w-72">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
@@ -332,8 +386,8 @@ export function DailyDashboard({
         )}
       </div>
 
-      {/* Filter Bar for Today & Candidate Pool */}
-      {(subTab === 'today' || subTab === 'candidates') && predictions.length > 0 && (
+      {/* Filter Bar for Today, Matched & Candidate Pool */}
+      {(activeSubTab === 'today' || activeSubTab === 'matched' || activeSubTab === 'candidates') && predictions.length > 0 && (
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">Sport:</span>
@@ -373,7 +427,7 @@ export function DailyDashboard({
             ))}
           </div>
 
-          {(subTab === 'today' || subTab === 'candidates') && (
+          {(activeSubTab === 'today' || activeSubTab === 'candidates') && (
             <>
               <span className="hidden sm:inline text-slate-300 dark:text-slate-700">|</span>
               <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -384,13 +438,13 @@ export function DailyDashboard({
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                 >
                   <option value="ALL">
-                    {subTab === 'today' ? 'All Desk-Eligible (VS / S / M)' : 'All Classifications'}
+                    {activeSubTab === 'today' ? 'All Desk-Eligible (VS / S / M)' : 'All Classifications'}
                   </option>
                   <option value="STRONG_OR_BETTER">Very Strong &amp; Strong</option>
                   <option value="VERY STRONG">Very Strong Only</option>
                   <option value="STRONG">Strong Only</option>
                   <option value="MODERATE">Moderate Only</option>
-                  {subTab === 'candidates' && (
+                  {activeSubTab === 'candidates' && (
                     <>
                       <option value="HIGH RISK">High Risk Only</option>
                       <option value="SOURCE ONLY">Source Only (Unmodelled)</option>
@@ -441,19 +495,57 @@ export function DailyDashboard({
         </div>
       )}
 
-      {/* SUBTAB 1: Today's Qualified Predictions */}
-      {!loading && report.status !== 'NOT_RUN' && subTab === 'today' && (
+      {/* SUBTAB 0: Live SportyBet-Matched Picks (market-based, not independent) */}
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'matched' && (
+        <div className="space-y-3" data-testid="matched-predictions-list">
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+            <strong>{supportedMatchedList.length} live SportyBet-matched prediction(s)</strong> ranked by expected return per 100 staked and lowest bookmaker margin.{' '}
+            {publishedList.length === 0
+              ? 'Strict Value lane has 0 picks beating the de-vigged closing-odds baseline today, so these are labelled '
+              : 'Alongside Value picks, these additional matched picks are labelled '}
+            <strong>market-based (not independent)</strong>. Open <strong>SportyBet Desk</strong> for built tickets and booking codes.
+          </div>
+          {filteredMatched.length === 0 ? (
+            <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              No live SportyBet-matched predictions match the current filters.
+            </div>
+          ) : (
+            filteredMatched.map((pred) => (
+              <PredictionCard
+                key={pred.id}
+                prediction={pred}
+                sportybetVerification={verificationByPredId.get(pred.id) ?? null}
+              />
+            ))
+          )}
+        </div>
+      )}
+
+      {/* SUBTAB 1: Today's Strict Value Picks */}
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'today' && (
         <div className="space-y-3" data-testid="predictions-list">
           {filteredPublished.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
               <p>
-                No collected predictions qualified under VERY STRONG, STRONG, or MODERATE under the current filters.
+                0 predictions beat the de-vigged closing-odds market under the strict Value lane today (EV_cons ≥ 0).
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {supportedMatchedList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSportFilter('ALL');
+                      setSubTab('matched');
+                    }}
+                    className="rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer"
+                  >
+                    View SportyBet Matched ({supportedMatchedList.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setSubTab('diagnostics')}
-                  className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-emerald-700 dark:hover:bg-emerald-600 cursor-pointer"
+                  className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 cursor-pointer"
                 >
                   Open Scan Diagnostics Funnel
                 </button>
@@ -479,19 +571,23 @@ export function DailyDashboard({
       )}
 
       {/* SUBTAB 2: Predictions by Sport */}
-      {!loading && report.status !== 'NOT_RUN' && subTab === 'by-sport' && (
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'by-sport' && (
         <div className="space-y-6">
           {sportGroups.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-              No predictions qualified as VERY STRONG, STRONG, or MODERATE for today. Inspect the Full Candidate Pool tab to review all collected sports.
+              No Value or live SportyBet-matched predictions are available yet for today. Inspect the Full Candidate Pool tab to review all {predictions.length} collected selections.
             </div>
           ) : (
-            sportGroups.map(([sport, items]) => (
+            sportGroups.map(([sport, items]) => {
+              const valCount = items.filter((p) => p.decision === 'PUBLISHED').length;
+              const mktCount = items.length - valCount;
+              return (
               <section key={sport} className="space-y-3">
                 <div className="flex items-baseline justify-between border-b border-slate-200 pb-2 dark:border-slate-800">
                   <h2 className="text-lg font-semibold text-slate-900 dark:text-white">{sport}</h2>
                   <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                    {items.length} qualified selections
+                    {valCount > 0 ? `${valCount} Value · ` : ''}
+                    {mktCount > 0 ? `${mktCount} SportyBet-matched (market-based)` : `${items.length} qualified`}
                   </span>
                 </div>
                 <div className="space-y-3">
@@ -504,7 +600,8 @@ export function DailyDashboard({
                   ))}
                 </div>
               </section>
-            ))
+              );
+            })
           )}
 
           {footballRejectionBreakdown && footballRejectionBreakdown.nonQualified > 0 && (
@@ -721,7 +818,7 @@ export function DailyDashboard({
       )}
 
       {/* SUBTAB 3: Predictions by Source */}
-      {!loading && report.status !== 'NOT_RUN' && subTab === 'by-source' && (
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'by-source' && (
         <div className="space-y-6">
           {(['everydaywinningtips', 'bet360prediction'] as SourceId[]).map((sid) => {
             const label = SOURCE_OPTIONS.find((s) => s.id === sid)?.label || sid;
@@ -758,7 +855,7 @@ export function DailyDashboard({
       )}
 
       {/* SUBTAB 4: Daily Source Audit */}
-      {!loading && report.status !== 'NOT_RUN' && subTab === 'audit' && (
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'audit' && (
         <div className="space-y-4">
           <SourceCoveragePanel dateKey={report.dateKey || status.lagosDateKey} />
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -897,19 +994,19 @@ export function DailyDashboard({
       )}
 
       {/* SUBTAB 5: 10-Stage Scan Diagnostics */}
-      {!loading && report.status !== 'NOT_RUN' && subTab === 'diagnostics' && (
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'diagnostics' && (
         <ScanDiagnosticsPanel diagnostics={diagnostics} report={report} loading={loading} />
       )}
 
       {/* SUBTAB 6: Full Candidate Pool (including Rejected / Downgraded / Source-Only) */}
-      {!loading && report.status !== 'NOT_RUN' && subTab === 'candidates' && (
+      {!loading && report.status !== 'NOT_RUN' && activeSubTab === 'candidates' && (
         <div className="space-y-3">
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
             Showing <strong>{filteredCandidates.length}</strong> deduplicated candidates originating from the two
             approved websites, including <strong>{independentOverrideCount}</strong> independent source disagreements,{' '}
             <strong>{report.totalRisky}</strong> high risk selections,{' '}
             <strong>{report.totalSourceOnly ?? predictions.filter((p) => p.decision === 'SOURCE_ONLY').length}</strong> source-only (unmodelled), and{' '}
-            <strong>{report.totalRejected}</strong> rejected candidates (all excluded from SportyBet Desk).
+            <strong>{report.totalRejected}</strong> rejected candidates (excluded from strict Value lane; live-priced picks appear in SportyBet Matched as market-based).
           </div>
           {filteredCandidates.map((pred) => (
             <PredictionCard

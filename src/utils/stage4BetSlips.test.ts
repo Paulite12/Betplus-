@@ -12,6 +12,7 @@ import {
   isKickoffPassed,
   parseLagosKickoffMs,
   selectApprovedBetSlipTickets,
+  selectAutoBuiltDeskBetSlips,
   summarizeApprovableCandidates,
 } from './stage4BetSlips';
 
@@ -206,4 +207,86 @@ test('selectApprovedBetSlipTickets includes strictly APPROVED non-empty Stage 4 
   assert.equal(formatRiskProfileLabel('LOW_RISK'), 'Low Risk');
   assert.equal(formatRiskProfileLabel('MODERATE_RISK'), 'Moderate Risk');
   assert.equal(formatRiskProfileLabel('CALCULATED_RISK'), 'Calculated Risk');
+});
+
+test('selectAutoBuiltDeskBetSlips exposes READY and SHORTFALL slips, deduplicates identical leg sets, and keeps approval honesty', () => {
+  const readyPending = makeTicket({
+    id: 'rp',
+    riskProfile: 'LOW_RISK',
+    targetTier: 'MAX_REASONABLE',
+    status: 'READY',
+    approvalStatus: 'PENDING',
+    legSetHash: 'hash_ready_1',
+    bookingCode: 'RJK4UE',
+    bookingCodeStatus: 'VERIFIED',
+    expectedReturnPer100: 86.9,
+  });
+  const readyApproved = makeTicket({
+    id: 'ra',
+    riskProfile: 'MODERATE_RISK',
+    targetTier: 'TWO_ODDS',
+    status: 'READY',
+    approvalStatus: 'APPROVED',
+    legSetHash: 'hash_approved_1',
+    bookingCode: 'VW12ZQ',
+    bookingCodeStatus: 'VERIFIED',
+    expectedReturnPer100: 84.0,
+  });
+  const shortfallDupA = makeTicket({
+    id: 'sa',
+    riskProfile: 'LOW_RISK',
+    targetTier: 'TWO_ODDS',
+    status: 'SHORTFALL',
+    approvalStatus: 'PENDING',
+    legSetHash: 'hash_short_1',
+    bookingCode: 'XSVARX',
+    bookingCodeStatus: 'VERIFIED',
+    expectedReturnPer100: 91.0,
+  });
+  const shortfallDupB = makeTicket({
+    id: 'sb',
+    riskProfile: 'MODERATE_RISK',
+    targetTier: 'TEN_ODDS',
+    status: 'SHORTFALL',
+    approvalStatus: 'PENDING',
+    legSetHash: 'hash_short_1',
+    bookingCode: 'XSVARX',
+    bookingCodeStatus: 'VERIFIED',
+    expectedReturnPer100: 91.0,
+  });
+  const unavailable = makeTicket({
+    id: 'unavail',
+    status: 'UNAVAILABLE',
+    legs: [],
+    approvalStatus: 'PENDING',
+  });
+  const rejected = makeTicket({
+    id: 'rej',
+    status: 'READY',
+    approvalStatus: 'REJECTED',
+    legSetHash: 'hash_rej',
+  });
+
+  const all = selectAutoBuiltDeskBetSlips(
+    [shortfallDupB, unavailable, rejected, readyPending, shortfallDupA, readyApproved],
+    'ALL'
+  );
+  assert.deepEqual(
+    all.map((item) => item.ticket.id),
+    ['ra', 'rp', 'sa']
+  );
+  assert.equal(all[0].isAutoBuilt, false);
+  assert.equal(all[1].isAutoBuilt, true);
+  assert.equal(all[2].isAutoBuilt, true);
+  assert.deepEqual(all[2].alsoCovers, ['Moderate Risk · 10 Odds']);
+
+  const twoOnly = selectAutoBuiltDeskBetSlips(
+    [readyPending, shortfallDupA, shortfallDupB, readyApproved],
+    'TWO_ODDS'
+  );
+  assert.deepEqual(
+    twoOnly.map((item) => item.ticket.id),
+    ['ra', 'sa']
+  );
+  assert.equal(twoOnly[1].alsoCovers.length, 0);
 });

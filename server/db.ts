@@ -2199,8 +2199,9 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         correlation_group, leg_explanation,
         lane, lane_label, expected_loss_rate, leg_ev_raw, leg_ev_cons,
         market_margin, expected_return_per_100, hit_probability, push_probability,
-        de_vig_method, probability_source, probability_label
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        de_vig_method, probability_source, probability_label,
+        results_tracking_available, results_tracking_note
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insRejStmt = db.prepare(
       `INSERT INTO betpulse_rejected_alternatives (
@@ -2286,7 +2287,9 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
           leg.pushProbability ?? null,
           leg.deVigMethod ?? null,
           leg.probabilitySource ?? null,
-          leg.probabilityLabel ?? null
+          leg.probabilityLabel ?? null,
+          leg.resultsTrackingAvailable === false ? false : true,
+          leg.resultsTrackingNote ?? null
         );
       }
       for (const rej of t.rejectedAlternatives) {
@@ -2388,6 +2391,9 @@ async function hydrateStage4Tickets(
         ? (String(r.probability_source) as Stage4TicketLeg['probabilitySource'])
         : undefined,
       probabilityLabel: r.probability_label ? String(r.probability_label) : null,
+      resultsTrackingAvailable:
+        r.results_tracking_available === false ? false : true,
+      resultsTrackingNote: r.results_tracking_note ? String(r.results_tracking_note) : null,
     });
     legsByTicket.set(tid, list);
   }
@@ -2506,6 +2512,8 @@ async function ensureTicketLegLaneColumns(): Promise<void> {
     `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS de_vig_method TEXT`,
     `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS probability_source TEXT`,
     `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS probability_label TEXT`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS results_tracking_available BOOLEAN`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS results_tracking_note TEXT`,
     `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS expected_return_per_100 DOUBLE PRECISION`,
     `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS avg_market_margin DOUBLE PRECISION`,
     `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS max_market_margin DOUBLE PRECISION`,
@@ -2518,7 +2526,16 @@ async function ensureTicketLegLaneColumns(): Promise<void> {
 }
 
 export async function getDeskScorecardLegRows(): Promise<
-  Array<{ lane: 'VALUE' | 'SUPPORTED'; pCons: number; odds: number; outcome: 'WON' | 'LOST' | 'PENDING' | 'VOID' }>
+  Array<{
+    lane: 'VALUE' | 'SUPPORTED';
+    pCons: number;
+    odds: number;
+    outcome: 'WON' | 'LOST' | 'PENDING' | 'VOID';
+    sport: string;
+    market: string;
+    selection: string;
+    resultsTrackingAvailable: boolean;
+  }>
 > {
   if (!isPostgresConfigured()) return [];
   await ensureStage4SchemaAndMigrate();
@@ -2529,6 +2546,10 @@ export async function getDeskScorecardLegRows(): Promise<
          COALESCE(l.lane, 'VALUE') AS lane,
          l.p_cons AS p_cons,
          l.odds AS odds,
+         l.sport AS sport,
+         l.market AS market,
+         l.selection AS selection,
+         COALESCE(l.results_tracking_available, TRUE) AS results_tracking_available,
          COALESCE(ap.status, 'PENDING') AS outcome
        FROM betpulse_ticket_legs l
        INNER JOIN betpulse_tickets t ON t.id = l.ticket_id
@@ -2550,6 +2571,10 @@ export async function getDeskScorecardLegRows(): Promise<
       pCons: Number(r.p_cons ?? 0),
       odds: Number(r.odds ?? 1),
       outcome,
+      sport: String(r.sport ?? ''),
+      market: String(r.market ?? ''),
+      selection: String(r.selection ?? ''),
+      resultsTrackingAvailable: r.results_tracking_available !== false,
     };
   });
 }

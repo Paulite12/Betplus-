@@ -83,6 +83,12 @@ import {
   getNext7AmLagosIso,
   isValidDateKey,
 } from './server/logic/marketMath';
+import { summarizeUnknownCompetitions } from './server/logic/sportClassification';
+import {
+  buildSourceTrackRecordMap,
+  computeSourceReturnAdjustment,
+  resolvePredictionSourceTrackRecord,
+} from './server/engine/measuredLift';
 import { isPostgresConfigured, postgresDb } from './server/postgresDb';
 import { inspectSchemaAndRlsStatus } from './server/migrations/runner';
 import { getFunnelDiagnosticsReport } from './server/engine/funnelDiagnostics';
@@ -174,6 +180,10 @@ import {
   checkAndPersistSupportedLaneAutoDisable,
   resetSupportedLaneAutoDisable,
 } from './server/sportybet/deskScorecard';
+import {
+  hasConfirmedResultTracking,
+  RESULTS_TRACKING_UNAVAILABLE_LABEL,
+} from './server/engine/supportedLane';
 import type { Stage4RiskProfile, Stage4TargetTier } from './src/types/prediction';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1479,6 +1489,16 @@ async function startServer() {
         diagReasons.push('Active tickets exist, but no booking codes have been minted yet. Run verification/minting or check SportyBet response logs.');
       }
 
+      const unknownCompetitions = summarizeUnknownCompetitions(analyzedForDate);
+      const unmatchedCounts = new Map<string, number>();
+      for (const u of unavailableVerifications) {
+        const code = u.notFoundReasonCode || u.availabilityStatus || 'OTHER';
+        unmatchedCounts.set(code, (unmatchedCounts.get(code) ?? 0) + 1);
+      }
+      const unmatchedReasonBreakdown = Array.from(unmatchedCounts.entries())
+        .map(([code, count]) => ({ code, count }))
+        .sort((a, b) => b.count - a.count);
+
       const payload: SportyBetDeskResponse = {
         dateKey,
         displayDate: formatLagosDisplayDate(dateKey),
@@ -1507,6 +1527,8 @@ async function startServer() {
           mintedCodesCount,
           reasons: diagReasons,
           blockedReadiness,
+          unknownCompetitions,
+          unmatchedReasonBreakdown,
         },
         summary: {
           totalChecked: verifications.length,
@@ -1967,6 +1989,31 @@ async function startServer() {
         requireUserApproval,
         refreshFromSportyBet,
       });
+      if (result.ok && !requireUserApproval && result.tickets.some((t) => t.legs.length > 0)) {
+        const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');
+        if (mintGate.allowed) {
+          const probe = await getLatestCapabilityProbe();
+          const probeAgeMs = Date.now() - Date.parse(probe.checkedAt || '');
+          const effectiveProbe =
+            probe.status === 'VERIFIED' && Number.isFinite(probeAgeMs) && probeAgeMs < 6 * 3600_000
+              ? probe
+              : await probeSportyBetCapability();
+          if (effectiveProbe.status === 'VERIFIED') {
+            const mintRes = await autoMintBookingCodesForStage4Tickets({ dateKey }).catch((err) => {
+              console.warn('[sportybet] manual build auto-mint warn:', err);
+              return null;
+            });
+            if (mintRes) {
+              res.status(200).json({
+                ...result,
+                tickets: mintRes.tickets,
+                message: `${result.message} Booking codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused.`,
+              });
+              return;
+            }
+          }
+        }
+      }
       res.status(result.ok ? 200 : 400).json(result);
     })
   );
@@ -2005,15 +2052,19 @@ async function startServer() {
         return;
       }
       const limit = Math.max(1, Math.min(50, Number(req.query.limit ?? 25) || 25));
-      const [predictions, verifications, snapshots] = await Promise.all([
+      const [predictions, verifications, snapshots, liftRows] = await Promise.all([
         getAnalyzedPredictionsByDate(dateKey),
         getSportyBetVerificationsByDate(dateKey),
         getLatestOddsSnapshotsByDate(dateKey),
+        getSettledPredictionsForLift().catch(() => []),
       ]);
+      const sourceTrackMap = buildSourceTrackRecordMap(liftRows);
       const predById = new Map(predictions.map((p) => [p.id, p]));
       const verifById = new Map(verifications.map((v) => [v.predictionId, v]));
 
       const valueSingles = rankQualifiedSingles(predictions, limit).map((s) => {
+        const pred = predById.get(s.predictionId);
+        const srcTrack = resolvePredictionSourceTrackRecord(pred?.sourceIds, sourceTrackMap);
         const snap = snapshots.get(s.predictionId);
         const verif = verifById.get(s.predictionId);
         const pushProb = snap?.pushProbability ?? verif?.pushProbability ?? null;
@@ -2031,6 +2082,16 @@ async function startServer() {
           probabilitySource: 'MODEL_BLEND' as const,
           probabilityLabel: 'model-blend',
           lane: 'VALUE' as const,
+          sourceIds: pred?.sourceIds,
+          sourceTrackRecord: srcTrack
+            ? {
+                sourceId: srcTrack.sourceId,
+                sampleSize: srcTrack.sampleSize,
+                hitRate: srcTrack.hitRate,
+                roi: srcTrack.roi,
+                shrunkRoi: srcTrack.shrunkRoi,
+              }
+            : null,
         };
       });
       const seenIds = new Set(valueSingles.map((s) => s.predictionId));
@@ -2066,6 +2127,8 @@ async function startServer() {
             pushProb !== null
               ? Number((pCons * (1 - pushProb) * odds + pushProb - 1).toFixed(4))
               : Number((pCons * odds - 1).toFixed(4));
+          const srcTrack = resolvePredictionSourceTrackRecord(p.sourceIds, sourceTrackMap);
+          const srcAdj = computeSourceReturnAdjustment(srcTrack);
           return {
             predictionId: p.id,
             fixture: p.fixture,
@@ -2089,12 +2152,36 @@ async function startServer() {
             evidenceLevel: p.evidenceLevel ?? 'L0',
             tier: p.tier ?? 'TIER_C',
             calibrationLabel: 'market-based (not independent)',
-            score: Number((ret100 - (margin ?? 0.06) * 200 + evRaw * 10).toFixed(4)),
+            resultsTrackingAvailable: hasConfirmedResultTracking(
+              p.sport,
+              p.market,
+              p.ourSelection
+            ),
+            resultsTrackingNote: hasConfirmedResultTracking(
+              p.sport,
+              p.market,
+              p.ourSelection
+            )
+              ? null
+              : RESULTS_TRACKING_UNAVAILABLE_LABEL,
+            sourceIds: p.sourceIds,
+            sourceTrackRecord: srcTrack
+              ? {
+                  sourceId: srcTrack.sourceId,
+                  sampleSize: srcTrack.sampleSize,
+                  hitRate: srcTrack.hitRate,
+                  roi: srcTrack.roi,
+                  shrunkRoi: srcTrack.shrunkRoi,
+                }
+              : null,
+            score: Number((ret100 + srcAdj - (margin ?? 0.06) * 200 + evRaw * 10).toFixed(4)),
           };
         })
         .sort((a, b) => {
+          const scoreDiff = b.score - a.score;
+          if (Math.abs(scoreDiff) >= 0.25) return scoreDiff;
           const retDiff = (b.expectedReturnPer100 ?? 0) - (a.expectedReturnPer100 ?? 0);
-          if (Math.abs(retDiff) >= 0.5) return retDiff;
+          if (Math.abs(retDiff) >= 0.25) return retDiff;
           return (a.marketMargin ?? 1) - (b.marketMargin ?? 1);
         });
 

@@ -4,7 +4,11 @@ import type {
   TicketLane,
 } from '../../src/types/prediction';
 import { getSetting, setSetting } from '../db';
-import { getSupportedLaneConfig, type SupportedLaneConfig } from '../engine/supportedLane';
+import {
+  getSupportedLaneConfig,
+  hasConfirmedResultTracking,
+  type SupportedLaneConfig,
+} from '../engine/supportedLane';
 import { recordAuditEvent } from '../safety/controlPlane';
 
 export const SUPPORTED_LANE_AUTO_DISABLE_SETTING_KEY = 'supported_lane_auto_disabled_v1';
@@ -14,6 +18,11 @@ export interface ScoreableTicketLeg {
   pCons: number;
   odds: number;
   outcome: 'WON' | 'LOST' | 'PENDING' | 'VOID';
+  sport?: string;
+  market?: string;
+  selection?: string;
+  resultsTrackingAvailable?: boolean;
+  excludeFromScorecard?: boolean;
 }
 
 export interface SupportedLaneAutoDisableState {
@@ -26,11 +35,29 @@ export interface SupportedLaneAutoDisableState {
   calibrationGap: number | null;
 }
 
+function isLegExcludedFromSupportedScorecard(leg: ScoreableTicketLeg): boolean {
+  if (leg.lane !== 'SUPPORTED') return false;
+  if (leg.excludeFromScorecard === true) return true;
+  if (leg.resultsTrackingAvailable === false) return true;
+  if (leg.sport && !hasConfirmedResultTracking(leg.sport, leg.market, leg.selection)) {
+    return true;
+  }
+  return false;
+}
+
 export function computeDeskLaneScorecard(
   lane: TicketLane,
   legs: ScoreableTicketLeg[]
 ): DeskLaneScorecard {
-  const laneLegs = legs.filter((l) => l.lane === lane);
+  const allLaneLegs = legs.filter((l) => l.lane === lane);
+  const excludedUntrackedCount =
+    lane === 'SUPPORTED'
+      ? allLaneLegs.filter(isLegExcludedFromSupportedScorecard).length
+      : 0;
+  const laneLegs =
+    lane === 'SUPPORTED'
+      ? allLaneLegs.filter((l) => !isLegExcludedFromSupportedScorecard(l))
+      : allLaneLegs;
   const settled = laneLegs.filter((l) => l.outcome === 'WON' || l.outcome === 'LOST');
   const pendingCount = laneLegs.filter((l) => l.outcome === 'PENDING').length;
   const voidCount = laneLegs.filter((l) => l.outcome === 'VOID').length;
@@ -49,6 +76,7 @@ export function computeDeskLaneScorecard(
       calibrationGap: null,
       brierScore: null,
       roi: null,
+      excludedUntrackedCount,
     };
   }
 
@@ -86,6 +114,7 @@ export function computeDeskLaneScorecard(
     calibrationGap,
     brierScore,
     roi,
+    excludedUntrackedCount,
   };
 }
 

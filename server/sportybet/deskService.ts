@@ -28,6 +28,7 @@ import {
   getNextStage4TicketVersionMap,
   getSetting,
   getSettledPredictionsForCalibration,
+  getSettledPredictionsForLift,
   getSportyBetAllTimeHistory,
   getSportyBetApprovalsByDate,
   getSportyBetHistorySlipsForVerification,
@@ -45,6 +46,7 @@ import {
   updateSportyBetSlipFields,
   updateStage4TicketBookingFields,
 } from '../db';
+import { buildSourceTrackRecordMap } from '../engine/measuredLift';
 import {
   ACTIVE_POLICY_RULES,
   ACTIVE_POLICY_VERSION,
@@ -1541,6 +1543,10 @@ export async function buildStage4TicketsForDate(
     calibrationGap: null,
   }));
   const supportedLaneConfig = getSupportedLaneConfig(process.env, autoDisableState.autoDisabled);
+  const liftRows = deps.getSettledPredictionsForCalibration
+    ? []
+    : await getSettledPredictionsForLift().catch(() => []);
+  const sourceTrackRecords = buildSourceTrackRecordMap(liftRows);
 
   const built = buildStage4Tickets({
     dateKey,
@@ -1552,6 +1558,7 @@ export async function buildStage4TicketsForDate(
     onlyRiskProfiles: params.onlyRiskProfiles,
     onlyTargetTiers: params.onlyTargetTiers,
     supportedLaneConfig,
+    sourceTrackRecords,
     now,
   });
 

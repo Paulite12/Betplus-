@@ -10,9 +10,27 @@ import type { EligibilityEvaluationResult } from './eligibilityService';
 import { evaluateValidationRecord } from './validationRegistry';
 import { isFixtureAlreadyStarted } from '../logic/marketMath';
 import { computeMarketBasedEstimate, resolveBlendedProbability } from './marketBlend';
+import { resolveMarketRegistryEntry } from './marketRegistry';
+import { hasFreeSettlementProvider } from './sourceCalibration';
 
 export const SUPPORTED_LEG_LABEL = 'Supported (slightly below fair price)' as const;
 export const MARKET_BASED_LABEL = 'market-based (not independent)' as const;
+export const RESULTS_TRACKING_UNAVAILABLE_LABEL = 'results tracking not yet available' as const;
+export const MAX_UNTRACKED_MARKET_LEGS_PER_TICKET = 1;
+
+/**
+ * Single source of truth for whether a leg's sport & market currently have
+ * confirmed automated result tracking and settlement rules.
+ */
+export function hasConfirmedResultTracking(
+  sport: string,
+  market?: string | null,
+  selection?: string | null
+): boolean {
+  if (!hasFreeSettlementProvider(sport)) return false;
+  if (!market) return true;
+  return resolveMarketRegistryEntry(sport, market, selection ?? '').settlementConfirmed;
+}
 
 export interface SupportedLaneConfig {
   enabled: boolean;
@@ -68,8 +86,8 @@ export function getSupportedLaneConfig(
 
   return {
     enabled: flagOn && !autoDisabledOverride,
-    minPConsLowRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_LOW', 0.70, 0.50, 0.95),
-    minPConsModerateRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_MODERATE', 0.62, 0.50, 0.95),
+    minPConsLowRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_LOW', 0.65, 0.45, 0.95),
+    minPConsModerateRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_MODERATE', 0.46, 0.40, 0.95),
     minPointEv: numEnv('SUPPORTED_LANE_MIN_POINT_EV', -0.03, -0.10, 0.0),
     minMarketPointEv: numEnv('SUPPORTED_LANE_MIN_MARKET_POINT_EV', -0.10, -0.20, 0.0),
     maxSupportedLegsLowRisk,
@@ -109,6 +127,20 @@ export function getMinExpectedReturnForProfile(
   return 100;
 }
 
+/**
+ * Determines whether the post-scan automatic SportyBet Desk build should execute.
+ * Previously gated solely on `totalPublished > 0`, which left the Desk completely empty
+ * on days where 0 strict VALUE picks existed even when the Supported lane was enabled.
+ */
+export function shouldAutoBuildDeskAfterScan(params: {
+  totalPublished: number;
+  totalAnalyzed: number;
+  supportedLaneEnabled: boolean;
+}): boolean {
+  if (params.totalPublished > 0) return true;
+  return params.supportedLaneEnabled && params.totalAnalyzed > 0;
+}
+
 export interface SupportedLaneCheckResult {
   eligible: boolean;
   lane: TicketLane;
@@ -128,6 +160,8 @@ export interface SupportedLaneCheckResult {
   evRaw: number;
   evCons: number;
   expectedLossRate: number;
+  resultsTrackingAvailable: boolean;
+  resultsTrackingNote: string | null;
   reason: string;
 }
 
@@ -138,7 +172,7 @@ export interface SupportedLaneCheckResult {
  * - Config flag must be enabled and not auto-disabled
  * - Risk profile must be LOW_RISK or MODERATE_RISK (no market-based legs in CALCULATED_RISK)
  * - Model-backed path requires Tier A + VALIDATED/PRODUCTION_READY; market-based path requires live SportyBet match
- * - pCons >= 0.70 (Low) or >= 0.62 (Moderate)
+ * - pCons >= 0.65 (Low) or >= 0.46 (Moderate, ~50%+ raw hit probability)
  * - Single-leg expected return per 100 staked meets profile/vig ceiling
  */
 export function evaluateSupportedLaneEligibility(params: {
@@ -219,6 +253,15 @@ export function evaluateSupportedLaneEligibility(params: {
     Math.max(0, Math.min(1, 1 - pCons - (pushProbability ?? 0))).toFixed(4)
   );
 
+  const resultsTrackingAvailable = hasConfirmedResultTracking(
+    prediction.sport,
+    prediction.market,
+    prediction.ourSelection
+  );
+  const resultsTrackingNote = resultsTrackingAvailable
+    ? null
+    : RESULTS_TRACKING_UNAVAILABLE_LABEL;
+
   const fail = (reason: string): SupportedLaneCheckResult => ({
     eligible: false,
     lane: 'VALUE',
@@ -238,6 +281,8 @@ export function evaluateSupportedLaneEligibility(params: {
     evRaw,
     evCons,
     expectedLossRate,
+    resultsTrackingAvailable,
+    resultsTrackingNote,
     reason,
   });
 
@@ -327,9 +372,12 @@ export function evaluateSupportedLaneEligibility(params: {
 
   const marginNote =
     marketMargin !== null ? `, margin ${(marketMargin * 100).toFixed(2)}%` : '';
+  const trackingNote = !resultsTrackingAvailable
+    ? ` · ${RESULTS_TRACKING_UNAVAILABLE_LABEL}`
+    : '';
   const combinedLabel = isMarketBased
-    ? `${SUPPORTED_LEG_LABEL} · ${MARKET_BASED_LABEL}`
-    : SUPPORTED_LEG_LABEL;
+    ? `${SUPPORTED_LEG_LABEL} · ${MARKET_BASED_LABEL}${trackingNote}`
+    : `${SUPPORTED_LEG_LABEL}${trackingNote}`;
 
   return {
     eligible: true,
@@ -350,7 +398,9 @@ export function evaluateSupportedLaneEligibility(params: {
     evRaw,
     evCons,
     expectedLossRate,
-    reason: `${combinedLabel} — expected return ${expectedReturnPer100.toFixed(1)}/100${marginNote}, hit prob ${(pRaw * 100).toFixed(1)}% (pCons ${(pCons * 100).toFixed(1)}%, ±${(resolvedProb.uncertainty * 100).toFixed(1)}%).`,
+    resultsTrackingAvailable,
+    resultsTrackingNote,
+    reason: `${combinedLabel} — expected return ${expectedReturnPer100.toFixed(1)}/100${marginNote}, hit prob ${(pRaw * 100).toFixed(1)}% (pCons ${(pCons * 100).toFixed(1)}%, ±${(resolvedProb.uncertainty * 100).toFixed(1)}%).${!resultsTrackingAvailable ? ` Excluded from Supported lane scorecard (${RESULTS_TRACKING_UNAVAILABLE_LABEL}).` : ''}`,
   };
 }
 

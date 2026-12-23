@@ -143,6 +143,28 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'super lig': 'Football',
   'superlig': 'Football',
   'greek super league': 'Football',
+  'greek cup': 'Football',
+  'greek cup play offs': 'Football',
+  'turkish cup': 'Football',
+  'turkish cup qualification': 'Football',
+  'turkey u19 league': 'Football',
+  'u19 league': 'Football',
+  'azadegan league': 'Football',
+  'persian gulf pro league': 'Football',
+  'uae league': 'Football',
+  'saudi arabia division 1': 'Football',
+  'i liqa': 'Football',
+  'emperors cup': 'Football',
+  'emperor cup': 'Football',
+  'abissnet superiore': 'Football',
+  'primus league': 'Football',
+  'elite one': 'Football',
+  'premiere division': 'Football',
+  'lowland league': 'Football',
+  'club friendly': 'Football',
+  'club friendlies': 'Football',
+  'world club friendly': 'Football',
+  'jamaica premier league': 'Football',
   'swiss super league': 'Football',
   'chinese super league': 'Football',
   'scottish premiership': 'Football',
@@ -265,6 +287,10 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'basketbol super ligi': 'Basketball',
   'greece basket league': 'Basketball',
   'greek basket league': 'Basketball',
+  'greece elite league': 'Basketball',
+  'greek elite league': 'Basketball',
+  'elite league greece': 'Basketball',
+  'greek a2': 'Basketball',
   'australia nbl': 'Basketball',
   'nbl': 'Basketball',
   'china cba': 'Basketball',
@@ -816,3 +842,49 @@ export function classifySportAndCompetition(
     originalLeague: league || undefined,
   };
 }
+
+export interface UnknownCompetitionSummaryItem {
+  competition: string;
+  count: number;
+  sports: string[];
+  sampleFixture: string;
+}
+
+export function summarizeUnknownCompetitions(
+  predictions: ReadonlyArray<{
+    sport: string;
+    competition: string;
+    fixture: string;
+  }>,
+  limit = 12
+): UnknownCompetitionSummaryItem[] {
+  const map = new Map<
+    string,
+    { competition: string; count: number; sports: Set<string>; sampleFixture: string }
+  >();
+  for (const p of predictions) {
+    const sportNorm = (p.sport || '').trim().toLowerCase();
+    if (sportNorm && sportNorm !== 'unknown' && sportNorm !== 'ambiguous') continue;
+    const comp = (p.competition || '').trim() || '(missing competition)';
+    const key = comp.toLowerCase();
+    const cur = map.get(key) ?? {
+      competition: comp,
+      count: 0,
+      sports: new Set<string>(),
+      sampleFixture: p.fixture,
+    };
+    cur.count += 1;
+    cur.sports.add(p.sport || 'Unknown');
+    map.set(key, cur);
+  }
+  return Array.from(map.values())
+    .sort((a, b) => b.count - a.count || a.competition.localeCompare(b.competition))
+    .slice(0, limit)
+    .map((x) => ({
+      competition: x.competition,
+      count: x.count,
+      sports: Array.from(x.sports),
+      sampleFixture: x.sampleFixture,
+    }));
+}
+

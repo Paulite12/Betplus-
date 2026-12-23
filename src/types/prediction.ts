@@ -880,6 +880,16 @@ export interface SportyBetDeskResponse {
     mintedCodesCount: number;
     reasons: string[];
     blockedReadiness?: BlockedSportMarketReadiness[];
+    unknownCompetitions?: Array<{
+      competition: string;
+      count: number;
+      sports: string[];
+      sampleFixture: string;
+    }>;
+    unmatchedReasonBreakdown?: Array<{
+      code: string;
+      count: number;
+    }>;
   };
   summary: {
     totalChecked: number;
@@ -1323,6 +1333,8 @@ export interface Stage4TicketLeg {
   pushProbability?: number | null;
   deVigMethod?: DeVigMethod | null;
   blendWeight?: number | null;
+  resultsTrackingAvailable?: boolean;
+  resultsTrackingNote?: string | null;
 }
 
 export interface DeskLaneScorecard {
@@ -1337,6 +1349,7 @@ export interface DeskLaneScorecard {
   calibrationGap: number | null;
   brierScore: number | null;
   roi: number | null;
+  excludedUntrackedCount?: number;
 }
 
 export interface DeskScorecardResponse {
@@ -1483,6 +1496,16 @@ export interface RankedSingleCandidate {
   compositeScore: number;
   explanation: string;
   mainRiskWarning: string;
+  resultsTrackingAvailable?: boolean;
+  resultsTrackingNote?: string | null;
+  sourceIds?: string[];
+  sourceTrackRecord?: {
+    sourceId: string;
+    sampleSize: number;
+    hitRate: number | null;
+    roi: number | null;
+    shrunkRoi: number;
+  } | null;
 }
 
 export interface CustomTicketRecord {

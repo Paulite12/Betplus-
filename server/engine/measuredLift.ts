@@ -174,3 +174,106 @@ export function computeMeasuredLiftReport(
     bySource,
   };
 }
+
+export interface SourceTrackRecord {
+  sourceId: string;
+  sampleSize: number;
+  wins: number;
+  losses: number;
+  hitRate: number | null;
+  roi: number | null;
+  brierScore: number | null;
+  /** Bayesian-shrunk ROI toward 0% (prior weight k=25) so small samples don't dominate ranking. */
+  shrunkRoi: number;
+}
+
+const SOURCE_TRACK_PRIOR_K = 25;
+
+/**
+ * Builds a per-source historical track-record map from settled predictions.
+ * Uses Bayesian shrinkage toward 0% ROI so sources with strong real samples
+ * rank slightly ahead of weaker sources without overriding bookmaker margin math.
+ */
+export function buildSourceTrackRecordMap(
+  allRows: ReadonlyArray<SettledLiftInputRow>,
+  options?: { includeBackfilled?: boolean }
+): Map<string, SourceTrackRecord> {
+  const includeBackfilled = Boolean(options?.includeBackfilled);
+  const bySource = new Map<string, SettledLiftInputRow[]>();
+
+  for (const r of allRows) {
+    if (r.status !== 'WON' && r.status !== 'LOST') continue;
+    if (!includeBackfilled && r.isBackfilled) continue;
+    const sources = Array.isArray(r.sourceIds) && r.sourceIds.length > 0 ? r.sourceIds : [];
+    for (const rawSrc of sources) {
+      const sid = String(rawSrc || '').trim().toLowerCase();
+      if (!sid) continue;
+      if (!bySource.has(sid)) bySource.set(sid, []);
+      bySource.get(sid)!.push(r);
+    }
+  }
+
+  const out = new Map<string, SourceTrackRecord>();
+  for (const [sourceId, rows] of bySource.entries()) {
+    const metrics = computeLiftMetrics(rows);
+    const roiRaw = metrics.roi ?? 0;
+    const shrunkRoi =
+      metrics.sampleSize > 0
+        ? round4((roiRaw * metrics.sampleSize) / (metrics.sampleSize + SOURCE_TRACK_PRIOR_K))
+        : 0;
+    out.set(sourceId, {
+      sourceId,
+      sampleSize: metrics.sampleSize,
+      wins: metrics.wins,
+      losses: metrics.losses,
+      hitRate: metrics.hitRate,
+      roi: metrics.roi,
+      brierScore: metrics.brierScore,
+      shrunkRoi,
+    });
+  }
+  return out;
+}
+
+/**
+ * Selects the strongest settled track record among a prediction's source IDs
+ * (preferring sources with real sample size >= 10, then highest shrunk ROI).
+ */
+export function resolvePredictionSourceTrackRecord(
+  sourceIds: ReadonlyArray<string> | undefined | null,
+  trackMap: Map<string, SourceTrackRecord> | undefined | null
+): SourceTrackRecord | null {
+  if (!trackMap || trackMap.size === 0 || !Array.isArray(sourceIds) || sourceIds.length === 0) {
+    return null;
+  }
+  let best: SourceTrackRecord | null = null;
+  for (const rawId of sourceIds) {
+    const sid = String(rawId || '').trim().toLowerCase();
+    const rec = trackMap.get(sid);
+    if (!rec) continue;
+    if (!best) {
+      best = rec;
+      continue;
+    }
+    const recTrusted = rec.sampleSize >= 10;
+    const bestTrusted = best.sampleSize >= 10;
+    if (recTrusted && !bestTrusted) {
+      best = rec;
+    } else if (recTrusted === bestTrusted && rec.shrunkRoi > best.shrunkRoi) {
+      best = rec;
+    }
+  }
+  return best;
+}
+
+/**
+ * Converts a source's shrunk ROI into a bounded ranking adjustment in E[return]/100 units
+ * (capped to ±3.5 points per 100 staked) so track record breaks ties and favors stronger
+ * tipsters without masking bad odds or high margins.
+ */
+export function computeSourceReturnAdjustment(record: SourceTrackRecord | null): number {
+  if (!record || record.sampleSize < 5) return 0;
+  const rawBonus = record.shrunkRoi * 30;
+  return Number(Math.max(-3.5, Math.min(3.5, rawBonus)).toFixed(3));
+}
+

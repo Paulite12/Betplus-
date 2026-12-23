@@ -467,7 +467,7 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
               Best Singles ({singles.length})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Individual multi-sport singles ranked by expected return per 100 staked and lowest bookmaker margin. Market-based entries are clearly labelled as not independent.
+              Individual multi-sport singles ranked by expected return per 100 staked, lowest bookmaker margin, and shrunk source track record. Market-based entries are clearly labelled as not independent.
             </p>
           </div>
           <button
@@ -541,6 +541,22 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
                         <div className="font-mono text-slate-500 dark:text-slate-400">
                           {s.evidenceLevel} · {s.tier}
                         </div>
+                        {s.sourceTrackRecord && s.sourceTrackRecord.sampleSize > 0 && (
+                          <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300">
+                            {s.sourceTrackRecord.sourceId} ·{' '}
+                            {s.sourceTrackRecord.hitRate !== null
+                              ? `${(s.sourceTrackRecord.hitRate * 100).toFixed(1)}% hit`
+                              : '—'}{' '}
+                            {s.sourceTrackRecord.roi !== null
+                              ? `(${s.sourceTrackRecord.roi >= 0 ? '+' : ''}${(s.sourceTrackRecord.roi * 100).toFixed(1)}% ROI, n=${s.sourceTrackRecord.sampleSize})`
+                              : `(n=${s.sourceTrackRecord.sampleSize})`}
+                          </div>
+                        )}
+                        {s.resultsTrackingAvailable === false && (
+                          <div className="text-[10px] font-medium text-slate-600 dark:text-slate-400">
+                            {s.resultsTrackingNote ?? 'results tracking not yet available'}
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
                         <div>{formatPercent(s.pRaw)}</div>

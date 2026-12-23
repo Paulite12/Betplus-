@@ -11,11 +11,15 @@ import {
 import { computeMarketBasedEstimate } from './marketBlend';
 import {
   MARKET_BASED_LABEL,
+  RESULTS_TRACKING_UNAVAILABLE_LABEL,
   getMaxSupportedLegsForProfile,
   getMinExpectedReturnForProfile,
   getSupportedLaneConfig,
+  hasConfirmedResultTracking,
   isSupportedTicketEvAcceptable,
 } from './supportedLane';
+import { buildStage4Tickets } from '../sportybet/ticketEngine';
+import { buildDeskScorecard, computeDeskLaneScorecard } from '../sportybet/deskScorecard';
 import {
   mapPredictionToSportyBetMarket,
   matchSportyBetEventDetailed,
@@ -545,3 +549,153 @@ test('EVENT_NOT_FOUND reason codes and alias / tennis multi-initial matching', (
   );
   assert.notEqual(missingMkt.status, 'AVAILABLE');
 });
+
+test('Market-based legs without confirmed result tracking are flagged, capped at 1 per ticket, and excluded from Supported scorecard', () => {
+  // 1. Single source of truth checks
+  assert.equal(hasConfirmedResultTracking('Football', 'Double Chance', '1X'), true);
+  assert.equal(hasConfirmedResultTracking('Basketball', 'Match Winner (incl. OT)', 'Home'), true);
+  assert.equal(hasConfirmedResultTracking('Ice Hockey', 'Match Winner (incl. OT)', 'Home'), true);
+  assert.equal(hasConfirmedResultTracking('Tennis', 'Match Winner', 'Home'), false);
+  assert.equal(hasConfirmedResultTracking('Table Tennis', 'Match Winner', 'Home'), false);
+  assert.equal(hasConfirmedResultTracking('Volleyball', 'Match Winner', 'Home'), false);
+  assert.equal(hasConfirmedResultTracking('Football', 'BTTS & Result', 'Home & Yes'), false);
+
+  // 2. Max 1 untracked market-based leg per ticket (even when 2 Tennis + 1 Football legs qualify)
+  const futureDate = '2099-05-01';
+  const now = new Date('2099-05-01T10:00:00Z');
+  const makeInput = (id: string, sport: string, home: string, away: string, odds: number, pMkt: number) => {
+    const prediction = makePrediction({
+      id,
+      dateKey: futureDate,
+      startTime: '20:00',
+      sport: sport as AnalyzedPrediction['sport'],
+      competition: sport === 'Tennis' ? 'ATP Test' : 'Premier League',
+      homeTeam: home,
+      awayTeam: away,
+      fixture: `${home} vs ${away}`,
+      fixtureKey: `${futureDate}|${sport}|${home}|${away}`.toLowerCase(),
+      market: 'Match Winner',
+      ourSelection: `${home} Win (1)`,
+      odds,
+      decision: 'SOURCE_ONLY',
+      tier: 'TIER_C',
+    });
+    return {
+      candidate: {
+        prediction,
+        sportybetEventId: `ev_${id}`,
+        sportybetHomeTeam: home,
+        sportybetAwayTeam: away,
+        sportybetStartTime: '20:00',
+        notes: 'test fixture',
+        sportybetMarketId: sport === 'Tennis' ? '186' : '1',
+        sportybetSpecifier: '',
+        sportybetOutcomeId: '1',
+        sportybetMarketDesc: 'Match Winner',
+        sportybetOutcomeDesc: 'Home',
+        sportybetOdds: odds,
+        sourceOdds: odds,
+        availabilityStatus: 'VERIFIED' as const,
+        matchConfidence: 95,
+        matchDetails: 'test match',
+        oddsDeltaPercent: 0,
+        marketProbability: pMkt,
+        marketUncertainty: 0.03,
+        marketMargin: 0.05,
+        expectedReturnPer100: Number((100 * pMkt * odds).toFixed(2)),
+        exactBookDeVig: true,
+        deVigMethod: 'STANDARD_BOOK' as const,
+      },
+      oddsSnapshot: {
+        id: `snap_${id}`,
+        dateKey: futureDate,
+        predictionId: id,
+        sportybetEventId: `ev_${id}`,
+        sportybetMarketId: sport === 'Tennis' ? '186' : '1',
+        sportybetSpecifier: '',
+        sportybetOutcomeId: '1',
+        sportybetMarketDesc: 'Match Winner',
+        sportybetOutcomeDesc: 'Home',
+        sportybetOdds: odds,
+        sourceOdds: odds,
+        availabilityStatus: 'VERIFIED' as const,
+        marketProbability: pMkt,
+        marketUncertainty: 0.03,
+        marketMargin: 0.05,
+        expectedReturnPer100: Number((100 * pMkt * odds).toFixed(2)),
+        exactBookDeVig: true,
+        deVigMethod: 'STANDARD_BOOK' as const,
+        fetchedAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 600_000).toISOString(),
+      },
+    };
+  };
+
+  const inputs = [
+    makeInput('t1', 'Tennis', 'Player A', 'Player B', 1.25, 0.76),
+    makeInput('t2', 'Tennis', 'Player C', 'Player D', 1.25, 0.76),
+    makeInput('f1', 'Football', 'Arsenal', 'Chelsea', 1.25, 0.76),
+  ];
+  const cfgOn = getSupportedLaneConfig({ SUPPORTED_LANE_ENABLED: 'true' });
+  const built = buildStage4Tickets({
+    dateKey: futureDate,
+    candidates: inputs,
+    onlyRiskProfiles: ['LOW_RISK', 'MODERATE_RISK'],
+    onlyTargetTiers: ['MAX_REASONABLE'],
+    supportedLaneConfig: cfgOn,
+    now,
+  });
+
+  for (const ticket of built.tickets) {
+    const untrackedLegs = ticket.legs.filter(
+      (l) => l.probabilitySource === 'MARKET_BASED' && l.resultsTrackingAvailable === false
+    );
+    assert.ok(
+      untrackedLegs.length <= 1,
+      `${ticket.riskProfile} ticket must contain at most 1 untracked market-based leg, got ${untrackedLegs.length}`
+    );
+    for (const u of untrackedLegs) {
+      assert.equal(u.resultsTrackingNote, RESULTS_TRACKING_UNAVAILABLE_LABEL);
+      assert.ok(u.legExplanation.includes(RESULTS_TRACKING_UNAVAILABLE_LABEL));
+    }
+  }
+  const modTicket = built.tickets.find((t) => t.riskProfile === 'MODERATE_RISK')!;
+  assert.ok(modTicket.legs.length >= 2, 'Should combine tracked Football + at most 1 untracked Tennis leg');
+  assert.equal(
+    modTicket.legs.filter((l) => l.sport === 'Tennis').length,
+    1,
+    'Exactly 1 untracked Tennis leg should be permitted alongside Football'
+  );
+
+  const tennisSingle = built.rankedSingles.find((s) => s.predictionId === 't1')!;
+  assert.equal(tennisSingle.resultsTrackingAvailable, false);
+  assert.equal(tennisSingle.resultsTrackingNote, RESULTS_TRACKING_UNAVAILABLE_LABEL);
+  assert.ok(tennisSingle.explanation.includes(RESULTS_TRACKING_UNAVAILABLE_LABEL));
+
+  // 3. Excluded from Supported lane scorecard & auto-disable trigger
+  const scorecardLegs = [
+    { lane: 'SUPPORTED' as const, pCons: 0.75, odds: 1.25, outcome: 'WON' as const, sport: 'Football', market: 'Match Winner', resultsTrackingAvailable: true },
+    // 30 terrible untracked Tennis/Volleyball legs must NOT count or trigger auto-disable
+    ...Array.from({ length: 30 }, () => ({
+      lane: 'SUPPORTED' as const,
+      pCons: 0.85,
+      odds: 1.12,
+      outcome: 'LOST' as const,
+      sport: 'Tennis',
+      market: 'Match Winner',
+    })),
+  ];
+  const supCard = computeDeskLaneScorecard('SUPPORTED', scorecardLegs);
+  assert.equal(supCard.sampleSize, 1);
+  assert.equal(supCard.wins, 1);
+  assert.equal(supCard.losses, 0);
+  assert.equal(supCard.excludedUntrackedCount, 30);
+
+  const fullScorecard = buildDeskScorecard(scorecardLegs, {
+    env: { SUPPORTED_LANE_ENABLED: 'true', SUPPORTED_LANE_MIN_SETTLED: '25' },
+  });
+  assert.equal(fullScorecard.supportedLaneAutoDisabled, false);
+  assert.equal(fullScorecard.lanes.SUPPORTED.sampleSize, 1);
+  assert.equal(fullScorecard.lanes.SUPPORTED.excludedUntrackedCount, 30);
+});
+
