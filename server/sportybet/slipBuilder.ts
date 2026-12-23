@@ -3,8 +3,10 @@ import type {
   AnalyzedPrediction,
   BoundSelectionApproval,
   CandidateEvaluationRecord,
+  DeVigMethod,
   EligibilityDisposition,
   EligibilityReasonCode,
+  EventNotFoundReasonCode,
   OddsSnapshotRecord,
   PredictionStatus,
   SlipCategory,
@@ -28,7 +30,12 @@ import {
   type NormalizedConfidenceTier,
 } from '../logic/marketMath';
 import { ACTIVE_POLICY_VERSION, evaluateEligibility } from '../engine/eligibilityService';
-import type { SourceCalibrationEstimate } from '../engine/sourceCalibration';
+import { computeMarketBasedEstimate } from '../engine/marketBlend';
+import {
+  deVigDoubleChance,
+  deVigDrawNoBet,
+  type SourceCalibrationEstimate,
+} from '../engine/sourceCalibration';
 
 export interface SportyBetRawOutcome {
   id: string;
@@ -85,6 +92,10 @@ export interface MatchedCandidate {
   marketOutcomeOdds?: number[];
   marketProbability?: number | null;
   marketUncertainty?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
   exactBookDeVig?: boolean;
   notes: string;
 }
@@ -147,45 +158,98 @@ export function matchSportyBetEventDetailed(
   event: SportyBetRawEvent | null;
   confidence: number;
   details: string;
+  notFoundReasonCode: EventNotFoundReasonCode | null;
 } {
+  if (!sportybetSportIdForSport(prediction.sport)) {
+    return {
+      event: null,
+      confidence: 0,
+      details: `Sport "${prediction.sport}" is not mapped to a SportyBet Nigeria sport catalog.`,
+      notFoundReasonCode: 'UNSUPPORTED_SPORT',
+    };
+  }
+
   let bestEvent: SportyBetRawEvent | null = null;
   let bestScore = 0;
   let bestDetails = 'No candidate event within same date & team-name similarity window.';
 
   const predDate = prediction.dateKey;
   const predMin = parseTimeToMinutes(prediction.startTime);
+  const GENERIC_COMP_TOKENS = new Set([
+    'league', 'cup', 'division', 'championship', 'series', 'tour', 'open',
+    'pro', 'super', 'premier', 'first', 'second', 'third', 'national',
+    'international', 'world', 'club', 'football', 'soccer', 'basketball',
+    'tennis', 'hockey', 'volleyball', 'women', 'woman', 'men', 'man',
+    'group', 'stage', 'round', 'playoff', 'playoffs', 'regular', 'season',
+    'liga', 'serie', 'bundesliga', 'primera', 'segunda', 'clausura', 'apertura',
+  ]);
   const compTokens = normalizeTeamName(prediction.competition)
     .split(' ')
-    .filter((t) => t.length >= 3);
+    .filter((t) => t.length >= 3 && !GENERIC_COMP_TOKENS.has(t));
+
+  // Track diagnostics for EVENT_NOT_FOUND reason codes
+  let leagueListedInPool = false;
+  let kickoffMismatchNote: string | null = null;
+  let teamAliasNote: string | null = null;
+  let dateWindowNote: string | null = null;
+  let bestAliasConf = 0;
 
   for (const ev of events) {
     if (ev.banned) continue;
-    const evDate = getLagosDateKey(new Date(ev.estimateStartTime));
-    if (evDate !== predDate) continue;
+    const evTourName = normalizeTeamName(ev.sport?.category?.tournament?.name ?? '');
+    const compMatch =
+      compTokens.length > 0 && compTokens.some((tok) => evTourName.includes(tok));
+    if (compMatch) leagueListedInPool = true;
 
-    // Require direct home->home and away->away similarity (prevent swapped fixtures)
     const homeSim = teamSimilarity(prediction.homeTeam, ev.homeTeamName);
     const awaySim = teamSimilarity(prediction.awayTeam, ev.awayTeamName);
-    if (homeSim < 0.60 || awaySim < 0.60) continue;
+    const revHomeSim = teamSimilarity(prediction.homeTeam, ev.awayTeamName);
+    const revAwaySim = teamSimilarity(prediction.awayTeam, ev.homeTeamName);
 
-    // Kickoff check within 180 minutes if both have valid times
+    const evDate = getLagosDateKey(new Date(ev.estimateStartTime));
+    if (evDate !== predDate) {
+      if (homeSim >= 0.60 && awaySim >= 0.60 && !dateWindowNote) {
+        dateWindowNote = `Matched teams on ${evDate} (expected ${predDate}): ${ev.homeTeamName} vs ${ev.awayTeamName}.`;
+      }
+      continue;
+    }
+
     const evTimeStr = formatStartTimeLagos(ev.estimateStartTime);
     const evMin = parseTimeToMinutes(evTimeStr);
+
+    // Track near-matches / aliases / reversed pairings before skipping
+    if (homeSim < 0.60 || awaySim < 0.60) {
+      const pairAvg = Math.max((homeSim + awaySim) / 2, (revHomeSim + revAwaySim) / 2);
+      const isReversed = revHomeSim >= 0.60 && revAwaySim >= 0.60;
+      const isAliasCandidate =
+        (homeSim >= 0.60 && awaySim >= 0.30) ||
+        (awaySim >= 0.60 && homeSim >= 0.30) ||
+        (homeSim >= 0.38 && awaySim >= 0.38);
+      if ((isReversed || isAliasCandidate) && pairAvg > bestAliasConf) {
+        bestAliasConf = pairAvg;
+        teamAliasNote = isReversed
+          ? `Reversed home/away pairing on SportyBet: ${ev.homeTeamName} vs ${ev.awayTeamName} (${evTimeStr}).`
+          : `Close team name candidate (home ${(homeSim * 100).toFixed(0)}%, away ${(awaySim * 100).toFixed(0)}%): ${ev.homeTeamName} vs ${ev.awayTeamName} (${evTimeStr}).`;
+      }
+      continue;
+    }
+
+    // Kickoff check within 180 minutes if both have valid times
     let timeBonus = 0;
     let timeDiffNote = 'time TBA';
     if (predMin !== null && evMin !== null) {
       const diff = Math.abs(predMin - evMin);
-      if (diff > 180) continue;
+      if (diff > 180) {
+        if (!kickoffMismatchNote) {
+          kickoffMismatchNote = `Teams matched (${ev.homeTeamName} vs ${ev.awayTeamName}) but kickoff differed by ${diff}m (${prediction.startTime} vs ${evTimeStr}).`;
+        }
+        continue;
+      }
       timeDiffNote = `${diff}m kickoff delta`;
       if (diff <= 30) timeBonus = 0.08;
       else if (diff <= 90) timeBonus = 0.03;
     }
 
-    const evCompName = normalizeTeamName(
-      `${ev.sport?.category?.name ?? ''} ${ev.sport?.category?.tournament?.name ?? ''}`
-    );
-    const compMatch =
-      compTokens.length > 0 && compTokens.some((tok) => evCompName.includes(tok));
     const compBonus = compMatch ? 0.05 : 0;
 
     const totalScore = Math.min(1, homeSim * 0.45 + awaySim * 0.45 + timeBonus + compBonus);
@@ -202,12 +266,32 @@ export function matchSportyBetEventDetailed(
 
   const confidence = Math.round(bestScore * 100);
   if (!bestEvent || bestScore < 0.70) {
+    let notFoundReasonCode: EventNotFoundReasonCode;
+    let detailMsg: string;
+    if (bestEvent) {
+      notFoundReasonCode = 'TEAM_ALIAS';
+      detailMsg = `Uncertain match rejected (${confidence}% < 70% threshold): ${bestEvent.homeTeamName} vs ${bestEvent.awayTeamName} (${bestDetails}).`;
+    } else if (kickoffMismatchNote) {
+      notFoundReasonCode = 'KICKOFF_MISMATCH';
+      detailMsg = kickoffMismatchNote;
+    } else if (teamAliasNote) {
+      notFoundReasonCode = 'TEAM_ALIAS';
+      detailMsg = teamAliasNote;
+    } else if (dateWindowNote) {
+      notFoundReasonCode = 'DATE_WINDOW_MISMATCH';
+      detailMsg = dateWindowNote;
+    } else if (!leagueListedInPool) {
+      notFoundReasonCode = 'LEAGUE_NOT_LISTED';
+      detailMsg = `Competition "${prediction.competition}" is not listed in SportyBet Nigeria catalog for ${predDate} (${events.length} events scanned).`;
+    } else {
+      notFoundReasonCode = 'TEAM_ALIAS';
+      detailMsg = `League "${prediction.competition}" is listed, but no matching fixture found for ${prediction.homeTeam} vs ${prediction.awayTeam}.`;
+    }
     return {
       event: null,
       confidence,
-      details: bestEvent
-        ? `Uncertain match rejected (${confidence}% < 70% threshold): ${bestEvent.homeTeamName} vs ${bestEvent.awayTeamName} (${bestDetails}).`
-        : bestDetails,
+      details: detailMsg,
+      notFoundReasonCode,
     };
   }
 
@@ -215,6 +299,7 @@ export function matchSportyBetEventDetailed(
     event: bestEvent,
     confidence,
     details: `Verified (${confidence}% confidence): ${bestDetails}.`,
+    notFoundReasonCode: null,
   };
 }
 
@@ -256,6 +341,10 @@ export function mapPredictionToSportyBetMarket(
   marketOutcomeOdds?: number[];
   marketProbability?: number | null;
   marketUncertainty?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
   exactBookDeVig?: boolean;
   notes: string;
 } {
@@ -346,7 +435,11 @@ export function mapPredictionToSportyBetMarket(
     }
   }
   // 5. Over / Under Totals -> id 18 (football/hockey/handball) or id 225 (basketball incl OT) or id 189 (tennis)
-  else if (/^(over|under)\s+\d+(?:\.\d+)?\s+(goals|points)$/i.test(mktLow)) {
+  else if (
+    /^(over|under)\s+\d+(?:\.\d+)?(?:\s+(goals|points|games))?$/i.test(mktLow) ||
+    /^(over\s*\/?\s*under|totals?)(?:\s+\d+(?:\.\d+)?)?(?:\s+(goals|points|games))?$/i.test(mktLow) ||
+    /\btotal\s+(goals|points|games)\b/i.test(mktLow)
+  ) {
     const ouMatch = selLow.match(/\b(over|under)\s+(\d+(?:\.\d+)?)\b/i);
     if (ouMatch) {
       const side = ouMatch[1].toLowerCase();
@@ -357,7 +450,11 @@ export function mapPredictionToSportyBetMarket(
           ? ['225', '18']
           : prediction.sport === 'Tennis' || prediction.sport === 'Table Tennis'
             ? ['189', '18']
-            : ['18'];
+            : prediction.sport === 'Ice Hockey'
+              ? ['412', '18']
+              : prediction.sport === 'Volleyball'
+                ? ['238', '18']
+                : ['18'];
       for (const mid of candidateIds) {
         const m = markets.find(
           (mk) => mk.id === mid && (mk.specifier ?? '').toLowerCase() === specTarget
@@ -391,24 +488,70 @@ export function mapPredictionToSportyBetMarket(
       }
     }
   }
-  // 7. Handicap -> Asian id 16 or Basketball/Tennis spread id 223 / 187 or European id 14
-  else if (mktLow === 'handicap') {
-    // Handicap sign/specifier conventions vary by sport and SportyBet market.
-    // Do not guess a side or line until an exact sport-specific mapper is available.
-    return {
-      status: 'MARKET_UNAVAILABLE',
-      marketId: null,
-      specifier: '',
-      outcomeId: null,
-      marketDesc: null,
-      outcomeDesc: null,
-      odds: null,
-      notes: 'Handicap mapping is disabled until the exact SportyBet line and side can be verified.',
-    };
+  // 7. Handicap -> Basketball spread id 223, Tennis id 187, Volleyball id 237, Asian id 16, European id 14
+  else if (mktLow === 'handicap' || mktLow.includes('handicap') || mktLow.includes('spread')) {
+    const hcpMatch = prediction.ourSelection.match(/([+-]\d+(?:\.\d+)?)/);
+    if (hcpMatch) {
+      const rawLine = Number(hcpMatch[1]);
+      const lineAbs = Math.abs(rawLine);
+      const stripped = prediction.ourSelection.replace(/[+-]\d+(?:\.\d+)?/g, ' ').trim();
+      const side = resolveSelectionSide(stripped, prediction.homeTeam, prediction.awayTeam);
+      if (side && Number.isFinite(lineAbs) && lineAbs > 0) {
+        // SportyBet hcp specifier is always relative to the home team
+        const homeSpecNum = side === 'home' ? rawLine : -rawLine;
+        const specTarget = `hcp=${homeSpecNum}`;
+        const specTargetAlt = `hcp=${Number.isInteger(homeSpecNum) ? `${homeSpecNum}.0` : String(homeSpecNum)}`;
+        const candidateIds =
+          prediction.sport === 'Basketball'
+            ? ['223', '16']
+            : prediction.sport === 'Tennis'
+              ? ['187', '16']
+              : prediction.sport === 'Volleyball'
+                ? ['237', '16']
+                : ['16'];
+        for (const mid of candidateIds) {
+          const m = markets.find((mk) => {
+            if (mk.id !== mid) return false;
+            const s = (mk.specifier ?? '').toLowerCase().trim();
+            return s === specTarget || s === specTargetAlt;
+          });
+          if (m) {
+            targetMarket = m;
+            break;
+          }
+        }
+        if (targetMarket) {
+          const wantHome = side === 'home';
+          outcomeCheck = findActiveOutcome(targetMarket, (o) => {
+            const od = o.desc.toLowerCase();
+            return wantHome
+              ? o.id === '1714' || od.includes('home')
+              : o.id === '1715' || od.includes('away');
+          });
+        }
+      }
+    }
+    if (!targetMarket || outcomeCheck.status === 'NOT_FOUND') {
+      return {
+        status: 'MARKET_UNAVAILABLE',
+        marketId: targetMarket?.id ?? null,
+        specifier: targetMarket?.specifier ?? '',
+        outcomeId: null,
+        marketDesc: targetMarket?.desc ?? null,
+        outcomeDesc: null,
+        odds: null,
+        notes: `Exact Handicap line "${prediction.ourSelection}" not offered on SportyBet Nigeria for this fixture.`,
+      };
+    }
   }
   // 8. Match Winner / Match Result (1X2) -> id 1 (1X2), or id 219 (Basketball incl OT), or id 186 (Tennis/Table Tennis Winner)
   else if (
-    (mktLow === 'match winner' || mktLow === 'match result (1x2)') &&
+    (mktLow === 'match winner' ||
+      mktLow === 'match result (1x2)' ||
+      mktLow === 'moneyline' ||
+      mktLow === 'winner' ||
+      mktLow === '1x2' ||
+      mktLow === 'head to head') &&
     !/\b(win a set|set|either half|half|quarter|period|clean sheet|nil)\b/i.test(selLow)
   ) {
     const wantDraw = selLow.includes('draw (x)') || selLow === 'draw' || selLow === 'x';
@@ -452,9 +595,25 @@ export function mapPredictionToSportyBetMarket(
           wantHome ? o.id === '1' || o.desc.toLowerCase() === 'home' : o.id === '3' || o.desc.toLowerCase() === 'away'
         );
       }
-    } else if (prediction.sport === 'Tennis' || prediction.sport === 'Table Tennis') {
+    } else if (
+      prediction.sport === 'Tennis' ||
+      prediction.sport === 'Table Tennis' ||
+      prediction.sport === 'Volleyball'
+    ) {
       targetMarket = markets.find((m) => m.id === '186') ?? markets.find((m) => m.id === '1');
       if (targetMarket?.id === '186') {
+        outcomeCheck = findActiveOutcome(targetMarket, (o) =>
+          wantHome ? o.id === '4' || o.desc.toLowerCase() === 'home' : o.id === '5' || o.desc.toLowerCase() === 'away'
+        );
+      } else {
+        outcomeCheck = findActiveOutcome(targetMarket, (o) =>
+          wantHome ? o.id === '1' || o.desc.toLowerCase() === 'home' : o.id === '3' || o.desc.toLowerCase() === 'away'
+        );
+      }
+    } else if (prediction.sport === 'Ice Hockey') {
+      // Prefer Winner incl. OT & penalties (id 406), fallback 1X2 (id 1)
+      targetMarket = markets.find((m) => m.id === '406') ?? markets.find((m) => m.id === '1');
+      if (targetMarket?.id === '406') {
         outcomeCheck = findActiveOutcome(targetMarket, (o) =>
           wantHome ? o.id === '4' || o.desc.toLowerCase() === 'home' : o.id === '5' || o.desc.toLowerCase() === 'away'
         );
@@ -502,22 +661,76 @@ export function mapPredictionToSportyBetMarket(
     .filter((o) => o.isActive === 1)
     .map((o) => Number(o.odds))
     .filter((n) => Number.isFinite(n) && n > 1.0);
-  const exactBookDeVig = marketOutcomeOdds.length >= 2;
-  const overround = exactBookDeVig
-    ? marketOutcomeOdds.reduce((sum, o) => sum + 1 / o, 0)
-    : 1.064;
-  const rawMarketProb =
-    overround > 0.99 ? Math.min(0.99, Math.max(0.01, (1 / sbOdds) / overround)) : 0.5;
-  const vigSpread = exactBookDeVig ? Math.max(0, overround - 1) * 0.25 : 0.03;
-  const marketUncertainty = Number(
-    Math.min(0.08, Math.max(0.02, (exactBookDeVig ? 0.025 : 0.055) + vigSpread)).toFixed(4)
-  );
-  const marketProbability = Number(rawMarketProb.toFixed(4));
+
+  // Extract 1X2 book if present on the event (needed for exact Double Chance & Draw No Bet de-vigging)
+  let odds1X2: { home: number; draw: number; away: number } | null = null;
+  const mkt1X2 = markets.find((m) => m.id === '1' && m.status === 0 && !m.banned);
+  if (mkt1X2) {
+    const oH = Number(mkt1X2.outcomes.find((o) => o.id === '1' || o.desc.toLowerCase() === 'home')?.odds);
+    const oD = Number(mkt1X2.outcomes.find((o) => o.id === '2' || o.desc.toLowerCase() === 'draw')?.odds);
+    const oA = Number(mkt1X2.outcomes.find((o) => o.id === '3' || o.desc.toLowerCase() === 'away')?.odds);
+    if (oH > 1 && oD > 1 && oA > 1) {
+      odds1X2 = { home: oH, draw: oD, away: oA };
+    }
+  }
+
+  let est: ReturnType<typeof computeMarketBasedEstimate>;
+  if (targetMarket.id === '10') {
+    const targetOutcome: '1X' | '12' | 'X2' =
+      outcomeCheck.outcome.id === '9'
+        ? '1X'
+        : outcomeCheck.outcome.id === '10'
+          ? '12'
+          : 'X2';
+    const dcRes = deVigDoubleChance({
+      targetOutcome,
+      dcOdds: sbOdds,
+      dcBookOdds: marketOutcomeOdds,
+      odds1X2,
+    });
+    est = computeMarketBasedEstimate({
+      liveOdds: sbOdds,
+      marketOutcomeOdds,
+      totalProbability: 2,
+      overrideProbability: dcRes.probability,
+      overrideMargin: dcRes.marketMargin,
+      overrideMethod: dcRes.deVigMethod,
+    });
+  } else if (targetMarket.id === '11') {
+    const targetSide: 'HOME' | 'AWAY' =
+      outcomeCheck.outcome.id === '5' || outcomeCheck.outcome.desc.toLowerCase().includes('away')
+        ? 'AWAY'
+        : 'HOME';
+    const dnbRes = deVigDrawNoBet({
+      targetSide,
+      dnbOdds: sbOdds,
+      dnbBookOdds: marketOutcomeOdds,
+      odds1X2,
+    });
+    est = computeMarketBasedEstimate({
+      liveOdds: sbOdds,
+      marketOutcomeOdds,
+      totalProbability: 1,
+      overrideProbability: dnbRes.conditionalWinProbability,
+      overrideMargin: dnbRes.marketMargin,
+      overrideMethod: dnbRes.deVigMethod,
+      pushProbability: dnbRes.pushProbability,
+    });
+  } else {
+    est = computeMarketBasedEstimate({
+      liveOdds: sbOdds,
+      marketOutcomeOdds,
+      totalProbability: 1,
+    });
+  }
 
   const oddsChanged =
     prediction.odds && prediction.odds > 1
       ? Math.abs(sbOdds - prediction.odds) / prediction.odds >= 0.04
       : false;
+
+  const marginNote = est.marketMargin !== null ? `, margin ${(est.marketMargin * 100).toFixed(2)}%` : '';
+  const sourceNote = oddsChanged && prediction.odds ? `, source was ${prediction.odds.toFixed(2)}` : '';
 
   return {
     status: oddsChanged ? 'ODDS_CHANGED' : 'VERIFIED',
@@ -528,12 +741,14 @@ export function mapPredictionToSportyBetMarket(
     outcomeDesc: outcomeCheck.outcome.desc,
     odds: sbOdds,
     marketOutcomeOdds,
-    marketProbability,
-    marketUncertainty,
-    exactBookDeVig,
-    notes: oddsChanged
-      ? `Verified on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}, source was ${prediction.odds?.toFixed(2)}, market-based ${(marketProbability * 100).toFixed(1)}% ±${(marketUncertainty * 100).toFixed(1)}%).`
-      : `Verified live on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}, market-based ${(marketProbability * 100).toFixed(1)}% ±${(marketUncertainty * 100).toFixed(1)}%).`,
+    marketProbability: est.probability,
+    marketUncertainty: est.uncertainty,
+    marketMargin: est.marketMargin,
+    expectedReturnPer100: est.expectedReturnPer100,
+    pushProbability: est.pushProbability,
+    deVigMethod: est.deVigMethod,
+    exactBookDeVig: est.exactBookDeVig,
+    notes: `${oddsChanged ? 'Verified' : 'Verified live'} on SportyBet Nigeria (${targetMarket.desc} · ${outcomeCheck.outcome.desc} @ ${sbOdds.toFixed(2)}${sourceNote}, market-based (not independent) ${(est.probability * 100).toFixed(1)}% ±${(est.uncertainty * 100).toFixed(1)}%${marginNote}, E[return]=${est.expectedReturnPer100.toFixed(1)}/100).`,
   };
 }
 

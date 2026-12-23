@@ -204,37 +204,202 @@ export function buildSegmentKey(params: {
 
 /**
  * Removes bookmaker overround across a complete set of decimal odds.
+ * For overlapping markets whose true probabilities sum to > 1 (e.g. Double Chance = 2.0),
+ * pass `totalProbability: 2`.
  */
-export function deVigProbabilities(oddsList: number[]): number[] {
+export function deVigProbabilities(
+  oddsList: number[],
+  options?: { totalProbability?: number }
+): number[] {
+  const totalProb =
+    options?.totalProbability && Number.isFinite(options.totalProbability) && options.totalProbability > 0
+      ? options.totalProbability
+      : 1;
   const valid = oddsList.filter((o) => Number.isFinite(o) && o > 1.0);
   if (valid.length === 0) return [];
   const raw = valid.map((o) => 1 / o);
   const sum = raw.reduce((acc, v) => acc + v, 0);
-  if (sum <= 0) return valid.map(() => 1 / valid.length);
-  return raw.map((p) => clampProb(p / sum));
+  if (sum <= 0) return valid.map(() => clampProb(totalProb / valid.length));
+  return raw.map((p) => clampProb((p / sum) * totalProb));
+}
+
+/**
+ * True proportional bookmaker margin: (sum(1 / odds_i) / totalProbability) - 1.
+ * Examples:
+ * - Standard 1X2 or 2-way total/handicap (totalProbability = 1): 1/1.9 + 1/1.9 - 1 = 0.0526 (5.26%).
+ * - Double Chance (totalProbability = 2): (1/1.18 + 1/1.25 + 1/2.15) / 2 - 1 = 0.0563 (5.63%).
+ */
+export function computeMarketMargin(
+  oddsList: number[] | null | undefined,
+  totalProbability = 1
+): number | null {
+  if (!oddsList || oddsList.length < 2) return null;
+  const valid = oddsList.filter((o) => Number.isFinite(o) && o > 1.0);
+  if (valid.length < 2) return null;
+  const trueTotal = Number.isFinite(totalProbability) && totalProbability > 0 ? totalProbability : 1;
+  const sumImplied = valid.reduce((acc, o) => acc + 1 / o, 0);
+  if (sumImplied <= 0) return null;
+  return Number((sumImplied / trueTotal - 1).toFixed(4));
 }
 
 /**
  * Computes a de-vigged SportyBet probability for a single selection.
- * Uses the full market outcome odds when available; otherwise applies a
- * conservative 6% bookmaker margin haircut (overround ~1.064) to 1/odds.
+ * Uses the full market outcome odds when available (respecting `totalProbability`, e.g. 2 for Double Chance);
+ * otherwise applies a conservative 6% bookmaker margin haircut (overround ~1.064) to 1/odds.
  */
 export function deVigSingleOutcome(
   targetOdds: number,
-  completeMarketOdds?: number[] | null
+  completeMarketOdds?: number[] | null,
+  options?: { totalProbability?: number }
 ): number {
   if (!Number.isFinite(targetOdds) || targetOdds <= 1.0) return 0.5;
+  const totalProb =
+    options?.totalProbability && Number.isFinite(options.totalProbability) && options.totalProbability > 0
+      ? options.totalProbability
+      : 1;
   if (completeMarketOdds && completeMarketOdds.length >= 2) {
     const valid = completeMarketOdds.filter((o) => Number.isFinite(o) && o > 1.0);
     if (valid.length >= 2) {
       const overround = valid.reduce((acc, o) => acc + 1 / o, 0);
-      if (overround > 0.99) {
-        return clampProb(1 / targetOdds / overround);
+      if (overround > 0.99 * totalProb) {
+        return clampProb(((1 / targetOdds) / overround) * totalProb);
       }
     }
   }
   const conservativeOverround = 1.064;
   return clampProb(1 / targetOdds / conservativeOverround);
+}
+
+/**
+ * Accurate de-vigging for Football Double Chance (`1X`, `12`, `X2`).
+ * Double Chance outcomes overlap and sum to **2.0** (every 1X2 outcome appears twice).
+ * 1. Preferred: derive from the de-vigged 1X2 book (`p(1X) = p(1) + p(X)`, etc.).
+ * 2. Fallback: normalise the 3-way Double Chance book to its true total of 2.0.
+ * Margin is always reported from the actual Double Chance book (`sum/2 - 1`) when available.
+ */
+export function deVigDoubleChance(params: {
+  targetOutcome: '1X' | '12' | 'X2';
+  dcOdds: number;
+  dcBookOdds?: number[] | null;
+  odds1X2?: { home: number; draw: number; away: number } | null;
+}): {
+  probability: number;
+  marketMargin: number | null;
+  deVigMethod: '1X2_DERIVED' | 'TOTAL_2_NORM' | 'FALLBACK_OVERROUND';
+  exactBookDeVig: boolean;
+} {
+  const dcMargin = computeMarketMargin(params.dcBookOdds, 2);
+  const o1 = params.odds1X2;
+  if (
+    o1 &&
+    Number.isFinite(o1.home) && o1.home > 1 &&
+    Number.isFinite(o1.draw) && o1.draw > 1 &&
+    Number.isFinite(o1.away) && o1.away > 1
+  ) {
+    const [p1, pX, p2] = deVigProbabilities([o1.home, o1.draw, o1.away], { totalProbability: 1 });
+    const raw =
+      params.targetOutcome === '1X'
+        ? p1 + pX
+        : params.targetOutcome === '12'
+          ? p1 + p2
+          : pX + p2;
+    const margin1X2 = computeMarketMargin([o1.home, o1.draw, o1.away], 1);
+    return {
+      probability: clampProb(raw),
+      marketMargin: dcMargin ?? margin1X2,
+      deVigMethod: '1X2_DERIVED',
+      exactBookDeVig: true,
+    };
+  }
+
+  const validDc = (params.dcBookOdds ?? []).filter((o) => Number.isFinite(o) && o > 1.0);
+  if (validDc.length === 3) {
+    return {
+      probability: deVigSingleOutcome(params.dcOdds, validDc, { totalProbability: 2 }),
+      marketMargin: dcMargin,
+      deVigMethod: 'TOTAL_2_NORM',
+      exactBookDeVig: true,
+    };
+  }
+
+  return {
+    probability: deVigSingleOutcome(params.dcOdds, null, { totalProbability: 1 }),
+    marketMargin: null,
+    deVigMethod: 'FALLBACK_OVERROUND',
+    exactBookDeVig: false,
+  };
+}
+
+/**
+ * Accurate de-vigging for Draw No Bet (2-way conditional market, push on draw).
+ * - Conditional win probability `p(win | non-draw)` sums to 1.0 across [Home, Away].
+ * - If 1X2 odds are available, extracts `pDraw` (push probability) so expected return per 100 staked
+ *   accurately credits the stake refund on a draw: `100 * (pWin * odds + pDraw * 1)`.
+ */
+export function deVigDrawNoBet(params: {
+  targetSide: 'HOME' | 'AWAY';
+  dnbOdds: number;
+  dnbBookOdds?: number[] | null;
+  odds1X2?: { home: number; draw: number; away: number } | null;
+}): {
+  conditionalWinProbability: number;
+  unconditionalWinProbability: number;
+  pushProbability: number | null;
+  expectedReturnPer100: number;
+  marketMargin: number | null;
+  deVigMethod: 'DNB_CONDITIONAL' | '1X2_DERIVED' | 'FALLBACK_OVERROUND';
+  exactBookDeVig: boolean;
+} {
+  const validDnb = (params.dnbBookOdds ?? []).filter((o) => Number.isFinite(o) && o > 1.0);
+  const exactDnb = validDnb.length >= 2;
+  const dnbMargin = exactDnb ? computeMarketMargin(validDnb, 1) : null;
+
+  let pCond: number;
+  let method: 'DNB_CONDITIONAL' | '1X2_DERIVED' | 'FALLBACK_OVERROUND';
+  if (exactDnb) {
+    pCond = deVigSingleOutcome(params.dnbOdds, validDnb, { totalProbability: 1 });
+    method = 'DNB_CONDITIONAL';
+  } else if (
+    params.odds1X2 &&
+    params.odds1X2.home > 1 &&
+    params.odds1X2.draw > 1 &&
+    params.odds1X2.away > 1
+  ) {
+    const [p1, , p2] = deVigProbabilities([params.odds1X2.home, params.odds1X2.draw, params.odds1X2.away]);
+    const nonDraw = p1 + p2;
+    pCond = nonDraw > 0 ? clampProb((params.targetSide === 'HOME' ? p1 : p2) / nonDraw) : 0.5;
+    method = '1X2_DERIVED';
+  } else {
+    pCond = deVigSingleOutcome(params.dnbOdds, null);
+    method = 'FALLBACK_OVERROUND';
+  }
+
+  let pushProb: number | null = null;
+  if (
+    params.odds1X2 &&
+    params.odds1X2.home > 1 &&
+    params.odds1X2.draw > 1 &&
+    params.odds1X2.away > 1
+  ) {
+    const [, pDraw] = deVigProbabilities([params.odds1X2.home, params.odds1X2.draw, params.odds1X2.away]);
+    pushProb = clampProb(pDraw);
+  }
+
+  const pUncond = pushProb !== null ? clampProb(pCond * (1 - pushProb)) : pCond;
+  const expectedReturnPer100 =
+    pushProb !== null
+      ? Number((100 * (pUncond * params.dnbOdds + pushProb * 1)).toFixed(2))
+      : Number((100 * pCond * params.dnbOdds).toFixed(2));
+
+  return {
+    conditionalWinProbability: pCond,
+    unconditionalWinProbability: pUncond,
+    pushProbability: pushProb,
+    expectedReturnPer100,
+    marketMargin: dnbMargin,
+    deVigMethod: method,
+    exactBookDeVig: exactDnb || method === '1X2_DERIVED',
+  };
 }
 
 export type CalibrationInputRow = Pick<

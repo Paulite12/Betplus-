@@ -1075,11 +1075,31 @@ export async function getRecentSportyBetRequestLogs(limit: number = 60): Promise
   }));
 }
 
+let sportyBetVerifMetaColumnsEnsured = false;
+async function ensureSportyBetVerificationMetaColumns(): Promise<void> {
+  if (sportyBetVerifMetaColumnsEnsured || !isPostgresConfigured()) return;
+  const stmts = [
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS not_found_reason_code TEXT`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS market_margin DOUBLE PRECISION`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS expected_return_per_100 DOUBLE PRECISION`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS market_probability DOUBLE PRECISION`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS market_uncertainty DOUBLE PRECISION`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS push_probability DOUBLE PRECISION`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS de_vig_method TEXT`,
+    `ALTER TABLE sportybet_verifications ADD COLUMN IF NOT EXISTS exact_book_de_vig INTEGER`,
+  ];
+  for (const sql of stmts) {
+    await db.exec(sql).catch(() => {});
+  }
+  sportyBetVerifMetaColumnsEnsured = true;
+}
+
 export async function saveSportyBetVerifications(
   dateKey: string,
   records: SportyBetVerificationRecord[]
 ): Promise<void> {
   if (records.length === 0) return;
+  await ensureSportyBetVerificationMetaColumns();
   await db.transaction(async () => {
     const deduped = new Map<string, SportyBetVerificationRecord>();
     for (const r of records) {
@@ -1112,6 +1132,14 @@ export async function saveSportyBetVerifications(
       r.availabilityStatus,
       r.notes,
       r.verifiedAt,
+      r.notFoundReasonCode ?? null,
+      r.marketMargin ?? null,
+      r.expectedReturnPer100 ?? null,
+      r.marketProbability ?? null,
+      r.marketUncertainty ?? null,
+      r.pushProbability ?? null,
+      r.deVigMethod ?? null,
+      r.exactBookDeVig === undefined ? null : r.exactBookDeVig ? 1 : 0,
     ]);
 
     await execChunkedInsert(
@@ -1120,7 +1148,9 @@ export async function saveSportyBetVerifications(
         source_odds, sportybet_event_id, sportybet_home_team, sportybet_away_team, sportybet_start_time,
         sportybet_market_id, sportybet_market_desc, sportybet_specifier, sportybet_outcome_id,
         sportybet_outcome_desc, sportybet_odds, odds_delta_percent, match_confidence, match_details,
-        availability_status, notes, verified_at
+        availability_status, notes, verified_at,
+        not_found_reason_code, market_margin, expected_return_per_100, market_probability,
+        market_uncertainty, push_probability, de_vig_method, exact_book_de_vig
       )`,
       verifRows,
       `ON CONFLICT(date_key, prediction_id) DO UPDATE SET
@@ -1139,45 +1169,98 @@ export async function saveSportyBetVerifications(
         match_details = excluded.match_details,
         availability_status = excluded.availability_status,
         notes = excluded.notes,
-        verified_at = excluded.verified_at`
+        verified_at = excluded.verified_at,
+        not_found_reason_code = excluded.not_found_reason_code,
+        market_margin = excluded.market_margin,
+        expected_return_per_100 = excluded.expected_return_per_100,
+        market_probability = excluded.market_probability,
+        market_uncertainty = excluded.market_uncertainty,
+        push_probability = excluded.push_probability,
+        de_vig_method = excluded.de_vig_method,
+        exact_book_de_vig = excluded.exact_book_de_vig`
     );
   });
   await checkpointWal();
 }
 
 export async function getSportyBetVerificationsByDate(dateKey: string): Promise<SportyBetVerificationRecord[]> {
+  await ensureSportyBetVerificationMetaColumns();
   const rows = await db
     .prepare('SELECT * FROM sportybet_verifications WHERE date_key = ? ORDER BY availability_status, sport, start_time')
     .all(dateKey) as Array<Record<string, unknown>>;
 
-  return rows.map((r) => ({
-    id: String(r.id),
-    dateKey: String(r.date_key),
-    predictionId: String(r.prediction_id),
-    fixture: String(r.fixture),
-    sport: String(r.sport),
-    competition: String(r.competition),
-    startTime: String(r.start_time),
-    market: String(r.market),
-    selection: String(r.selection),
-    sourceOdds: r.source_odds !== null && r.source_odds !== undefined ? Number(r.source_odds) : null,
-    sportybetEventId: r.sportybet_event_id ? String(r.sportybet_event_id) : null,
-    sportybetHomeTeam: r.sportybet_home_team ? String(r.sportybet_home_team) : null,
-    sportybetAwayTeam: r.sportybet_away_team ? String(r.sportybet_away_team) : null,
-    sportybetStartTime: r.sportybet_start_time ? String(r.sportybet_start_time) : null,
-    sportybetMarketId: r.sportybet_market_id ? String(r.sportybet_market_id) : null,
-    sportybetMarketDesc: r.sportybet_market_desc ? String(r.sportybet_market_desc) : null,
-    sportybetSpecifier: r.sportybet_specifier ? String(r.sportybet_specifier) : null,
-    sportybetOutcomeId: r.sportybet_outcome_id ? String(r.sportybet_outcome_id) : null,
-    sportybetOutcomeDesc: r.sportybet_outcome_desc ? String(r.sportybet_outcome_desc) : null,
-    sportybetOdds: r.sportybet_odds !== null && r.sportybet_odds !== undefined ? Number(r.sportybet_odds) : null,
-    oddsDeltaPercent: r.odds_delta_percent !== null && r.odds_delta_percent !== undefined ? Number(r.odds_delta_percent) : null,
-    matchConfidence: r.match_confidence !== null && r.match_confidence !== undefined ? Number(r.match_confidence) : null,
-    matchDetails: r.match_details ? String(r.match_details) : null,
-    availabilityStatus: r.availability_status as SportyBetAvailabilityStatus,
-    notes: String(r.notes),
-    verifiedAt: String(r.verified_at),
-  }));
+  return rows.map((r) => {
+    const marketProb =
+      r.market_probability !== null && r.market_probability !== undefined
+        ? Number(r.market_probability)
+        : null;
+    const marketUnc =
+      r.market_uncertainty !== null && r.market_uncertainty !== undefined
+        ? Number(r.market_uncertainty)
+        : null;
+    const marketPCons =
+      marketProb !== null && marketUnc !== null
+        ? Number(Math.max(0.01, Math.min(0.98, marketProb - marketUnc)).toFixed(4))
+        : null;
+    const pushProb =
+      r.push_probability !== null && r.push_probability !== undefined
+        ? Number(r.push_probability)
+        : null;
+    return {
+      id: String(r.id),
+      dateKey: String(r.date_key),
+      predictionId: String(r.prediction_id),
+      fixture: String(r.fixture),
+      sport: String(r.sport),
+      competition: String(r.competition),
+      startTime: String(r.start_time),
+      market: String(r.market),
+      selection: String(r.selection),
+      sourceOdds: r.source_odds !== null && r.source_odds !== undefined ? Number(r.source_odds) : null,
+      sportybetEventId: r.sportybet_event_id ? String(r.sportybet_event_id) : null,
+      sportybetHomeTeam: r.sportybet_home_team ? String(r.sportybet_home_team) : null,
+      sportybetAwayTeam: r.sportybet_away_team ? String(r.sportybet_away_team) : null,
+      sportybetStartTime: r.sportybet_start_time ? String(r.sportybet_start_time) : null,
+      sportybetMarketId: r.sportybet_market_id ? String(r.sportybet_market_id) : null,
+      sportybetMarketDesc: r.sportybet_market_desc ? String(r.sportybet_market_desc) : null,
+      sportybetSpecifier: r.sportybet_specifier ? String(r.sportybet_specifier) : null,
+      sportybetOutcomeId: r.sportybet_outcome_id ? String(r.sportybet_outcome_id) : null,
+      sportybetOutcomeDesc: r.sportybet_outcome_desc ? String(r.sportybet_outcome_desc) : null,
+      sportybetOdds: r.sportybet_odds !== null && r.sportybet_odds !== undefined ? Number(r.sportybet_odds) : null,
+      oddsDeltaPercent: r.odds_delta_percent !== null && r.odds_delta_percent !== undefined ? Number(r.odds_delta_percent) : null,
+      matchConfidence: r.match_confidence !== null && r.match_confidence !== undefined ? Number(r.match_confidence) : null,
+      matchDetails: r.match_details ? String(r.match_details) : null,
+      availabilityStatus: r.availability_status as SportyBetAvailabilityStatus,
+      notFoundReasonCode: r.not_found_reason_code
+        ? (String(r.not_found_reason_code) as SportyBetVerificationRecord['notFoundReasonCode'])
+        : null,
+      marketProbability: marketProb,
+      marketUncertainty: marketUnc,
+      marketPCons,
+      marketMargin:
+        r.market_margin !== null && r.market_margin !== undefined ? Number(r.market_margin) : null,
+      expectedReturnPer100:
+        r.expected_return_per_100 !== null && r.expected_return_per_100 !== undefined
+          ? Number(r.expected_return_per_100)
+          : null,
+      pushProbability: pushProb,
+      deVigMethod: r.de_vig_method
+        ? (String(r.de_vig_method) as SportyBetVerificationRecord['deVigMethod'])
+        : null,
+      exactBookDeVig:
+        r.exact_book_de_vig !== null && r.exact_book_de_vig !== undefined
+          ? Number(r.exact_book_de_vig) === 1
+          : undefined,
+      probabilitySource: marketProb !== null ? ('MARKET_BASED' as const) : undefined,
+      blendWeight: marketProb !== null ? 0 : null,
+      expectedLossRate:
+        marketPCons !== null
+          ? Number(Math.max(0, Math.min(1, 1 - marketPCons - (pushProb ?? 0))).toFixed(4))
+          : null,
+      notes: String(r.notes),
+      verifiedAt: String(r.verified_at),
+    };
+  });
 }
 
 export async function getSportyBetApprovalsByDate(
@@ -1741,6 +1824,14 @@ export async function getScanDiagnosticsByDate(
 // ============================================================
 
 function mapOddsSnapshotRow(r: Record<string, unknown>): OddsSnapshotRecord {
+  let payload: Record<string, unknown> = {};
+  try {
+    if (r.payload_json) {
+      payload = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
+    }
+  } catch {
+    payload = {};
+  }
   return {
     id: String(r.id),
     dateKey: String(r.date_key),
@@ -1754,6 +1845,24 @@ function mapOddsSnapshotRow(r: Record<string, unknown>): OddsSnapshotRecord {
     sportybetOdds: Number(r.sportybet_odds),
     sourceOdds: r.source_odds !== null && r.source_odds !== undefined ? Number(r.source_odds) : null,
     availabilityStatus: r.availability_status as SportyBetAvailabilityStatus,
+    marketOutcomeOdds: Array.isArray(payload.marketOutcomeOdds)
+      ? (payload.marketOutcomeOdds as number[]).filter((n) => typeof n === 'number' && Number.isFinite(n))
+      : undefined,
+    marketProbability:
+      typeof payload.marketProbability === 'number' ? payload.marketProbability : null,
+    marketUncertainty:
+      typeof payload.marketUncertainty === 'number' ? payload.marketUncertainty : null,
+    marketMargin: typeof payload.marketMargin === 'number' ? payload.marketMargin : null,
+    expectedReturnPer100:
+      typeof payload.expectedReturnPer100 === 'number' ? payload.expectedReturnPer100 : null,
+    pushProbability:
+      typeof payload.pushProbability === 'number' ? payload.pushProbability : null,
+    deVigMethod:
+      typeof payload.deVigMethod === 'string'
+        ? (payload.deVigMethod as OddsSnapshotRecord['deVigMethod'])
+        : null,
+    exactBookDeVig:
+      typeof payload.exactBookDeVig === 'boolean' ? payload.exactBookDeVig : undefined,
     fetchedAt: String(r.fetched_at),
     expiresAt: String(r.expires_at),
   };
@@ -1777,7 +1886,16 @@ export async function saveOddsSnapshots(snapshots: OddsSnapshotRecord[]): Promis
     s.availabilityStatus,
     s.fetchedAt,
     s.expiresAt,
-    JSON.stringify({}),
+    JSON.stringify({
+      marketOutcomeOdds: s.marketOutcomeOdds ?? null,
+      marketProbability: s.marketProbability ?? null,
+      marketUncertainty: s.marketUncertainty ?? null,
+      marketMargin: s.marketMargin ?? null,
+      expectedReturnPer100: s.expectedReturnPer100 ?? null,
+      pushProbability: s.pushProbability ?? null,
+      deVigMethod: s.deVigMethod ?? null,
+      exactBookDeVig: s.exactBookDeVig ?? null,
+    }),
   ]);
   await execChunkedInsert(
     `INSERT INTO odds_snapshots (
@@ -2068,8 +2186,9 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         share_url, booking_code_status, booking_code_verified_at, booking_code_error,
         settlement_status, created_at, updated_at,
         evidence_quality, p_cons, ev_cons, p_all_lose, uncertainty_low, uncertainty_high,
-        expires_at, last_refreshed_at, refresh_cadence_minutes, drift_status, leg_set_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        expires_at, last_refreshed_at, refresh_cadence_minutes, drift_status, leg_set_hash,
+        expected_return_per_100, avg_market_margin, max_market_margin, hit_probability
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insLegStmt = db.prepare(
       `INSERT INTO betpulse_ticket_legs (
@@ -2078,8 +2197,10 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         p_raw, p_cons, odds, odds_snapshot_id, sportybet_event_id,
         sportybet_market_id, sportybet_specifier, sportybet_outcome_id,
         correlation_group, leg_explanation,
-        lane, lane_label, expected_loss_rate, leg_ev_raw, leg_ev_cons
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        lane, lane_label, expected_loss_rate, leg_ev_raw, leg_ev_cons,
+        market_margin, expected_return_per_100, hit_probability, push_probability,
+        de_vig_method, probability_source, probability_label
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insRejStmt = db.prepare(
       `INSERT INTO betpulse_rejected_alternatives (
@@ -2125,7 +2246,11 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
         t.lastRefreshedAt ?? null,
         t.refreshCadenceMinutes ?? null,
         t.driftStatus ?? 'OK',
-        t.legSetHash ?? null
+        t.legSetHash ?? null,
+        t.expectedReturnPer100 ?? null,
+        t.avgMarketMargin ?? null,
+        t.maxMarketMargin ?? null,
+        t.hitProbability ?? null
       );
       for (const leg of t.legs) {
         await insLegStmt.run(
@@ -2154,7 +2279,14 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
           leg.laneLabel ?? null,
           leg.expectedLossRate ?? Number(Math.max(0, Math.min(1, 1 - leg.pCons)).toFixed(4)),
           leg.legEvRaw ?? Number((leg.pRaw * leg.odds - 1).toFixed(4)),
-          leg.legEvCons ?? Number((leg.pCons * leg.odds - 1).toFixed(4))
+          leg.legEvCons ?? Number((leg.pCons * leg.odds - 1).toFixed(4)),
+          leg.marketMargin ?? null,
+          leg.expectedReturnPer100 ?? null,
+          leg.pRaw ?? null,
+          leg.pushProbability ?? null,
+          leg.deVigMethod ?? null,
+          leg.probabilitySource ?? null,
+          leg.probabilityLabel ?? null
         );
       }
       for (const rej of t.rejectedAlternatives) {
@@ -2237,6 +2369,25 @@ async function hydrateStage4Tickets(
         r.leg_ev_cons !== null && r.leg_ev_cons !== undefined
           ? Number(r.leg_ev_cons)
           : Number((Number(r.p_cons) * Number(r.odds) - 1).toFixed(4)),
+      marketMargin:
+        r.market_margin !== null && r.market_margin !== undefined
+          ? Number(r.market_margin)
+          : null,
+      expectedReturnPer100:
+        r.expected_return_per_100 !== null && r.expected_return_per_100 !== undefined
+          ? Number(r.expected_return_per_100)
+          : Number((100 * Number(r.p_raw) * Number(r.odds)).toFixed(2)),
+      pushProbability:
+        r.push_probability !== null && r.push_probability !== undefined
+          ? Number(r.push_probability)
+          : null,
+      deVigMethod: r.de_vig_method
+        ? (String(r.de_vig_method) as Stage4TicketLeg['deVigMethod'])
+        : null,
+      probabilitySource: r.probability_source
+        ? (String(r.probability_source) as Stage4TicketLeg['probabilitySource'])
+        : undefined,
+      probabilityLabel: r.probability_label ? String(r.probability_label) : null,
     });
     legsByTicket.set(tid, list);
   }
@@ -2294,6 +2445,22 @@ async function hydrateStage4Tickets(
       expectedValue: Number(r.expected_value ?? 0),
       evCons: r.ev_cons !== null && r.ev_cons !== undefined ? Number(r.ev_cons) : Number(r.expected_value ?? 0),
       evidenceQuality: r.evidence_quality ? String(r.evidence_quality) : undefined,
+      expectedReturnPer100:
+        r.expected_return_per_100 !== null && r.expected_return_per_100 !== undefined
+          ? Number(r.expected_return_per_100)
+          : null,
+      avgMarketMargin:
+        r.avg_market_margin !== null && r.avg_market_margin !== undefined
+          ? Number(r.avg_market_margin)
+          : null,
+      maxMarketMargin:
+        r.max_market_margin !== null && r.max_market_margin !== undefined
+          ? Number(r.max_market_margin)
+          : null,
+      hitProbability:
+        r.hit_probability !== null && r.hit_probability !== undefined
+          ? Number(r.hit_probability)
+          : null,
       expiresAt: r.expires_at ? String(r.expires_at) : null,
       lastRefreshedAt: r.last_refreshed_at ? String(r.last_refreshed_at) : null,
       refreshCadenceMinutes:
@@ -2332,6 +2499,17 @@ async function ensureTicketLegLaneColumns(): Promise<void> {
     `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS expected_loss_rate DOUBLE PRECISION`,
     `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS leg_ev_raw DOUBLE PRECISION`,
     `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS leg_ev_cons DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS market_margin DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS expected_return_per_100 DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS hit_probability DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS push_probability DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS de_vig_method TEXT`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS probability_source TEXT`,
+    `ALTER TABLE betpulse_ticket_legs ADD COLUMN IF NOT EXISTS probability_label TEXT`,
+    `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS expected_return_per_100 DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS avg_market_margin DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS max_market_margin DOUBLE PRECISION`,
+    `ALTER TABLE betpulse_tickets ADD COLUMN IF NOT EXISTS hit_probability DOUBLE PRECISION`,
   ];
   for (const sql of stmts) {
     await db.exec(sql).catch(() => {});

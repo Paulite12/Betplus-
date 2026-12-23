@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalizeMarketFamily } from './marketRegistry';
-import { deVigSingleOutcome } from './sourceCalibration';
+import { computeMarketMargin, deVigSingleOutcome } from './sourceCalibration';
+import type { DeVigMethod } from '../../src/types/prediction';
 
 export type ProbabilitySourceKind = 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
 
@@ -56,6 +57,10 @@ export interface MarketBasedEstimate {
   pCons: number;
   evRaw: number;
   evCons: number;
+  expectedReturnPer100: number;
+  marketMargin: number | null;
+  pushProbability: number | null;
+  deVigMethod: DeVigMethod;
   expectedLossRate: number;
   exactBookDeVig: boolean;
   overround: number | null;
@@ -315,27 +320,67 @@ export function lookupMarketBlendRow(params: {
 export function computeMarketBasedEstimate(params: {
   liveOdds: number;
   marketOutcomeOdds?: number[] | null;
+  totalProbability?: number;
+  overrideProbability?: number | null;
+  overrideMargin?: number | null;
+  overrideMethod?: DeVigMethod | null;
+  pushProbability?: number | null;
 }): MarketBasedEstimate {
   const odds = Number.isFinite(params.liveOdds) && params.liveOdds > 1.0 ? params.liveOdds : 1.01;
+  const totalProb =
+    params.totalProbability && Number.isFinite(params.totalProbability) && params.totalProbability > 0
+      ? params.totalProbability
+      : 1;
   const validOutcomes = (params.marketOutcomeOdds ?? []).filter(
     (o) => Number.isFinite(o) && o > 1.0
   );
-  const exactBookDeVig = validOutcomes.length >= 2;
-  const overround = exactBookDeVig
-    ? round4(validOutcomes.reduce((sum, o) => sum + 1 / o, 0))
+  const exactBookDeVig =
+    typeof params.overrideProbability === 'number' || validOutcomes.length >= 2;
+  const overround = validOutcomes.length >= 2
+    ? round4(validOutcomes.reduce((sum, o) => sum + 1 / o, 0) / totalProb)
     : null;
-  const pMarket = round4(deVigSingleOutcome(odds, exactBookDeVig ? validOutcomes : null));
+  const marketMargin =
+    typeof params.overrideMargin === 'number' && Number.isFinite(params.overrideMargin)
+      ? round4(params.overrideMargin)
+      : computeMarketMargin(validOutcomes, totalProb);
+  const pMarket =
+    typeof params.overrideProbability === 'number' && Number.isFinite(params.overrideProbability)
+      ? round4(clampProb(params.overrideProbability))
+      : round4(
+          deVigSingleOutcome(odds, validOutcomes.length >= 2 ? validOutcomes : null, {
+            totalProbability: totalProb,
+          })
+        );
+  const deVigMethod: DeVigMethod =
+    params.overrideMethod ??
+    (validOutcomes.length >= 2
+      ? totalProb === 2
+        ? 'TOTAL_2_NORM'
+        : 'STANDARD_BOOK'
+      : 'FALLBACK_OVERROUND');
 
   // Explicit uncertainty band:
-  // - Exact full-book multiplicative de-vig: tighter band (0.025 base, slightly wider for extreme odds/high vig)
+  // - Exact full-book multiplicative de-vig / 1X2-derived: tighter band (0.025 base + margin spread)
   // - Fallback conservative overround (no sibling odds available): wider band (0.055)
-  const vigSpread = exactBookDeVig && overround !== null ? Math.max(0, overround - 1) * 0.25 : 0.03;
+  const effectiveVig = Math.max(0, marketMargin ?? (overround !== null ? overround - 1 : 0.064));
+  const vigSpread = exactBookDeVig ? effectiveVig * 0.25 : 0.03;
   const rawUnc = exactBookDeVig ? 0.025 + vigSpread : 0.055;
   const uncertainty = round4(Math.min(0.08, Math.max(0.02, rawUnc)));
   const pCons = round4(Math.max(0.01, Math.min(0.98, pMarket - uncertainty)));
-  const evRaw = round4(pMarket * odds - 1);
-  const evCons = round4(pCons * odds - 1);
-  const expectedLossRate = round4(Math.max(0, Math.min(1, 1 - pCons)));
+  const pushProb =
+    typeof params.pushProbability === 'number' && Number.isFinite(params.pushProbability)
+      ? round4(Math.min(0.6, Math.max(0, params.pushProbability)))
+      : null;
+  const expectedReturnPer100 =
+    pushProb !== null
+      ? Number((100 * (pMarket * (1 - pushProb) * odds + pushProb)).toFixed(2))
+      : Number((100 * pMarket * odds).toFixed(2));
+  const evRaw = round4(expectedReturnPer100 / 100 - 1);
+  const evCons =
+    pushProb !== null
+      ? round4(pCons * (1 - pushProb) * odds + pushProb - 1)
+      : round4(pCons * odds - 1);
+  const expectedLossRate = round4(Math.max(0, Math.min(1, 1 - pCons - (pushProb ?? 0))));
 
   return {
     probability: pMarket,
@@ -343,6 +388,10 @@ export function computeMarketBasedEstimate(params: {
     pCons,
     evRaw,
     evCons,
+    expectedReturnPer100,
+    marketMargin,
+    pushProbability: pushProb,
+    deVigMethod,
     expectedLossRate,
     exactBookDeVig,
     overround,

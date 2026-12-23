@@ -87,7 +87,10 @@ export function PredictionCard({
       sportybetLabel = `Verified @ ${sportybetVerification.sportybetOdds.toFixed(2)}`;
       sportybetClass = 'text-emerald-700 dark:text-emerald-400 font-semibold';
     } else {
-      sportybetLabel = `Unavailable (${sportybetVerification.availabilityStatus.replace(/_/g, ' ')})`;
+      const reasonSuffix = sportybetVerification.notFoundReasonCode
+        ? ` · ${sportybetVerification.notFoundReasonCode}`
+        : '';
+      sportybetLabel = `Unavailable (${sportybetVerification.availabilityStatus.replace(/_/g, ' ')}${reasonSuffix})`;
       sportybetClass = 'text-amber-700 dark:text-amber-400';
     }
   } else if (prediction.decision === 'RISKY') {
@@ -199,6 +202,40 @@ export function PredictionCard({
             <span className={`font-mono ${sportybetClass}`}>{sportybetLabel}</span>
           </span>
         </div>
+        {sportybetVerification &&
+          (sportybetVerification.availabilityStatus === 'VERIFIED' ||
+            sportybetVerification.availabilityStatus === 'ODDS_CHANGED') &&
+          typeof sportybetVerification.marketProbability === 'number' && (
+            <div
+              data-testid="card-market-based-strip"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-mono tabular-nums text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-200"
+            >
+              <span className="font-sans font-semibold text-amber-800 dark:text-amber-300">
+                market-based (not independent)
+              </span>
+              <span>
+                Prob: <strong>{(sportybetVerification.marketProbability * 100).toFixed(1)}%</strong>
+                {typeof sportybetVerification.marketUncertainty === 'number'
+                  ? ` ±${(sportybetVerification.marketUncertainty * 100).toFixed(1)}%`
+                  : ''}
+              </span>
+              {typeof sportybetVerification.marketMargin === 'number' && (
+                <span>
+                  Margin: <strong>{(sportybetVerification.marketMargin * 100).toFixed(2)}%</strong>
+                </span>
+              )}
+              {typeof sportybetVerification.expectedReturnPer100 === 'number' && (
+                <span>
+                  E[Return]: <strong>{sportybetVerification.expectedReturnPer100.toFixed(1)}/100</strong>
+                </span>
+              )}
+              {sportybetVerification.deVigMethod && (
+                <span className="text-slate-500 dark:text-slate-400">
+                  ({sportybetVerification.deVigMethod})
+                </span>
+              )}
+            </div>
+          )}
         <p className="text-xs text-amber-800 dark:text-amber-300/90 flex items-start gap-1.5">
           <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" aria-hidden="true" />
           <span>

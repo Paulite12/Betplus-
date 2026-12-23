@@ -267,12 +267,12 @@ test('Supported lane enforces Tier A, validated market, SportyBet match, pCons f
     false
   );
 
-  // Ticket-level EV & cap checks
-  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'LOW_RISK', supportedLegCount: 4, ticketEvPoint: -0.02, config: cfgOn }).ok, false);
-  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'LOW_RISK', supportedLegCount: 2, ticketEvPoint: -0.07, config: cfgOn }).ok, false);
-  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'LOW_RISK', supportedLegCount: 2, ticketEvPoint: -0.05, config: cfgOn }).ok, true);
-  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'MODERATE_RISK', supportedLegCount: 2, ticketEvPoint: -0.09, config: cfgOn }).ok, true);
-  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'MODERATE_RISK', supportedLegCount: 2, ticketEvPoint: -0.11, config: cfgOn }).ok, false);
+  // Margin-aware ticket EV & cap checks (Low <= 2 legs & >= 86/100; Moderate <= 3 legs & >= 80/100)
+  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'LOW_RISK', supportedLegCount: 3, ticketEvPoint: -0.02, config: cfgOn }).ok, false);
+  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'LOW_RISK', supportedLegCount: 2, ticketEvPoint: -0.15, config: cfgOn }).ok, false);
+  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'LOW_RISK', supportedLegCount: 2, ticketEvPoint: -0.12, config: cfgOn }).ok, true);
+  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'MODERATE_RISK', supportedLegCount: 3, ticketEvPoint: -0.18, config: cfgOn }).ok, true);
+  assert.equal(isSupportedTicketEvAcceptable({ riskProfile: 'MODERATE_RISK', supportedLegCount: 3, ticketEvPoint: -0.22, config: cfgOn }).ok, false);
 });
 
 test('Ticket builder caps Supported legs at 3 per ticket, labels them, and excludes them from Calculated Risk', () => {
@@ -300,13 +300,13 @@ test('Ticket builder caps Supported legs at 3 per ticket, labels them, and exclu
   const low = built.tickets.find((t) => t.riskProfile === 'LOW_RISK')!;
   const calc = built.tickets.find((t) => t.riskProfile === 'CALCULATED_RISK')!;
 
-  assert.ok(low.legs.length >= 1 && low.legs.length <= 3, `Expected 1..3 Supported legs, got ${low.legs.length}`);
+  assert.ok(low.legs.length >= 1 && low.legs.length <= 2, `Expected 1..2 Supported legs in LOW_RISK, got ${low.legs.length}`);
   assert.equal(calc.legs.length, 0, 'CALCULATED_RISK must exclude Supported legs');
   for (const leg of low.legs) {
     assert.equal(leg.lane, 'SUPPORTED');
     assert.equal(leg.laneLabel, SUPPORTED_LEG_LABEL);
     assert.ok(leg.legExplanation.includes(SUPPORTED_LEG_LABEL));
-    assert.ok(leg.legExplanation.includes('expected loss rate='));
+    assert.ok(leg.legExplanation.includes('loss='));
   }
 });
 

@@ -1,5 +1,6 @@
 import type {
   AnalyzedPrediction,
+  DeVigMethod,
   OddsSnapshotRecord,
   SportyBetAvailabilityStatus,
   Stage4RiskProfile,
@@ -11,30 +12,30 @@ import { isFixtureAlreadyStarted } from '../logic/marketMath';
 import { computeMarketBasedEstimate, resolveBlendedProbability } from './marketBlend';
 
 export const SUPPORTED_LEG_LABEL = 'Supported (slightly below fair price)' as const;
-export const MARKET_BASED_LABEL = 'market-based' as const;
+export const MARKET_BASED_LABEL = 'market-based (not independent)' as const;
 
 export interface SupportedLaneConfig {
   enabled: boolean;
-  /** Minimum conservative probability for Low Risk Supported legs (Step 0 confirmed >= 0.70 fits Sporting/Benfica/Trabzonspor: 0.85–0.87). */
+  /** Minimum conservative probability for Low Risk Supported legs. */
   minPConsLowRisk: number;
   /** Minimum conservative probability for Moderate Risk Supported legs. */
   minPConsModerateRisk: number;
-  /**
-   * Minimum POINT expected value (pRaw * liveOdds - 1).
-   * Using point EV (rather than evCons) is justified by Step 0 baseline data:
-   * the conservative shrinkage offset averages 2.11%–2.48% (up to 4.77%), which alone
-   * blocked Sporting CP Win (evRaw=+3.15%, evCons=-0.15%) and pushed Benfica (-1.44% -> -4.62%)
-   * and Trabzonspor (-2.35% -> -3.97%) below a -3% evCons floor.
-   */
+  /** Minimum POINT expected value (pRaw * liveOdds - 1) for model-backed Supported legs. */
   minPointEv: number;
-  /** Maximum bookmaker vig haircut allowed for 'market-based' Supported legs (e.g. -0.08 = <= 8% vig). */
+  /** Maximum bookmaker vig haircut allowed per 'market-based' leg (e.g. -0.10 = <= 10% margin). */
   minMarketPointEv: number;
-  /** Hard cap on Supported legs inside any single ticket. */
+  /** Margin-aware max Supported legs per risk profile (Low: 2, Moderate: 3). */
+  maxSupportedLegsLowRisk: number;
+  maxSupportedLegsModerateRisk: number;
+  /** Backwards-compatible alias (largest profile cap). */
   maxSupportedLegsPerTicket: number;
-  /** Minimum ticket-level expected value (point-based joint EV) when Supported legs are present. */
+  /** Margin-aware expected return floor per 100 staked (Low >= 86, Moderate >= 80). */
+  minExpectedReturnLowRisk: number;
+  minExpectedReturnModerateRisk: number;
+  /** Derived ticket EV floors (-0.14 Low, -0.20 Moderate). */
   minTicketEvLowRisk: number;
   minTicketEvModerateRisk: number;
-  /** Profiles allowed to include Supported legs (Calculated Risk strictly excluded). */
+  /** Profiles allowed to include Supported / market-based legs (Calculated Risk strictly excluded). */
   allowedRiskProfiles: ReadonlyArray<Stage4RiskProfile>;
   /** Auto-disable guard thresholds. */
   minSettledForAutoDisable: number;
@@ -56,18 +57,28 @@ export function getSupportedLaneConfig(
   };
 
   const flagOn = String(env.SUPPORTED_LANE_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+  const maxSupportedLegsLowRisk = Math.round(
+    numEnv('SUPPORTED_LANE_MAX_LEGS_LOW', 2, 0, 5)
+  );
+  const maxSupportedLegsModerateRisk = Math.round(
+    numEnv('SUPPORTED_LANE_MAX_LEGS_MODERATE', 3, 0, 5)
+  );
+  const minExpectedReturnLowRisk = numEnv('SUPPORTED_LANE_MIN_RETURN_LOW', 86, 60, 100);
+  const minExpectedReturnModerateRisk = numEnv('SUPPORTED_LANE_MIN_RETURN_MODERATE', 80, 55, 100);
 
   return {
     enabled: flagOn && !autoDisabledOverride,
     minPConsLowRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_LOW', 0.70, 0.50, 0.95),
     minPConsModerateRisk: numEnv('SUPPORTED_LANE_MIN_PCONS_MODERATE', 0.62, 0.50, 0.95),
     minPointEv: numEnv('SUPPORTED_LANE_MIN_POINT_EV', -0.03, -0.10, 0.0),
-    minMarketPointEv: numEnv('SUPPORTED_LANE_MIN_MARKET_POINT_EV', -0.08, -0.15, 0.0),
-    maxSupportedLegsPerTicket: Math.round(
-      numEnv('SUPPORTED_LANE_MAX_LEGS_PER_TICKET', 3, 0, 5)
-    ),
-    minTicketEvLowRisk: numEnv('SUPPORTED_LANE_MIN_TICKET_EV_LOW', -0.06, -0.20, 0.0),
-    minTicketEvModerateRisk: numEnv('SUPPORTED_LANE_MIN_TICKET_EV_MODERATE', -0.10, -0.25, 0.0),
+    minMarketPointEv: numEnv('SUPPORTED_LANE_MIN_MARKET_POINT_EV', -0.10, -0.20, 0.0),
+    maxSupportedLegsLowRisk,
+    maxSupportedLegsModerateRisk,
+    maxSupportedLegsPerTicket: Math.max(maxSupportedLegsLowRisk, maxSupportedLegsModerateRisk),
+    minExpectedReturnLowRisk,
+    minExpectedReturnModerateRisk,
+    minTicketEvLowRisk: Number((minExpectedReturnLowRisk / 100 - 1).toFixed(4)),
+    minTicketEvModerateRisk: Number((minExpectedReturnModerateRisk / 100 - 1).toFixed(4)),
     allowedRiskProfiles: ['LOW_RISK', 'MODERATE_RISK'],
     minSettledForAutoDisable: Math.round(
       numEnv('SUPPORTED_LANE_MIN_SETTLED', 25, 5, 500)
@@ -76,6 +87,26 @@ export function getSupportedLaneConfig(
     minRoi: numEnv('SUPPORTED_LANE_MIN_ROI', -0.10, -0.50, 0.10),
     maxCalibrationGap: numEnv('SUPPORTED_LANE_MAX_CALIBRATION_GAP', 0.08, 0.01, 0.25),
   };
+}
+
+export function getMaxSupportedLegsForProfile(
+  riskProfile: Stage4RiskProfile,
+  config?: SupportedLaneConfig
+): number {
+  const cfg = config ?? getSupportedLaneConfig();
+  if (riskProfile === 'LOW_RISK') return cfg.maxSupportedLegsLowRisk;
+  if (riskProfile === 'MODERATE_RISK') return cfg.maxSupportedLegsModerateRisk;
+  return 0;
+}
+
+export function getMinExpectedReturnForProfile(
+  riskProfile: Stage4RiskProfile,
+  config?: SupportedLaneConfig
+): number {
+  const cfg = config ?? getSupportedLaneConfig();
+  if (riskProfile === 'LOW_RISK') return cfg.minExpectedReturnLowRisk;
+  if (riskProfile === 'MODERATE_RISK') return cfg.minExpectedReturnModerateRisk;
+  return 100;
 }
 
 export interface SupportedLaneCheckResult {
@@ -88,6 +119,10 @@ export interface SupportedLaneCheckResult {
   pCons: number;
   marketProbability: number | null;
   marketUncertainty: number | null;
+  marketMargin: number | null;
+  expectedReturnPer100: number;
+  pushProbability: number | null;
+  deVigMethod: DeVigMethod | null;
   blendWeight: number;
   liveOdds: number;
   evRaw: number;
@@ -97,19 +132,14 @@ export interface SupportedLaneCheckResult {
 }
 
 /**
- * Checks whether a candidate qualifies for the flag-gated 'Supported' lane.
+ * Checks whether a candidate qualifies for the margin-aware 'Supported' lane.
  *
  * Rules:
  * - Config flag must be enabled and not auto-disabled
- * - Risk profile must be LOW_RISK or MODERATE_RISK (strictly excluded from CALCULATED_RISK)
- * - Tier A underlying evidence quality only (rejects Tier B / source-calibrated, MISSING data, low DQ)
- * - Validated or Production Ready market with confirmed settlement
- * - Matched and available on SportyBet Nigeria (VERIFIED or ODDS_CHANGED, liveOdds >= 1.05)
- * - Future kickoff (not already started)
+ * - Risk profile must be LOW_RISK or MODERATE_RISK (no market-based legs in CALCULATED_RISK)
+ * - Model-backed path requires Tier A + VALIDATED/PRODUCTION_READY; market-based path requires live SportyBet match
  * - pCons >= 0.70 (Low) or >= 0.62 (Moderate)
- * - Point EV (pRaw * liveOdds - 1) >= -0.03 (-3%)
- *
- * Note: 'VALUE' legs (evCons >= 0) are handled strictly by evaluateEligibility and never downgraded.
+ * - Single-leg expected return per 100 staked meets profile/vig ceiling
  */
 export function evaluateSupportedLaneEligibility(params: {
   prediction: AnalyzedPrediction;
@@ -129,6 +159,7 @@ export function evaluateSupportedLaneEligibility(params: {
       : 0;
   const hasLiveOdds = Number.isFinite(odds) && odds >= 1.05;
   const snap = params.oddsSnapshot;
+  const isDoubleChance = prediction.market.toLowerCase().includes('double chance');
   const hasRealMarketBook =
     Boolean(snap?.marketProbability) ||
     Boolean(snap?.marketOutcomeOdds && snap.marketOutcomeOdds.length >= 2);
@@ -136,6 +167,11 @@ export function evaluateSupportedLaneEligibility(params: {
     ? computeMarketBasedEstimate({
         liveOdds: odds,
         marketOutcomeOdds: snap?.marketOutcomeOdds,
+        totalProbability: isDoubleChance && snap?.marketOutcomeOdds?.length === 3 ? 2 : 1,
+        overrideProbability: snap?.marketProbability ?? null,
+        overrideMargin: snap?.marketMargin ?? null,
+        overrideMethod: snap?.deVigMethod ?? null,
+        pushProbability: snap?.pushProbability ?? null,
       })
     : null;
   const modelProb =
@@ -155,7 +191,6 @@ export function evaluateSupportedLaneEligibility(params: {
     marketUncertainty: snap?.marketUncertainty ?? marketEst?.uncertainty ?? null,
   });
 
-  // Legacy model-backed fallback uses evalResult directly when no live market book is attached
   const pRaw =
     resolvedProb.probabilitySource === 'MARKET_BASED'
       ? resolvedProb.pRaw
@@ -164,9 +199,25 @@ export function evaluateSupportedLaneEligibility(params: {
     resolvedProb.probabilitySource === 'MARKET_BASED'
       ? resolvedProb.pCons
       : evalResult.pCons ?? resolvedProb.pCons;
-  const evRaw = odds > 1 ? Number((pRaw * odds - 1).toFixed(4)) : -1;
-  const evCons = odds > 1 ? Number((pCons * odds - 1).toFixed(4)) : -1;
-  const expectedLossRate = Number(Math.max(0, Math.min(1, 1 - pCons)).toFixed(4));
+  const pushProbability = snap?.pushProbability ?? marketEst?.pushProbability ?? null;
+  const marketMargin = snap?.marketMargin ?? marketEst?.marketMargin ?? null;
+  const deVigMethod = snap?.deVigMethod ?? marketEst?.deVigMethod ?? null;
+  const expectedReturnPer100 =
+    odds > 1
+      ? pushProbability !== null
+        ? Number((100 * (pRaw * (1 - pushProbability) * odds + pushProbability)).toFixed(2))
+        : Number((100 * pRaw * odds).toFixed(2))
+      : 0;
+  const evRaw = odds > 1 ? Number((expectedReturnPer100 / 100 - 1).toFixed(4)) : -1;
+  const evCons =
+    odds > 1
+      ? pushProbability !== null
+        ? Number((pCons * (1 - pushProbability) * odds + pushProbability - 1).toFixed(4))
+        : Number((pCons * odds - 1).toFixed(4))
+      : -1;
+  const expectedLossRate = Number(
+    Math.max(0, Math.min(1, 1 - pCons - (pushProbability ?? 0))).toFixed(4)
+  );
 
   const fail = (reason: string): SupportedLaneCheckResult => ({
     eligible: false,
@@ -178,6 +229,10 @@ export function evaluateSupportedLaneEligibility(params: {
     pCons,
     marketProbability: resolvedProb.pMarket,
     marketUncertainty: resolvedProb.uncertainty,
+    marketMargin,
+    expectedReturnPer100,
+    pushProbability,
+    deVigMethod,
     blendWeight: resolvedProb.blendWeight,
     liveOdds: odds,
     evRaw,
@@ -190,7 +245,7 @@ export function evaluateSupportedLaneEligibility(params: {
     return fail('Supported lane is disabled.');
   }
   if (!cfg.allowedRiskProfiles.includes(riskProfile)) {
-    return fail(`Supported lane is excluded from ${riskProfile}.`);
+    return fail(`Supported / market-based legs are excluded from ${riskProfile}.`);
   }
   if (prediction.status !== 'PENDING') {
     return fail(`Prediction status is ${prediction.status} (must be PENDING).`);
@@ -216,11 +271,8 @@ export function evaluateSupportedLaneEligibility(params: {
     return fail('Fixture has already started or passed kickoff cutoff.');
   }
 
-  // Stage 4.4: Allow BOTH (a) de-vigged Tier A model-backed legs and (b) 'market-based'
-  // SportyBet-matched legs (including missing-stats picks), always disclosing expected loss.
   const isMarketBased = resolvedProb.probabilitySource === 'MARKET_BASED';
   if (!isMarketBased) {
-    // Model-backed path still requires strict Tier A validation
     if (
       prediction.tier === 'TIER_B' ||
       prediction.calibrationLabel === 'source-calibrated' ||
@@ -253,7 +305,6 @@ export function evaluateSupportedLaneEligibility(params: {
       );
     }
   } else {
-    // Reject explicitly rejected/invalid matches (only SportyBet-matched live prices enter market-based Supported)
     if (prediction.decision === 'REJECTED') {
       return fail('Prediction was explicitly rejected by safety checks.');
     }
@@ -270,10 +321,12 @@ export function evaluateSupportedLaneEligibility(params: {
   const evFloor = isMarketBased ? cfg.minMarketPointEv : cfg.minPointEv;
   if (evRaw < evFloor) {
     return fail(
-      `Point EV ${(evRaw * 100).toFixed(2)}% (${resolvedProb.label}) below Supported floor (${(evFloor * 100).toFixed(1)}%).`
+      `Expected return ${expectedReturnPer100.toFixed(1)}/100 (EV ${(evRaw * 100).toFixed(2)}%, ${resolvedProb.label}) below Supported leg floor (${((1 + evFloor) * 100).toFixed(1)}/100).`
     );
   }
 
+  const marginNote =
+    marketMargin !== null ? `, margin ${(marketMargin * 100).toFixed(2)}%` : '';
   const combinedLabel = isMarketBased
     ? `${SUPPORTED_LEG_LABEL} · ${MARKET_BASED_LABEL}`
     : SUPPORTED_LEG_LABEL;
@@ -288,12 +341,16 @@ export function evaluateSupportedLaneEligibility(params: {
     pCons,
     marketProbability: resolvedProb.pMarket,
     marketUncertainty: resolvedProb.uncertainty,
+    marketMargin,
+    expectedReturnPer100,
+    pushProbability,
+    deVigMethod,
     blendWeight: resolvedProb.blendWeight,
     liveOdds: odds,
     evRaw,
     evCons,
     expectedLossRate,
-    reason: `${combinedLabel} — expected loss rate ${(expectedLossRate * 100).toFixed(1)}%, point EV ${(evRaw * 100).toFixed(1)}% (conservative EV ${(evCons * 100).toFixed(1)}%, ±${(resolvedProb.uncertainty * 100).toFixed(1)}% uncertainty).`,
+    reason: `${combinedLabel} — expected return ${expectedReturnPer100.toFixed(1)}/100${marginNote}, hit prob ${(pRaw * 100).toFixed(1)}% (pCons ${(pCons * 100).toFixed(1)}%, ±${(resolvedProb.uncertainty * 100).toFixed(1)}%).`,
   };
 }
 
@@ -301,6 +358,7 @@ export function isSupportedTicketEvAcceptable(params: {
   riskProfile: Stage4RiskProfile;
   supportedLegCount: number;
   ticketEvPoint: number;
+  expectedReturnPer100?: number;
   config?: SupportedLaneConfig;
 }): { ok: boolean; reason: string } {
   const cfg = params.config ?? getSupportedLaneConfig();
@@ -308,25 +366,30 @@ export function isSupportedTicketEvAcceptable(params: {
     return { ok: true, reason: 'No Supported legs in ticket.' };
   }
   if (!cfg.allowedRiskProfiles.includes(params.riskProfile)) {
-    return { ok: false, reason: `Supported legs are excluded from ${params.riskProfile}.` };
-  }
-  if (params.supportedLegCount > cfg.maxSupportedLegsPerTicket) {
     return {
       ok: false,
-      reason: `Supported leg count ${params.supportedLegCount} exceeds cap (${cfg.maxSupportedLegsPerTicket}).`,
+      reason: `Market-based / Supported legs are excluded from ${params.riskProfile}.`,
     };
   }
-  const minEv =
-    params.riskProfile === 'LOW_RISK'
-      ? cfg.minTicketEvLowRisk
-      : cfg.minTicketEvModerateRisk;
-  if (params.ticketEvPoint < minEv) {
+  const maxLegs = getMaxSupportedLegsForProfile(params.riskProfile, cfg);
+  if (params.supportedLegCount > maxLegs) {
     return {
       ok: false,
-      reason: `Ticket EV ${(params.ticketEvPoint * 100).toFixed(2)}% below ${params.riskProfile} Supported floor (${(minEv * 100).toFixed(1)}%).`,
+      reason: `Supported leg count ${params.supportedLegCount} exceeds ${params.riskProfile} cap (${maxLegs}).`,
     };
   }
-  return { ok: true, reason: 'Ticket EV within Supported lane bounds.' };
+  const minReturn = getMinExpectedReturnForProfile(params.riskProfile, cfg);
+  const actualReturn =
+    typeof params.expectedReturnPer100 === 'number' && Number.isFinite(params.expectedReturnPer100)
+      ? params.expectedReturnPer100
+      : Number(((1 + params.ticketEvPoint) * 100).toFixed(2));
+  if (actualReturn + 1e-6 < minReturn) {
+    return {
+      ok: false,
+      reason: `Expected return ${actualReturn.toFixed(1)}/100 below ${params.riskProfile} floor (${minReturn.toFixed(0)}/100).`,
+    };
+  }
+  return { ok: true, reason: 'Ticket expected return within margin-aware Supported lane bounds.' };
 }
 
 export function formatSupportedLegExplanation(params: {
@@ -336,12 +399,22 @@ export function formatSupportedLegExplanation(params: {
   evRaw: number;
   evCons: number;
   expectedLossRate: number;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
 }): string {
+  const ret100 =
+    typeof params.expectedReturnPer100 === 'number'
+      ? params.expectedReturnPer100
+      : Number(((1 + params.evRaw) * 100).toFixed(1));
+  const marginPart =
+    typeof params.marketMargin === 'number'
+      ? `, margin=${(params.marketMargin * 100).toFixed(2)}%`
+      : '';
   const evRawStr = `${params.evRaw >= 0 ? '+' : ''}${(params.evRaw * 100).toFixed(1)}%`;
   const evConsStr = `${params.evCons >= 0 ? '+' : ''}${(params.evCons * 100).toFixed(1)}%`;
   return (
-    `${SUPPORTED_LEG_LABEL} · pRaw=${(params.pRaw * 100).toFixed(1)}%, pCons=${(params.pCons * 100).toFixed(1)}%, ` +
-    `expected loss rate=${(params.expectedLossRate * 100).toFixed(1)}% vs SportyBet ${params.liveOdds.toFixed(2)} ` +
-    `(point EV ${evRawStr}, conservative EV ${evConsStr}).`
+    `${SUPPORTED_LEG_LABEL} · E[return]=${ret100.toFixed(1)}/100${marginPart}, ` +
+    `hit=${(params.pRaw * 100).toFixed(1)}% (pCons=${(params.pCons * 100).toFixed(1)}%, loss=${(params.expectedLossRate * 100).toFixed(1)}%) ` +
+    `vs SportyBet ${params.liveOdds.toFixed(2)} (EV ${evRawStr}, cons ${evConsStr}).`
   );
 }

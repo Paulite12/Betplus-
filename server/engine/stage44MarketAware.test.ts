@@ -238,7 +238,7 @@ test('Supported lane accepts high-probability market-based missing-stats pick wi
   assert.equal(suppRes.eligible, true);
   assert.equal(suppRes.lane, 'SUPPORTED');
   assert.equal(suppRes.probabilitySource, 'MARKET_BASED');
-  assert.equal(suppRes.probabilityLabel, MARKET_BASED_LABEL);
+  assert.equal(suppRes.probabilityLabel, 'market-based');
   assert.ok(suppRes.label?.includes(SUPPORTED_LEG_LABEL));
   assert.ok(suppRes.label?.includes(MARKET_BASED_LABEL));
   assert.ok(suppRes.expectedLossRate > 0 && suppRes.expectedLossRate < 0.30);

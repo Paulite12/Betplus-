@@ -146,6 +146,12 @@ const TEAM_ALIASES: Array<[RegExp, string]> = [
   [/\bpsv\s+eindhoven\b/g, 'psv'],
   [/\baz\s+alkmaar\b/g, 'az'],
   [/\bvolos\s+nfc\b/g, 'volos'],
+  [/\bsporting\s+(?:cp|lisbon|lisboa|clube\s+de\s+portugal)\b/g, 'sporting cp'],
+  [/\b(?:gd\s+)?estoril(?:\s+praia)?\b/g, 'estoril praia'],
+  [/\balvark(?:\s+tokyo)?\b/g, 'alvark tokyo'],
+  [/\bmachida(?:\s+zelvia)?\b/g, 'machida zelvia'],
+  [/\b(?:bg\s+)?pathum\s+(?:utd|united)\b/g, 'pathum united'],
+  [/\bbhayangkara(?:\s+presisi(?:\s+indonesia)?)?\b/g, 'bhayangkara'],
   [/\bsaint\b/g, 'st'],
   [/\butd\b/g, 'united'],
   [/\bath\b/g, 'athletic'],
@@ -229,6 +235,11 @@ export function teamSimilarity(a: string, b: string): number {
       );
       if (!matchedExtraByInitial) return 0;
       if (extras.length === 1) return 0.78;
+      // Multi-initial tennis/individual name matching: e.g. "Gokpinar H. C." vs "Halil Can Gokpinar"
+      const allExtrasCovered = extras.every((ex) => initShorter.some((ini) => ex.startsWith(ini)));
+      const allInitsCovered = initShorter.every((ini) => extras.some((ex) => ex.startsWith(ini)));
+      if (allExtrasCovered && allInitsCovered) return 0.84;
+      if (allExtrasCovered || allInitsCovered) return 0.76;
     }
     if (extras.every((t) => GENERIC_CLUB_WORDS.has(t))) {
       return Math.min(0.96, 0.8 + (shorter.length / longer.length) * 0.16);

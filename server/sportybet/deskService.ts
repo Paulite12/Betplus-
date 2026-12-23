@@ -144,9 +144,14 @@ function buildVerificationRecords(
       matchConfidence: m.matchConfidence ?? null,
       matchDetails: m.matchDetails ?? null,
       availabilityStatus: m.availabilityStatus,
+      notFoundReasonCode: null,
       marketOutcomeOdds: m.marketOutcomeOdds,
       marketProbability: m.marketProbability ?? null,
       marketUncertainty: m.marketUncertainty ?? null,
+      marketMargin: m.marketMargin ?? null,
+      expectedReturnPer100: m.expectedReturnPer100 ?? null,
+      pushProbability: m.pushProbability ?? null,
+      deVigMethod: m.deVigMethod ?? null,
       marketPCons:
         typeof m.marketProbability === 'number' && typeof m.marketUncertainty === 'number'
           ? Number(Math.max(0.01, Math.min(0.98, m.marketProbability - m.marketUncertainty)).toFixed(4))
@@ -159,7 +164,12 @@ function buildVerificationRecords(
           ? Number(
               Math.max(
                 0,
-                Math.min(1, 1 - Math.max(0.01, Math.min(0.98, m.marketProbability - m.marketUncertainty)))
+                Math.min(
+                  1,
+                  1 -
+                    Math.max(0.01, Math.min(0.98, m.marketProbability - m.marketUncertainty)) -
+                    (m.pushProbability ?? 0)
+                )
               ).toFixed(4)
             )
           : null,
@@ -191,6 +201,7 @@ function buildVerificationRecords(
       matchConfidence: u.matchConfidence,
       matchDetails: u.matchDetails,
       availabilityStatus: u.availabilityStatus,
+      notFoundReasonCode: u.notFoundReasonCode ?? null,
       notes: u.notes,
       verifiedAt: nowIso,
     })),
@@ -1280,6 +1291,14 @@ function verificationToMatchedCandidate(
     matchConfidence: v.matchConfidence ?? undefined,
     matchDetails: v.matchDetails ?? undefined,
     availabilityStatus: avail,
+    marketOutcomeOdds: snap?.marketOutcomeOdds ?? v.marketOutcomeOdds,
+    marketProbability: snap?.marketProbability ?? v.marketProbability ?? null,
+    marketUncertainty: snap?.marketUncertainty ?? v.marketUncertainty ?? null,
+    marketMargin: snap?.marketMargin ?? v.marketMargin ?? null,
+    expectedReturnPer100: snap?.expectedReturnPer100 ?? v.expectedReturnPer100 ?? null,
+    pushProbability: snap?.pushProbability ?? v.pushProbability ?? null,
+    deVigMethod: snap?.deVigMethod ?? v.deVigMethod ?? null,
+    exactBookDeVig: snap?.exactBookDeVig ?? v.exactBookDeVig,
     notes: v.notes,
   };
 }

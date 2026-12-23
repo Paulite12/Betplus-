@@ -56,9 +56,9 @@ interface SportyBetDeskProps {
 }
 
 const STAGE4_RISK_TABS: Array<{ id: Stage4RiskProfile; label: string; floor: string }> = [
-  { id: 'LOW_RISK', label: 'Low Risk', floor: 'pCons >= 72% · Max 5 legs' },
-  { id: 'MODERATE_RISK', label: 'Moderate Risk', floor: 'pCons >= 62% · Max 8 legs' },
-  { id: 'CALCULATED_RISK', label: 'Calculated Risk', floor: 'pCons >= 56% · Max 12 legs' },
+  { id: 'LOW_RISK', label: 'Low Risk', floor: '≤ 2 supported · E[ret] ≥ 86/100' },
+  { id: 'MODERATE_RISK', label: 'Moderate Risk', floor: '≤ 3 supported · E[ret] ≥ 80/100' },
+  { id: 'CALCULATED_RISK', label: 'Calculated Risk', floor: 'No market-based legs · Value only' },
 ];
 
 const STAGE4_TIER_LABELS: Record<Stage4TargetTier, string> = {
@@ -1004,12 +1004,32 @@ export function SportyBetDesk({
                       </div>
                       <div className="text-right font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
                         <div>
-                          pJoint: <strong className="text-slate-900 dark:text-white">{(t.pJoint * 100).toFixed(1)}%</strong>{' '}
-                          <span className="text-slate-400">(pNaive {(t.pNaive * 100).toFixed(1)}% · {t.correlationHaircut.toFixed(2)}x)</span>
+                          Hit:{' '}
+                          <strong className="text-slate-900 dark:text-white">
+                            {((t.hitProbability ?? t.pJoint) * 100).toFixed(1)}%
+                          </strong>{' '}
+                          <span className="text-slate-400">
+                            (pCons {(t.pJoint * 100).toFixed(1)}%)
+                          </span>
                         </div>
-                        <div className={t.expectedValue >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}>
-                          EV: {t.expectedValue >= 0 ? '+' : ''}
-                          {(t.expectedValue * 100).toFixed(1)}%
+                        <div>
+                          E[Return]:{' '}
+                          <strong
+                            className={
+                              (t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100) >= 100
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : (t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100) >= 86
+                                  ? 'text-slate-900 dark:text-white'
+                                  : 'text-amber-700 dark:text-amber-400'
+                            }
+                          >
+                            {(t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100).toFixed(1)}/100
+                          </strong>
+                          {typeof t.avgMarketMargin === 'number' && (
+                            <span className="ml-1.5 text-slate-500 dark:text-slate-400">
+                              · Avg margin {(t.avgMarketMargin * 100).toFixed(2)}%
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1025,38 +1045,51 @@ export function SportyBetDesk({
                       {t.legs.length === 0 ? (
                         <p className="text-xs text-slate-500 dark:text-slate-400">{t.explanation}</p>
                       ) : (
-                        t.legs.map((leg) => (
-                          <div
-                            key={leg.id}
-                            className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  #{leg.legOrder} · <strong className="text-slate-700 dark:text-slate-200">{leg.sport}</strong> · {leg.competition} · {leg.startTime} WAT
-                                </div>
-                                <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
-                                <div className="text-slate-700 dark:text-slate-300">
-                                  {leg.market}: <strong>{leg.selection}</strong>
-                                </div>
-                                {leg.lane === 'SUPPORTED' && (
-                                  <div className="mt-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                                    {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss rate{' '}
-                                    {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}% · EV{' '}
-                                    {formatEv(leg.legEvRaw ?? leg.pRaw * leg.odds - 1)} (cons{' '}
-                                    {formatEv(leg.legEvCons ?? leg.pCons * leg.odds - 1)})
+                        t.legs.map((leg) => {
+                          const legRet100 =
+                            typeof leg.expectedReturnPer100 === 'number'
+                              ? leg.expectedReturnPer100
+                              : Number((100 * leg.pRaw * leg.odds).toFixed(1));
+                          return (
+                            <div
+                              key={leg.id}
+                              className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    #{leg.legOrder} · <strong className="text-slate-700 dark:text-slate-200">{leg.sport}</strong> · {leg.competition} · {leg.startTime} WAT
                                   </div>
-                                )}
-                              </div>
-                              <div className="text-right font-mono tabular-nums shrink-0">
-                                <div className="font-bold text-emerald-700 dark:text-emerald-400">{leg.odds.toFixed(2)}</div>
-                                <div className="text-[11px] text-slate-500">
-                                  pRaw {(leg.pRaw * 100).toFixed(0)}% → pCons {(leg.pCons * 100).toFixed(0)}%
+                                  <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
+                                  <div className="text-slate-700 dark:text-slate-300">
+                                    {leg.market}: <strong>{leg.selection}</strong>
+                                  </div>
+                                  <div className="mt-1 font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
+                                    E[Return] <strong>{legRet100.toFixed(1)}/100</strong>
+                                    {typeof leg.marketMargin === 'number' && (
+                                      <>
+                                        {' '}· Margin <strong>{(leg.marketMargin * 100).toFixed(2)}%</strong>
+                                      </>
+                                    )}
+                                    {' '}· Hit <strong>{(leg.pRaw * 100).toFixed(1)}%</strong>
+                                  </div>
+                                  {leg.lane === 'SUPPORTED' && (
+                                    <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                      {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss{' '}
+                                      {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}%
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="text-right font-mono tabular-nums shrink-0">
+                                  <div className="font-bold text-emerald-700 dark:text-emerald-400">{leg.odds.toFixed(2)}</div>
+                                  <div className="text-[11px] text-slate-500">
+                                    pRaw {(leg.pRaw * 100).toFixed(0)}% → pCons {(leg.pCons * 100).toFixed(0)}%
+                                  </div>
                                 </div>
                               </div>
                             </div>
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -1344,60 +1377,90 @@ export function SportyBetDesk({
                           <div className="text-sm font-bold text-emerald-700 dark:text-emerald-400">{t.combinedOdds.toFixed(2)}x</div>
                         </div>
                         <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">pJoint</div>
-                          <div className="text-sm font-semibold text-slate-900 dark:text-white">{(t.pJoint * 100).toFixed(1)}%</div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Hit Prob</div>
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {((t.hitProbability ?? t.pJoint) * 100).toFixed(1)}%
+                          </div>
                         </div>
                         <div>
-                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">EV</div>
-                          <div className={`text-sm font-semibold ${t.expectedValue >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
-                            {t.expectedValue >= 0 ? '+' : ''}
-                            {(t.expectedValue * 100).toFixed(1)}%
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Avg Margin</div>
+                          <div className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                            {typeof t.avgMarketMargin === 'number'
+                              ? `${(t.avgMarketMargin * 100).toFixed(2)}%`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500 dark:text-slate-400">E[Return]/100</div>
+                          <div
+                            className={`text-sm font-semibold ${
+                              (t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100) >= 100
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {(t.expectedReturnPer100 ?? (1 + t.expectedValue) * 100).toFixed(1)}/100
                           </div>
                         </div>
                       </div>
                     </div>
 
                     <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
+                      <table className="w-full min-w-[680px] text-left text-xs">
                         <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/70 dark:text-slate-300 border-b border-slate-100 dark:border-slate-800">
                           <tr>
                             <th className="px-4 py-2 font-medium">#</th>
                             <th className="px-3 py-2 font-medium">Fixture &amp; Sport</th>
                             <th className="px-3 py-2 font-medium">Market / Pick</th>
-                            <th className="px-3 py-2 font-medium text-right">pRaw → pCons</th>
-                            <th className="px-4 py-2 font-medium text-right">Odds</th>
+                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Hit Prob</th>
+                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Margin</th>
+                            <th className="px-3 py-2 font-medium text-right whitespace-nowrap">E[Ret]/100</th>
+                            <th className="px-4 py-2 font-medium text-right whitespace-nowrap">Odds</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                          {t.legs.map((leg) => (
-                            <tr key={leg.id}>
-                              <td className="px-4 py-2 font-mono text-slate-500">{leg.legOrder}</td>
-                              <td className="px-3 py-2">
-                                <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  {leg.sport} · {leg.competition} · {leg.startTime} WAT
-                                </div>
-                              </td>
-                              <td className="px-3 py-2 text-slate-800 dark:text-slate-200">
-                                <div>
-                                  {leg.market}: <strong>{leg.selection}</strong>
-                                </div>
-                                {leg.lane === 'SUPPORTED' && (
-                                  <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                                    {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss{' '}
-                                    {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}% · EV{' '}
-                                    {formatEv(leg.legEvRaw ?? leg.pRaw * leg.odds - 1)}
+                          {t.legs.map((leg) => {
+                            const legRet100 =
+                              typeof leg.expectedReturnPer100 === 'number'
+                                ? leg.expectedReturnPer100
+                                : Number((100 * leg.pRaw * leg.odds).toFixed(1));
+                            return (
+                              <tr key={leg.id}>
+                                <td className="px-4 py-2 font-mono text-slate-500">{leg.legOrder}</td>
+                                <td className="px-3 py-2">
+                                  <div className="font-semibold text-slate-900 dark:text-white">{leg.fixture}</div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {leg.sport} · {leg.competition} · {leg.startTime} WAT
                                   </div>
-                                )}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                {(leg.pRaw * 100).toFixed(0)}% → {(leg.pCons * 100).toFixed(0)}%
-                              </td>
-                              <td className="px-4 py-2 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400">
-                                {leg.odds.toFixed(2)}
-                              </td>
-                            </tr>
-                          ))}
+                                </td>
+                                <td className="px-3 py-2 text-slate-800 dark:text-slate-200">
+                                  <div>
+                                    {leg.market}: <strong>{leg.selection}</strong>
+                                  </div>
+                                  {leg.lane === 'SUPPORTED' && (
+                                    <div className="mt-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                      {leg.laneLabel ?? 'Supported (slightly below fair price)'} · Loss{' '}
+                                      {(((leg.expectedLossRate ?? 1 - leg.pCons) * 100)).toFixed(1)}%
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                  {(leg.pRaw * 100).toFixed(1)}%
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                  {typeof leg.marketMargin === 'number'
+                                    ? `${(leg.marketMargin * 100).toFixed(2)}%`
+                                    : '—'}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                                  {legRet100.toFixed(1)}/100
+                                </td>
+                                <td className="px-4 py-2 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                  {leg.odds.toFixed(2)}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1742,11 +1805,14 @@ export function SportyBetDesk({
               {showUnavailable ? 'Hide' : 'Show'} {deskData?.unavailableVerifications.length} excluded/unavailable SportyBet checks
             </button>
             {showUnavailable && (
-              <div className="mt-2 space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
-                {deskData?.unavailableVerifications.slice(0, 20).map((u) => (
+              <div className="mt-2 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+                {deskData?.unavailableVerifications.slice(0, 30).map((u) => (
                   <div key={u.id}>
-                    <strong>{u.fixture}</strong> ({u.market}: {u.selection}) —{' '}
-                    <span className="font-mono">{u.availabilityStatus}</span>: {u.notes}
+                    <strong>{u.fixture}</strong> ({u.sport} · {u.market}: {u.selection}) —{' '}
+                    <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                      {u.notFoundReasonCode ?? u.availabilityStatus}
+                    </span>
+                    : {u.notes}
                   </div>
                 ))}
               </div>

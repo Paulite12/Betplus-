@@ -32,8 +32,12 @@ import {
 import {
   evaluateSupportedLaneEligibility,
   formatSupportedLegExplanation,
+  getMaxSupportedLegsForProfile,
+  getMinExpectedReturnForProfile,
   getSupportedLaneConfig,
   isSupportedTicketEvAcceptable,
+  MARKET_BASED_LABEL,
+  SUPPORTED_LEG_LABEL,
   type SupportedLaneConfig,
 } from '../engine/supportedLane';
 import { resolveSelectionSide } from '../logic/marketMath';
@@ -186,6 +190,10 @@ export interface EvaluatedPoolCandidate {
   probabilityLabel?: string | null;
   marketProbability?: number | null;
   marketUncertainty?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: Stage4TicketLeg['deVigMethod'];
   blendWeight?: number | null;
 }
 
@@ -731,6 +739,8 @@ function buildSingleTicketForProfileAndTier(params: {
         if (supp.eligible) {
           const usage = legUsageCounts?.get(item.prediction.id) ?? 0;
           if (!(enforceConcentrationCap && usage >= maxUsagePerLeg)) {
+            // Prefer lower-margin markets ahead of higher-margin markets (e.g. 3.5% beats 8%)
+            const marginPenalty = (supp.marketMargin ?? 0.06) * 3.0;
             eligibleForProfile.push({
               ...item,
               pRaw: supp.pRaw,
@@ -741,12 +751,16 @@ function buildSingleTicketForProfileAndTier(params: {
               expectedLossRate: supp.expectedLossRate,
               evRaw: supp.evRaw,
               probabilitySource: supp.probabilitySource,
-              probabilityLabel: supp.probabilityLabel,
+              probabilityLabel: supp.probabilityLabel === 'market-based' ? MARKET_BASED_LABEL : supp.probabilityLabel,
               marketProbability: supp.marketProbability,
               marketUncertainty: supp.marketUncertainty,
+              marketMargin: supp.marketMargin,
+              expectedReturnPer100: supp.expectedReturnPer100,
+              pushProbability: supp.pushProbability,
+              deVigMethod: supp.deVigMethod,
               blendWeight: supp.blendWeight,
-              // Slight ranking priority behind Value legs
-              compositeScore: Number((item.compositeScore - 0.35).toFixed(5)),
+              // Slight ranking priority behind Value legs, strongly favoring lower-margin markets
+              compositeScore: Number((item.compositeScore - 0.35 - marginPenalty).toFixed(5)),
             });
             continue;
           }
@@ -906,7 +920,12 @@ function buildSingleTicketForProfileAndTier(params: {
       poissonMatricesByFixture
     );
     const evJoint = Number((jp.pJoint * c.liveOdds - 1).toFixed(4));
-    const evJointPoint = Number((Math.min(0.95, Math.max(0.01, c.pRaw)) * jp.correlationHaircut * c.liveOdds - 1).toFixed(4));
+    const legPush = c.pushProbability ?? 0;
+    const singleReturn100 =
+      legPush > 0
+        ? Number((100 * (c.pRaw * (1 - legPush) * c.liveOdds + legPush)).toFixed(2))
+        : Number((100 * Math.min(0.95, Math.max(0.01, c.pRaw)) * jp.correlationHaircut * c.liveOdds).toFixed(2));
+    const evJointPoint = Number((singleReturn100 / 100 - 1).toFixed(4));
     const tierBCount = c.qualificationTier === 'TIER_B' ? 1 : 0;
     const supportedCount = c.lane === 'SUPPORTED' ? 1 : 0;
     if (supportedCount > 0) {
@@ -914,6 +933,7 @@ function buildSingleTicketForProfileAndTier(params: {
         riskProfile,
         supportedLegCount: supportedCount,
         ticketEvPoint: evJointPoint,
+        expectedReturnPer100: singleReturn100,
         config: suppCfg,
       });
       if (!check.ok) continue;
@@ -1017,7 +1037,8 @@ function buildSingleTicketForProfileAndTier(params: {
           continue;
         }
         const nextSupportedCount = parent.supportedCount + (cand.lane === 'SUPPORTED' ? 1 : 0);
-        if (nextSupportedCount > suppCfg.maxSupportedLegsPerTicket) continue;
+        const maxSupportedForProfile = getMaxSupportedLegsForProfile(riskProfile, suppCfg);
+        if (nextSupportedCount > maxSupportedForProfile) continue;
 
         const nextOdds = Number((parent.combinedOdds * cand.liveOdds).toFixed(2));
         if (targetTier !== 'MAX_REASONABLE' && nextOdds > tierCfg.maxOdds * 1.18) {
@@ -1049,7 +1070,18 @@ function buildSingleTicketForProfileAndTier(params: {
           1
         );
         const pJointPoint = Math.min(0.95, Math.max(0.0001, pNaivePoint * jp.correlationHaircut));
-        const evJointPoint = Number((pJointPoint * nextOdds - 1).toFixed(4));
+        // Exact multiplicative expected return per 100 staked (refunding push stakes on DNB legs)
+        const expectedReturnRatio = nextIndices.reduce((acc, idx) => {
+          const item = beamCandidates[idx];
+          const pPush = item.pushProbability ?? 0;
+          const legRet =
+            pPush > 0
+              ? item.pRaw * (1 - pPush) * item.liveOdds + pPush
+              : Math.min(0.95, Math.max(0.01, item.pRaw)) * item.liveOdds;
+          return acc * legRet;
+        }, 1);
+        const ticketReturn100 = Number((100 * expectedReturnRatio * jp.correlationHaircut).toFixed(2));
+        const evJointPoint = Number((ticketReturn100 / 100 - 1).toFixed(4));
         if (nextSupportedCount === 0) {
           if (evJoint < 0) continue;
         } else {
@@ -1057,6 +1089,7 @@ function buildSingleTicketForProfileAndTier(params: {
             riskProfile,
             supportedLegCount: nextSupportedCount,
             ticketEvPoint: evJointPoint,
+            expectedReturnPer100: ticketReturn100,
             config: suppCfg,
           });
           if (!suppCheck.ok) continue;
@@ -1134,9 +1167,28 @@ function buildSingleTicketForProfileAndTier(params: {
     const snap = c.input.oddsSnapshot;
     const correlationGroup = `${p.sport.toLowerCase()}::${p.competition.toLowerCase()}`;
     const isSupported = c.lane === 'SUPPORTED';
-    const legEvRaw = Number((c.pRaw * c.liveOdds - 1).toFixed(4));
-    const legEvCons = Number((c.pCons * c.liveOdds - 1).toFixed(4));
-    const expectedLossRate = Number(Math.max(0, Math.min(1, 1 - c.pCons)).toFixed(4));
+    const pushProb = c.pushProbability ?? snap?.pushProbability ?? c.input.candidate.pushProbability ?? null;
+    const marketMargin = c.marketMargin ?? snap?.marketMargin ?? c.input.candidate.marketMargin ?? null;
+    const deVigMethod = c.deVigMethod ?? snap?.deVigMethod ?? c.input.candidate.deVigMethod ?? null;
+    const expectedReturnPer100 =
+      typeof c.expectedReturnPer100 === 'number'
+        ? c.expectedReturnPer100
+        : pushProb !== null
+          ? Number((100 * (c.pRaw * (1 - pushProb) * c.liveOdds + pushProb)).toFixed(2))
+          : Number((100 * c.pRaw * c.liveOdds).toFixed(2));
+    const legEvRaw = Number((expectedReturnPer100 / 100 - 1).toFixed(4));
+    const legEvCons =
+      pushProb !== null
+        ? Number((c.pCons * (1 - pushProb) * c.liveOdds + pushProb - 1).toFixed(4))
+        : Number((c.pCons * c.liveOdds - 1).toFixed(4));
+    const expectedLossRate = Number(
+      Math.max(0, Math.min(1, 1 - c.pCons - (pushProb ?? 0))).toFixed(4)
+    );
+    const probSource = c.probabilitySource ?? (isSupported ? 'MARKET_BASED' : 'MODEL_BLEND');
+    const probLabel =
+      probSource === 'MARKET_BASED'
+        ? MARKET_BASED_LABEL
+        : c.probabilityLabel ?? 'model-blend';
     return {
       id: `${ticketId}_leg_${pos + 1}`,
       ticketId,
@@ -1159,14 +1211,18 @@ function buildSingleTicketForProfileAndTier(params: {
       sportybetOutcomeId: snap?.sportybetOutcomeId ?? c.input.candidate.sportybetOutcomeId,
       correlationGroup,
       lane: isSupported ? 'SUPPORTED' : 'VALUE',
-      laneLabel: isSupported ? c.laneLabel ?? 'Supported (slightly below fair price)' : null,
+      laneLabel: isSupported ? c.laneLabel ?? SUPPORTED_LEG_LABEL : null,
       expectedLossRate,
       legEvRaw,
       legEvCons,
-      probabilitySource: c.probabilitySource ?? (isSupported ? 'MARKET_BASED' : 'MODEL_BLEND'),
-      probabilityLabel: c.probabilityLabel ?? (isSupported ? 'market-based' : 'model-blend'),
-      marketProbability: c.marketProbability ?? snap?.marketProbability ?? null,
-      marketUncertainty: c.marketUncertainty ?? snap?.marketUncertainty ?? null,
+      probabilitySource: probSource,
+      probabilityLabel: probLabel,
+      marketProbability: c.marketProbability ?? snap?.marketProbability ?? c.input.candidate.marketProbability ?? null,
+      marketUncertainty: c.marketUncertainty ?? snap?.marketUncertainty ?? c.input.candidate.marketUncertainty ?? null,
+      marketMargin,
+      expectedReturnPer100,
+      pushProbability: pushProb,
+      deVigMethod,
       blendWeight: c.blendWeight ?? null,
       legExplanation: isSupported
         ? `${formatSupportedLegExplanation({
@@ -1176,11 +1232,43 @@ function buildSingleTicketForProfileAndTier(params: {
             evRaw: legEvRaw,
             evCons: legEvCons,
             expectedLossRate,
-          })}${c.probabilityLabel === 'market-based' ? ' [market-based]' : ''}`
-        : `Blended pRaw=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (+${(c.evCons * 100).toFixed(1)}% EV).`,
+            marketMargin,
+            expectedReturnPer100,
+          })}${probSource === 'MARKET_BASED' ? ` [${MARKET_BASED_LABEL}]` : ''}`
+        : `Blended hit=${(c.pRaw * 100).toFixed(1)}% -> conservative pCons=${(c.pCons * 100).toFixed(1)}% (${(c.evalResult.dataQualityScore * 100).toFixed(0)}% data quality) vs SportyBet ${c.liveOdds.toFixed(2)} (E[return]=${expectedReturnPer100.toFixed(1)}/100, EV +${(c.evCons * 100).toFixed(1)}%).`,
     };
   });
   const supportedLegCount = legs.filter((l) => l.lane === 'SUPPORTED').length;
+  const ticketMargins = legs
+    .map((l) => l.marketMargin)
+    .filter((m): m is number => typeof m === 'number' && Number.isFinite(m));
+  const avgMarketMargin =
+    ticketMargins.length > 0
+      ? Number((ticketMargins.reduce((s, m) => s + m, 0) / ticketMargins.length).toFixed(4))
+      : null;
+  const maxMarketMargin =
+    ticketMargins.length > 0 ? Number(Math.max(...ticketMargins).toFixed(4)) : null;
+  const ticketExpectedReturnRatio = legs.reduce((acc, l) => {
+    const pPush = l.pushProbability ?? 0;
+    const legRet =
+      pPush > 0
+        ? l.pRaw * (1 - pPush) * l.odds + pPush
+        : Math.min(0.95, Math.max(0.01, l.pRaw)) * l.odds;
+    return acc * legRet;
+  }, 1);
+  const ticketExpectedReturnPer100 = Number(
+    (100 * ticketExpectedReturnRatio * chosenState.correlationHaircut).toFixed(2)
+  );
+  const ticketHitProbability = Number(
+    Math.min(
+      0.95,
+      Math.max(
+        0.0001,
+        legs.reduce((acc, l) => acc * Math.min(0.95, Math.max(0.01, l.pRaw)), 1) *
+          chosenState.correlationHaircut
+      )
+    ).toFixed(4)
+  );
 
   // Determine honest SHORTFALL vs READY status (NEVER pad weak legs)
   let status: Stage4Ticket['status'] = 'READY';
@@ -1240,13 +1328,17 @@ function buildSingleTicketForProfileAndTier(params: {
   }
 
   const distinctSports = Array.from(new Set(legs.map((l) => l.sport)));
+  const minRetLabel =
+    supportedLegCount > 0 ? getMinExpectedReturnForProfile(riskProfile, suppCfg) : null;
   const explanation =
     `${riskCfg.label} · ${tierCfg.label}: Selected ${legs.length} leg(s) across ${distinctSports.join(', ')} ` +
     `at ${chosenState.combinedOdds.toFixed(2)}x combined odds. ` +
-    `pNaive=${(chosenState.pNaive * 100).toFixed(2)}% adjusted by ${chosenState.correlationHaircut.toFixed(3)}x haircut ` +
-    `-> pJoint=${(chosenState.pJoint * 100).toFixed(2)}% (EV ${chosenState.evJoint >= 0 ? '+' : ''}${(chosenState.evJoint * 100).toFixed(1)}%).` +
+    `Hit prob=${(ticketHitProbability * 100).toFixed(1)}% (pCons=${(chosenState.pJoint * 100).toFixed(1)}%), ` +
+    `E[return]=${ticketExpectedReturnPer100.toFixed(1)}/100` +
+    (avgMarketMargin !== null ? `, avg margin=${(avgMarketMargin * 100).toFixed(2)}%` : '') +
+    '.' +
     (supportedLegCount > 0
-      ? ` Includes ${supportedLegCount} Supported leg(s) slightly below fair price (ticket point EV ${chosenState.evJointPoint >= 0 ? '+' : ''}${(chosenState.evJointPoint * 100).toFixed(1)}%).`
+      ? ` Includes ${supportedLegCount} Supported leg(s) (floor ≥ ${minRetLabel}/100 staked).`
       : '');
 
   const poolByPredId = new Map(evaluatedPool.map((item) => [item.prediction.id, item]));
@@ -1280,6 +1372,10 @@ function buildSingleTicketForProfileAndTier(params: {
     evCons: telemetry.evCons,
     evidenceQuality: telemetry.evidenceQuality,
     supportedLegCount,
+    expectedReturnPer100: ticketExpectedReturnPer100,
+    avgMarketMargin,
+    maxMarketMargin,
+    hitProbability: ticketHitProbability,
     expiresAt: refreshSchedule.expiresAt,
     lastRefreshedAt: refreshSchedule.lastRefreshedAt,
     refreshCadenceMinutes: refreshSchedule.refreshCadenceMinutes,
@@ -1483,7 +1579,7 @@ export function buildStage4Tickets(params: {
     }
   }
 
-  const eligiblePredictionsForSingles = evaluatedPool
+  const valueSinglesPredictions = evaluatedPool
     .filter((e) => e.evalResult.ok && e.qualificationTier !== 'TIER_C')
     .map((e) => ({
       ...e.prediction,
@@ -1495,7 +1591,94 @@ export function buildStage4Tickets(params: {
       tier: e.qualificationTier,
       calibrationLabel: e.evalResult.calibrationLabel ?? e.prediction.calibrationLabel,
     }));
-  const rankedSingles = rankQualifiedSingles(eligiblePredictionsForSingles, 30);
+  const valueSingles: RankedSingleCandidate[] = rankQualifiedSingles(valueSinglesPredictions, 30).map((s) => {
+    const matched = evaluatedPool.find((e) => e.prediction.id === s.predictionId);
+    const mktMargin = matched?.input.oddsSnapshot?.marketMargin ?? matched?.input.candidate.marketMargin ?? null;
+    const pushProb = matched?.input.oddsSnapshot?.pushProbability ?? matched?.input.candidate.pushProbability ?? null;
+    const ret100 =
+      pushProb !== null
+        ? Number((100 * (s.pCons * (1 - pushProb) * s.odds + pushProb)).toFixed(2))
+        : Number((100 * s.pCons * s.odds).toFixed(2));
+    return {
+      ...s,
+      expectedReturnPer100: ret100,
+      marketMargin: mktMargin,
+      marketUncertainty: matched?.input.oddsSnapshot?.marketUncertainty ?? matched?.input.candidate.marketUncertainty ?? null,
+      pushProbability: pushProb,
+      deVigMethod: matched?.input.oddsSnapshot?.deVigMethod ?? matched?.input.candidate.deVigMethod ?? null,
+      probabilitySource: 'MODEL_BLEND' as const,
+      probabilityLabel: 'model-blend',
+      lane: 'VALUE' as const,
+    };
+  });
+
+  // Best Singles also lists live SportyBet-matched market-based singles ranked by E[return]/100 & lowest margin
+  const valueIds = new Set(valueSingles.map((v) => v.predictionId));
+  const marketSingles: RankedSingleCandidate[] = evaluatedPool
+    .filter((e) => {
+      if (valueIds.has(e.prediction.id)) return false;
+      if (e.prediction.status !== 'PENDING' || e.prediction.decision === 'REJECTED') return false;
+      const avail = e.input.oddsSnapshot?.availabilityStatus ?? e.input.candidate.availabilityStatus;
+      if (avail !== 'VERIFIED' && avail !== 'ODDS_CHANGED') return false;
+      const mp = e.input.oddsSnapshot?.marketProbability ?? e.input.candidate.marketProbability;
+      return typeof mp === 'number' && Number.isFinite(mp) && e.liveOdds >= 1.05;
+    })
+    .map((e) => {
+      const snap = e.input.oddsSnapshot;
+      const mp = snap?.marketProbability ?? e.input.candidate.marketProbability ?? 0.5;
+      const unc = snap?.marketUncertainty ?? e.input.candidate.marketUncertainty ?? 0.035;
+      const margin = snap?.marketMargin ?? e.input.candidate.marketMargin ?? null;
+      const pushProb = snap?.pushProbability ?? e.input.candidate.pushProbability ?? null;
+      const deVigMethod = snap?.deVigMethod ?? e.input.candidate.deVigMethod ?? null;
+      const ret100 =
+        snap?.expectedReturnPer100 ??
+        e.input.candidate.expectedReturnPer100 ??
+        (pushProb !== null
+          ? Number((100 * (mp * (1 - pushProb) * e.liveOdds + pushProb)).toFixed(2))
+          : Number((100 * mp * e.liveOdds).toFixed(2)));
+      const pCons = Number(Math.max(0.01, Math.min(0.98, mp - unc)).toFixed(4));
+      const evRaw = Number((ret100 / 100 - 1).toFixed(4));
+      const evCons =
+        pushProb !== null
+          ? Number((pCons * (1 - pushProb) * e.liveOdds + pushProb - 1).toFixed(4))
+          : Number((pCons * e.liveOdds - 1).toFixed(4));
+      return {
+        predictionId: e.prediction.id,
+        fixture: e.prediction.fixture,
+        sport: e.prediction.sport,
+        competition: e.prediction.competition,
+        startTime: e.prediction.startTime,
+        market: e.prediction.market,
+        selection: e.prediction.ourSelection,
+        odds: e.liveOdds,
+        pRaw: mp,
+        pCons,
+        evRaw,
+        evCons,
+        expectedReturnPer100: ret100,
+        marketMargin: margin,
+        marketUncertainty: unc,
+        pushProbability: pushProb,
+        deVigMethod,
+        probabilitySource: 'MARKET_BASED' as const,
+        probabilityLabel: MARKET_BASED_LABEL,
+        lane: 'SUPPORTED' as const,
+        evidenceLevel: e.evidenceLevel,
+        tier: e.qualificationTier,
+        calibrationLabel: MARKET_BASED_LABEL,
+        compositeScore: Number((ret100 - (margin ?? 0.06) * 200 + evRaw * 10).toFixed(4)),
+        explanation: `${MARKET_BASED_LABEL} · E[return]=${ret100.toFixed(1)}/100${margin !== null ? `, margin=${(margin * 100).toFixed(2)}%` : ''}, hit ${(mp * 100).toFixed(1)}% (±${(unc * 100).toFixed(1)}%).`,
+        mainRiskWarning: 'Derived from SportyBet bookmaker odds (not independent model edge). Expected return is below 100/100 due to margin.',
+      };
+    })
+    .sort((a, b) => {
+      const retDiff = (b.expectedReturnPer100 ?? 0) - (a.expectedReturnPer100 ?? 0);
+      if (Math.abs(retDiff) >= 0.5) return retDiff;
+      return (a.marketMargin ?? 1) - (b.marketMargin ?? 1);
+    })
+    .slice(0, 30);
+
+  const rankedSingles = [...valueSingles, ...marketSingles].slice(0, 30);
 
   const retainedCount = evaluatedPool.filter((e) => e.evalResult.ok && e.qualificationTier !== 'TIER_C').length;
   return {

@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import type {
   AnalyzedPrediction,
+  DeVigMethod,
+  EventNotFoundReasonCode,
   OddsSnapshotRecord,
   SportyBetAvailabilityStatus,
   SportyBetSlipSelection,
@@ -15,7 +17,6 @@ import {
 import { SPORTYBET_UNOFFICIAL_INTEGRATION_NOTICE } from './capabilityProbe';
 import {
   formatStartTimeLagos,
-  isSportyBetEligible,
   mapPredictionToSportyBetMarket,
   matchSportyBetEventDetailed,
   sportybetSportIdForSport,
@@ -40,6 +41,10 @@ export function toOddsSnapshotRecord(params: {
   marketOutcomeOdds?: number[];
   marketProbability?: number | null;
   marketUncertainty?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
   exactBookDeVig?: boolean;
   fetchedAt?: Date;
   ttlMs?: number;
@@ -72,6 +77,10 @@ export function toOddsSnapshotRecord(params: {
     marketOutcomeOdds: params.marketOutcomeOdds,
     marketProbability: params.marketProbability ?? null,
     marketUncertainty: params.marketUncertainty ?? null,
+    marketMargin: params.marketMargin ?? null,
+    expectedReturnPer100: params.expectedReturnPer100 ?? null,
+    pushProbability: params.pushProbability ?? null,
+    deVigMethod: params.deVigMethod ?? null,
     exactBookDeVig: params.exactBookDeVig,
     fetchedAt,
     expiresAt,
@@ -99,6 +108,10 @@ export function buildOddsSnapshotsFromVerification(
       marketOutcomeOdds: m.marketOutcomeOdds,
       marketProbability: m.marketProbability ?? null,
       marketUncertainty: m.marketUncertainty ?? null,
+      marketMargin: m.marketMargin ?? null,
+      expectedReturnPer100: m.expectedReturnPer100 ?? null,
+      pushProbability: m.pushProbability ?? null,
+      deVigMethod: m.deVigMethod ?? null,
       exactBookDeVig: m.exactBookDeVig,
       fetchedAt,
     })
@@ -342,7 +355,7 @@ export async function fetchSportyBetUpcomingBySport(
 
   for (let page = 1; page <= maxPages; page++) {
     const res = await fetchSportyBetJson<UpcomingResponseData>(
-      `/factsCenter/pcUpcomingEvents?sportId=${encodeURIComponent(sportId)}&marketId=1%2C186%2C219&pageSize=100&pageNum=${page}`,
+      `/factsCenter/pcUpcomingEvents?sportId=${encodeURIComponent(sportId)}&marketId=1%2C186%2C219%2C406&pageSize=100&pageNum=${page}`,
       {
         operation: `FETCH_UPCOMING_${sportId}`,
         timeoutMs: 9000,
@@ -421,10 +434,14 @@ export async function verifyPredictionsOnSportyBet(params: {
     matchConfidence: number | null;
     matchDetails: string | null;
     availabilityStatus: MatchedCandidate['availabilityStatus'];
+    notFoundReasonCode: EventNotFoundReasonCode | null;
     notes: string;
   }>;
 }> {
-  const activePredictions = params.predictions.filter((p) => isSportyBetEligible(p));
+  // Match EVERY supported sport (and flag unsupported sports cleanly) so analysed cards show
+  // market-based (not independent) probability, margin & uncertainty alongside any ratings.
+  // Desk VALUE eligibility remains strictly enforced in eligibilityService / ticketEngine.
+  const activePredictions = params.predictions.filter((p) => p.status === 'PENDING');
   const fetchedDate = new Date();
   if (activePredictions.length === 0) {
     return {
@@ -447,7 +464,7 @@ export async function verifyPredictionsOnSportyBet(params: {
   const sportEntries = Array.from(sportIdsNeeded);
   const fetchedLists = await Promise.all(
     sportEntries.map(async (spId) => {
-      const maxPages = spId === 'sr:sport:1' ? 20 : 6;
+      const maxPages = spId === 'sr:sport:1' ? 20 : 8;
       const evs = await fetchSportyBetUpcomingBySport(spId, params.dateKey, maxPages, params.onLog);
       return { spId, evs };
     })
@@ -493,22 +510,35 @@ export async function verifyPredictionsOnSportyBet(params: {
     status: MatchedCandidate['availabilityStatus'];
     matchConfidence: number | null;
     matchDetails: string | null;
+    notFoundReasonCode: EventNotFoundReasonCode | null;
     notes: string;
   }> = [];
 
   for (const pred of activePredictions) {
+    const spId = sportybetSportIdForSport(pred.sport);
+    if (!spId) {
+      unmatched.push({
+        pred,
+        status: 'EVENT_NOT_FOUND',
+        matchConfidence: 0,
+        matchDetails: `Sport "${pred.sport}" is not mapped to a SportyBet Nigeria catalog.`,
+        notFoundReasonCode: 'UNSUPPORTED_SPORT',
+        notes: `Sport "${pred.sport}" cannot be matched on SportyBet Nigeria (UNSUPPORTED_SPORT).`,
+      });
+      continue;
+    }
     if (!sportybetReachable) {
       unmatched.push({
         pred,
         status: 'UNVERIFIED',
         matchConfidence: null,
         matchDetails: null,
+        notFoundReasonCode: null,
         notes: 'SportyBet Nigeria odds feed unavailable during scan; manual verification required.',
       });
       continue;
     }
-    const spId = sportybetSportIdForSport(pred.sport);
-    const pool = spId ? eventsBySport.get(spId) ?? [] : [];
+    const pool = eventsBySport.get(spId) ?? [];
     const detailedMatch = matchSportyBetEventDetailed(pred, pool);
     if (!detailedMatch.event) {
       unmatched.push({
@@ -516,7 +546,8 @@ export async function verifyPredictionsOnSportyBet(params: {
         status: 'EVENT_NOT_FOUND',
         matchConfidence: detailedMatch.confidence,
         matchDetails: detailedMatch.details,
-        notes: `Fixture "${pred.fixture}" not matched on SportyBet Nigeria for ${params.dateKey}. ${detailedMatch.details}`,
+        notFoundReasonCode: detailedMatch.notFoundReasonCode ?? 'LEAGUE_NOT_LISTED',
+        notes: `Fixture "${pred.fixture}" not matched on SportyBet Nigeria for ${params.dateKey} (${detailedMatch.notFoundReasonCode ?? 'LEAGUE_NOT_LISTED'}). ${detailedMatch.details}`,
       });
     } else {
       eventPairs.push({
@@ -560,6 +591,7 @@ export async function verifyPredictionsOnSportyBet(params: {
     matchConfidence: number | null;
     matchDetails: string | null;
     availabilityStatus: MatchedCandidate['availabilityStatus'];
+    notFoundReasonCode: EventNotFoundReasonCode | null;
     notes: string;
   }> = unmatched.map((u) => ({
     prediction: u.pred,
@@ -575,6 +607,7 @@ export async function verifyPredictionsOnSportyBet(params: {
     matchConfidence: u.matchConfidence,
     matchDetails: u.matchDetails,
     availabilityStatus: u.status,
+    notFoundReasonCode: u.notFoundReasonCode,
     notes: u.notes,
   }));
 
@@ -613,6 +646,10 @@ export async function verifyPredictionsOnSportyBet(params: {
         marketOutcomeOdds: mapped.marketOutcomeOdds,
         marketProbability: mapped.marketProbability ?? null,
         marketUncertainty: mapped.marketUncertainty ?? null,
+        marketMargin: mapped.marketMargin ?? null,
+        expectedReturnPer100: mapped.expectedReturnPer100 ?? null,
+        pushProbability: mapped.pushProbability ?? null,
+        deVigMethod: mapped.deVigMethod ?? null,
         exactBookDeVig: mapped.exactBookDeVig,
         notes: mapped.notes,
       });
@@ -631,6 +668,7 @@ export async function verifyPredictionsOnSportyBet(params: {
         matchConfidence,
         matchDetails,
         availabilityStatus: mapped.status,
+        notFoundReasonCode: mapped.status === 'MARKET_UNAVAILABLE' ? 'MARKET_NOT_OFFERED' : null,
         notes: mapped.notes,
       });
     }

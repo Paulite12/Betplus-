@@ -2005,8 +2005,100 @@ async function startServer() {
         return;
       }
       const limit = Math.max(1, Math.min(50, Number(req.query.limit ?? 25) || 25));
-      const predictions = await getAnalyzedPredictionsByDate(dateKey);
-      const rankedSingles = rankQualifiedSingles(predictions, limit);
+      const [predictions, verifications, snapshots] = await Promise.all([
+        getAnalyzedPredictionsByDate(dateKey),
+        getSportyBetVerificationsByDate(dateKey),
+        getLatestOddsSnapshotsByDate(dateKey),
+      ]);
+      const predById = new Map(predictions.map((p) => [p.id, p]));
+      const verifById = new Map(verifications.map((v) => [v.predictionId, v]));
+
+      const valueSingles = rankQualifiedSingles(predictions, limit).map((s) => {
+        const snap = snapshots.get(s.predictionId);
+        const verif = verifById.get(s.predictionId);
+        const pushProb = snap?.pushProbability ?? verif?.pushProbability ?? null;
+        const ret100 =
+          pushProb !== null
+            ? Number((100 * (s.pCons * (1 - pushProb) * s.odds + pushProb)).toFixed(2))
+            : Number((100 * s.pCons * s.odds).toFixed(2));
+        return {
+          ...s,
+          expectedReturnPer100: ret100,
+          marketMargin: snap?.marketMargin ?? verif?.marketMargin ?? null,
+          marketUncertainty: snap?.marketUncertainty ?? verif?.marketUncertainty ?? null,
+          pushProbability: pushProb,
+          deVigMethod: snap?.deVigMethod ?? verif?.deVigMethod ?? null,
+          probabilitySource: 'MODEL_BLEND' as const,
+          probabilityLabel: 'model-blend',
+          lane: 'VALUE' as const,
+        };
+      });
+      const seenIds = new Set(valueSingles.map((s) => s.predictionId));
+
+      const marketSingles = verifications
+        .filter((v) => {
+          if (seenIds.has(v.predictionId)) return false;
+          if (v.availabilityStatus !== 'VERIFIED' && v.availabilityStatus !== 'ODDS_CHANGED') return false;
+          if (!v.sportybetOdds || v.sportybetOdds < 1.05) return false;
+          const p = predById.get(v.predictionId);
+          if (!p || p.status !== 'PENDING' || p.decision === 'REJECTED') return false;
+          const mp = snapshots.get(v.predictionId)?.marketProbability ?? v.marketProbability;
+          return typeof mp === 'number' && Number.isFinite(mp);
+        })
+        .map((v) => {
+          const p = predById.get(v.predictionId)!;
+          const snap = snapshots.get(v.predictionId);
+          const odds = snap?.sportybetOdds ?? v.sportybetOdds!;
+          const mp = snap?.marketProbability ?? v.marketProbability!;
+          const unc = snap?.marketUncertainty ?? v.marketUncertainty ?? 0.035;
+          const margin = snap?.marketMargin ?? v.marketMargin ?? null;
+          const pushProb = snap?.pushProbability ?? v.pushProbability ?? null;
+          const deVigMethod = snap?.deVigMethod ?? v.deVigMethod ?? null;
+          const ret100 =
+            snap?.expectedReturnPer100 ??
+            v.expectedReturnPer100 ??
+            (pushProb !== null
+              ? Number((100 * (mp * (1 - pushProb) * odds + pushProb)).toFixed(2))
+              : Number((100 * mp * odds).toFixed(2)));
+          const pCons = Number(Math.max(0.01, Math.min(0.98, mp - unc)).toFixed(4));
+          const evRaw = Number((ret100 / 100 - 1).toFixed(4));
+          const evCons =
+            pushProb !== null
+              ? Number((pCons * (1 - pushProb) * odds + pushProb - 1).toFixed(4))
+              : Number((pCons * odds - 1).toFixed(4));
+          return {
+            predictionId: p.id,
+            fixture: p.fixture,
+            sport: p.sport,
+            competition: p.competition,
+            startTime: p.startTime,
+            market: p.market,
+            selection: p.ourSelection,
+            odds,
+            pRaw: mp,
+            pCons,
+            evCons,
+            expectedReturnPer100: ret100,
+            marketMargin: margin,
+            marketUncertainty: unc,
+            pushProbability: pushProb,
+            deVigMethod,
+            probabilitySource: 'MARKET_BASED' as const,
+            probabilityLabel: 'market-based (not independent)',
+            lane: 'SUPPORTED' as const,
+            evidenceLevel: p.evidenceLevel ?? 'L0',
+            tier: p.tier ?? 'TIER_C',
+            calibrationLabel: 'market-based (not independent)',
+            score: Number((ret100 - (margin ?? 0.06) * 200 + evRaw * 10).toFixed(4)),
+          };
+        })
+        .sort((a, b) => {
+          const retDiff = (b.expectedReturnPer100 ?? 0) - (a.expectedReturnPer100 ?? 0);
+          if (Math.abs(retDiff) >= 0.5) return retDiff;
+          return (a.marketMargin ?? 1) - (b.marketMargin ?? 1);
+        });
+
+      const rankedSingles = [...valueSingles, ...marketSingles].slice(0, limit);
       res.json({ ok: true, dateKey, count: rankedSingles.length, singles: rankedSingles });
     })
   );

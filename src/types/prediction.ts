@@ -682,6 +682,21 @@ export type BookingCodeStatus =
   | 'FAILED'
   | 'UNAVAILABLE';
 
+export type EventNotFoundReasonCode =
+  | 'LEAGUE_NOT_LISTED'
+  | 'KICKOFF_MISMATCH'
+  | 'TEAM_ALIAS'
+  | 'MARKET_NOT_OFFERED'
+  | 'UNSUPPORTED_SPORT'
+  | 'DATE_WINDOW_MISMATCH';
+
+export type DeVigMethod =
+  | '1X2_DERIVED'
+  | 'TOTAL_2_NORM'
+  | 'STANDARD_BOOK'
+  | 'DNB_CONDITIONAL'
+  | 'FALLBACK_OVERROUND';
+
 export interface SportyBetVerificationRecord {
   id: string;
   dateKey: string;
@@ -707,10 +722,15 @@ export interface SportyBetVerificationRecord {
   matchConfidence?: number | null;
   matchDetails?: string | null;
   availabilityStatus: SportyBetAvailabilityStatus;
+  notFoundReasonCode?: EventNotFoundReasonCode | null;
   marketOutcomeOdds?: number[];
   marketProbability?: number | null;
   marketUncertainty?: number | null;
   marketPCons?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
   exactBookDeVig?: boolean;
   probabilitySource?: 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
   blendWeight?: number | null;
@@ -1221,6 +1241,10 @@ export interface OddsSnapshotRecord {
   marketOutcomeOdds?: number[];
   marketProbability?: number | null;
   marketUncertainty?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
   exactBookDeVig?: boolean;
   fetchedAt: string;
   expiresAt: string;
@@ -1293,6 +1317,11 @@ export interface Stage4TicketLeg {
   probabilityLabel?: string | null;
   marketProbability?: number | null;
   marketUncertainty?: number | null;
+  marketMargin?: number | null;
+  expectedReturnPer100?: number | null;
+  hitProbability?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
   blendWeight?: number | null;
 }
 
@@ -1399,6 +1428,10 @@ export interface Stage4Ticket {
   correlationHaircut: number;
   expectedValue: number;
   evCons?: number;
+  expectedReturnPer100?: number | null;
+  avgMarketMargin?: number | null;
+  maxMarketMargin?: number | null;
+  hitProbability?: number | null;
   evidenceQuality?: string;
   supportedLegCount?: number;
   expiresAt?: string | null;
@@ -1437,6 +1470,14 @@ export interface RankedSingleCandidate {
   pCons: number;
   evRaw: number;
   evCons: number;
+  expectedReturnPer100?: number | null;
+  marketMargin?: number | null;
+  marketUncertainty?: number | null;
+  pushProbability?: number | null;
+  deVigMethod?: DeVigMethod | null;
+  probabilitySource?: 'MODEL_BLEND' | 'MARKET_BASED' | 'MODEL_ONLY';
+  probabilityLabel?: string | null;
+  lane?: TicketLane;
   evidenceLevel: EvidenceLevel;
   tier: QualificationTier;
   compositeScore: number;

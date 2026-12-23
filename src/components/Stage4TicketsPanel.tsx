@@ -456,7 +456,7 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
         </section>
       )}
 
-      {/* Ranked Singles Section */}
+      {/* Best Singles Section */}
       <section
         data-testid="ranked-singles-section"
         className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden"
@@ -464,10 +464,10 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
         <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Ranked Singles ({singles.length})
+              Best Singles ({singles.length})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Highest-ranked individual multi-sport selections under independent conservative probability and EV gates.
+              Individual multi-sport singles ranked by expected return per 100 staked and lowest bookmaker margin. Market-based entries are clearly labelled as not independent.
             </p>
           </div>
           <button
@@ -482,60 +482,94 @@ export function Stage4TicketsPanel({ dateKey, stage4Tickets }: Stage4TicketsPane
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full min-w-[780px] text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
               <tr>
-                <th className="px-4 py-2.5 font-medium">Rank</th>
+                <th className="px-4 py-2.5 font-medium whitespace-nowrap">Rank</th>
                 <th className="px-3 py-2.5 font-medium">Fixture</th>
                 <th className="px-3 py-2.5 font-medium">Market &amp; Selection</th>
-                <th className="px-3 py-2.5 font-medium">Evidence / Tier</th>
-                <th className="px-3 py-2.5 font-medium text-right">pCons</th>
-                <th className="px-3 py-2.5 font-medium text-right">Odds</th>
-                <th className="px-4 py-2.5 font-medium text-right">evCons</th>
+                <th className="px-3 py-2.5 font-medium whitespace-nowrap">Source / Lane</th>
+                <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Hit Prob</th>
+                <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Margin</th>
+                <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Odds</th>
+                <th className="px-4 py-2.5 font-medium text-right whitespace-nowrap">E[Return]/100</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {singles.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
+                  <td colSpan={8} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
                     {singlesLoading
-                      ? 'Loading ranked singles...'
-                      : 'No qualified ranked singles available for this date yet. Run a scan when PostgreSQL is connected.'}
+                      ? 'Loading best singles...'
+                      : 'No SportyBet-matched singles available for this date yet. Run Verify Candidates to populate live prices and margins.'}
                   </td>
                 </tr>
               ) : (
-                singles.map((s, idx) => (
-                  <tr key={s.predictionId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5 font-mono tabular-nums text-slate-500">#{idx + 1}</td>
-                    <td className="px-3 py-2.5">
-                      <div className="font-medium text-slate-900 dark:text-white">{s.fixture}</div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {s.sport} · {s.competition} · {s.startTime} WAT
-                      </div>
-                    </td>
-                    <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200">
-                      {s.market}: <span className="font-medium">{s.selection}</span>
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300">
-                      {s.evidenceLevel} · {s.tier}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-900 dark:text-white">
-                      {formatPercent(s.pCons)}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-900 dark:text-white">
-                      {formatOdds(s.odds)}
-                    </td>
-                    <td
-                      className={`px-4 py-2.5 text-right font-mono tabular-nums font-semibold ${
-                        s.evCons >= 0
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-rose-700 dark:text-rose-400'
-                      }`}
-                    >
-                      {formatEv(s.evCons)}
-                    </td>
-                  </tr>
-                ))
+                singles.map((s, idx) => {
+                  const ret100 =
+                    typeof s.expectedReturnPer100 === 'number'
+                      ? s.expectedReturnPer100
+                      : Number((100 * s.pRaw * s.odds).toFixed(1));
+                  const isMarketBased = s.probabilitySource === 'MARKET_BASED';
+                  return (
+                    <tr key={s.predictionId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-2.5 font-mono tabular-nums text-slate-500">#{idx + 1}</td>
+                      <td className="px-3 py-2.5">
+                        <div className="font-medium text-slate-900 dark:text-white">{s.fixture}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {s.sport} · {s.competition} · {s.startTime} WAT
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200">
+                        <div>
+                          {s.market}: <span className="font-medium">{s.selection}</span>
+                        </div>
+                        {s.deVigMethod && (
+                          <div className="text-[10px] font-mono text-slate-400">{s.deVigMethod}</div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-[11px]">
+                        <div
+                          className={`font-semibold ${
+                            isMarketBased
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {s.lane ?? 'VALUE'} · {isMarketBased ? 'market-based (not independent)' : s.probabilityLabel ?? 'model-blend'}
+                        </div>
+                        <div className="font-mono text-slate-500 dark:text-slate-400">
+                          {s.evidenceLevel} · {s.tier}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                        <div>{formatPercent(s.pRaw)}</div>
+                        {typeof s.marketUncertainty === 'number' && (
+                          <div className="text-[10px] text-slate-400">
+                            ±{(s.marketUncertainty * 100).toFixed(1)}%
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {typeof s.marketMargin === 'number' ? `${(s.marketMargin * 100).toFixed(2)}%` : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatOdds(s.odds)}
+                      </td>
+                      <td
+                        className={`px-4 py-2.5 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                          ret100 >= 100
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : ret100 >= 90
+                              ? 'text-slate-900 dark:text-white'
+                              : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {ret100.toFixed(1)}/100
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
