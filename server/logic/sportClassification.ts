@@ -109,9 +109,11 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   // Football
   'premier league': 'Football',
   'english premier league': 'Football',
+  'england premier league': 'Football',
   'epl': 'Football',
   'championship': 'Football',
   'efl championship': 'Football',
+  'england championship': 'Football',
   'league one': 'Football',
   'league two': 'Football',
   'fa cup': 'Football',
@@ -264,6 +266,21 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'saudi arabia super cup': 'Football',
   'world cup': 'Football',
   'africa cup of nations': 'Football',
+  'pro league u23': 'Football',
+  'uae pro league u23': 'Football',
+  'stars league': 'Football',
+  'iraq stars league': 'Football',
+  'iwl': 'Football',
+  'iwl women': 'Football',
+  'liga alef': 'Football',
+  'liga alef south': 'Football',
+  'liga alef north': 'Football',
+  'emir cup': 'Football',
+  'kuwait emir cup': 'Football',
+  'state cup': 'Football',
+  'israel state cup': 'Football',
+  'ligi kuu bara': 'Football',
+  'tanzania ligi kuu bara': 'Football',
 
   // Basketball
   'nba': 'Basketball',
@@ -460,39 +477,67 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'pga tour': 'Golf',
 };
 
-function lookupExactCompetition(rawCompetition: string): string | null {
+const AMBIGUOUS_CROSS_SPORT_TITLES = new Set([
+  'premier league',
+  'championship',
+  'league one',
+  'league two',
+  'serie a',
+  'super league',
+  'pro league',
+  'national league',
+  'premiere division',
+]);
+
+function lookupExactCompetitionDetailed(
+  rawCompetition: string
+): { sport: string; isStrippedGenericTitle: boolean } | null {
   if (!rawCompetition.trim()) return null;
   const fullNorm = normalizeCompetitionName(rawCompetition);
   if (RAW_COMPETITION_DICTIONARY[fullNorm]) {
-    return RAW_COMPETITION_DICTIONARY[fullNorm];
+    return { sport: RAW_COMPETITION_DICTIONARY[fullNorm], isStrippedGenericTitle: false };
   }
-  const withoutCountry = rawCompetition.includes(':')
+  const hasCountryPrefix = rawCompetition.includes(':');
+  const withoutCountry = hasCountryPrefix
     ? normalizeCompetitionName(rawCompetition.split(':').slice(1).join(':'))
     : '';
   if (withoutCountry && RAW_COMPETITION_DICTIONARY[withoutCountry]) {
-    return RAW_COMPETITION_DICTIONARY[withoutCountry];
+    return {
+      sport: RAW_COMPETITION_DICTIONARY[withoutCountry],
+      isStrippedGenericTitle: hasCountryPrefix && AMBIGUOUS_CROSS_SPORT_TITLES.has(withoutCountry),
+    };
   }
   // Also handle doubled country prefixes (e.g. "Northern Ireland: NORTHERN IRELAND: NIFL Premiership")
   // and trailing tournament round/stage suffixes like " - Quarter-finals", " - Promotion", or "(clay)"
-  const rawAfterColon = rawCompetition.includes(':')
+  const rawAfterColon = hasCountryPrefix
     ? rawCompetition.split(':').slice(1).join(':')
     : rawCompetition;
-  const rawAfterLastColon = rawCompetition.includes(':')
+  const rawAfterLastColon = hasCountryPrefix
     ? rawCompetition.split(':').slice(-1)[0]
     : rawCompetition;
   for (const candidate of [rawAfterColon, rawAfterLastColon]) {
     const normCand = normalizeCompetitionName(candidate);
     if (normCand && RAW_COMPETITION_DICTIONARY[normCand]) {
-      return RAW_COMPETITION_DICTIONARY[normCand];
+      return {
+        sport: RAW_COMPETITION_DICTIONARY[normCand],
+        isStrippedGenericTitle: hasCountryPrefix && AMBIGUOUS_CROSS_SPORT_TITLES.has(normCand),
+      };
     }
     const strippedParen = normalizeCompetitionName(
       candidate.replace(/\([^)]*\)/g, '').replace(/\s+-\s+.+$/, '')
     );
     if (strippedParen && RAW_COMPETITION_DICTIONARY[strippedParen]) {
-      return RAW_COMPETITION_DICTIONARY[strippedParen];
+      return {
+        sport: RAW_COMPETITION_DICTIONARY[strippedParen],
+        isStrippedGenericTitle: hasCountryPrefix && AMBIGUOUS_CROSS_SPORT_TITLES.has(strippedParen),
+      };
     }
   }
   return null;
+}
+
+function lookupExactCompetition(rawCompetition: string): string | null {
+  return lookupExactCompetitionDetailed(rawCompetition)?.sport ?? null;
 }
 
 function resolveCanonicalLabelToSport(label: string): string | null {
@@ -652,7 +697,9 @@ export function classifySport(input: ClassifySportInput): ClassifySportResult {
   const marketText = cleanText([input.rawMarket, input.rawSelection].filter(Boolean).join(' '));
 
   // Priority 3 check upfront so specific competition traps override noisy section/icon labels
-  const exactCompSport = league ? lookupExactCompetition(league) : null;
+  const exactCompMatch = league ? lookupExactCompetitionDetailed(league) : null;
+  const exactCompSport = exactCompMatch?.sport ?? null;
+  const isStrippedGenericComp = exactCompMatch?.isStrippedGenericTitle ?? false;
   const compKeywordTrap = league ? detectKeywordTrapOrSpecificSport(league) : null;
   const competitionSport = exactCompSport ?? compKeywordTrap?.sport ?? null;
 
@@ -729,6 +776,13 @@ export function classifySport(input: ClassifySportInput): ClassifySportResult {
         evidence.push(`competition_override:${league}->${refined}`);
         return finalizeStage3Result(refined, 'HIGH', evidence);
       }
+      // Country-prefixed generic league titles (e.g. "Bahrain: Premier League", "Kazakhstan: Championship")
+      // exist in Basketball/Ice Hockey/Handball too — trust explicit adapter section sport rather than
+      // flagging a false conflict against Football's bare "premier league"/"championship" entry.
+      if (isStrippedGenericComp && !compKeywordTrap) {
+        evidence.push(`generic_title_deferred:${league}`);
+        return finalizeStage3Result(adapterSport, 'HIGH', evidence);
+      }
       // Genuine cross-sport mismatch between adapter section and explicit competition
       evidence.push(`conflict:adapter=${adapterSport}_vs_competition=${competitionSport}(${league})`);
       return { sport: 'Unknown', status: 'AMBIGUOUS', confidence: 'LOW', evidence };
@@ -746,6 +800,12 @@ export function classifySport(input: ClassifySportInput): ClassifySportResult {
         `competition_override:${league}->${refined}`,
       ]);
     }
+    if (isStrippedGenericComp && !compKeywordTrap) {
+      return finalizeStage3Result(labelSport, 'HIGH', [
+        ...labelEvidence,
+        `generic_title_deferred:${league}`,
+      ]);
+    }
     return {
       sport: 'Unknown',
       status: 'AMBIGUOUS',
@@ -758,6 +818,22 @@ export function classifySport(input: ClassifySportInput): ClassifySportResult {
 
   // Priority 3: exact competition dictionary or explicit competition trap
   if (exactCompSport) {
+    // If the competition only matched a country-stripped generic title (e.g. "Bahrain: Premier League")
+    // and the market shows an unmistakable Basketball large spread (>= 7.5 pts), prefer Basketball.
+    if (
+      isStrippedGenericComp &&
+      !compKeywordTrap &&
+      exactCompSport === 'Football' &&
+      /\b(handicap|spread)\b/i.test(marketText) &&
+      /(?:^|[\s(])[+-](?:[7-9]|[1-9]\d)(?:\.5)\b/.test(marketText) &&
+      !/\b(rugby|american\s+football|nfl|handball|baseball|hockey)\b/i.test(`${league} ${sectionName} ${sportHint}`)
+    ) {
+      return finalizeStage3Result('Basketball', 'MEDIUM', [
+        ...labelEvidence,
+        'keyword:basketball_large_spread',
+        `generic_title_deferred:${league}`,
+      ]);
+    }
     return finalizeStage3Result(exactCompSport, 'HIGH', [
       ...labelEvidence,
       `competition_dict:${league}->${exactCompSport}`,
@@ -781,9 +857,23 @@ export function classifySport(input: ClassifySportInput): ClassifySportResult {
     return finalizeStage3Result(keywordMatch.sport, 'MEDIUM', [keywordMatch.evidence]);
   }
 
-  // Market-only Football clues (BTTS, Clean Sheet, Win to Nil) when no other sport signal exists
+  // Market-only Football clues (BTTS, Clean Sheet, Win to Nil, explicit Goals O/U) when no other sport signal exists
   if (/\b(btts|both\s+teams\s+to\s+score|clean\s+sheet|win\s+to\s+nil|win\s+either\s+half|win\s+both\s+halves)\b/i.test(marketText)) {
     return finalizeStage3Result('Football', 'MEDIUM', ['keyword:football_exclusive_market']);
+  }
+  if (
+    /\b(?:(?:over|under)\s+\d+(?:\.5)\s+goals|result\s*&\s*total\s+goals)\b/i.test(marketText) &&
+    !/\b(hockey|handball|futsal|beach\s+soccer|water\s+polo|floorball)\b/i.test(`${league} ${sectionName} ${sportHint}`)
+  ) {
+    return finalizeStage3Result('Football', 'MEDIUM', ['keyword:football_goals_market']);
+  }
+  // Market-only Basketball large point spread (>= 7.5 points) when no other sport signal exists
+  if (
+    /\b(handicap|spread)\b/i.test(marketText) &&
+    /(?:^|[\s(])[+-](?:[7-9]|[1-9]\d)(?:\.5)\b/.test(marketText) &&
+    !/\b(rugby|american\s+football|nfl|handball|baseball|hockey)\b/i.test(`${league} ${sectionName} ${sportHint}`)
+  ) {
+    return finalizeStage3Result('Basketball', 'MEDIUM', ['keyword:basketball_large_spread']);
   }
 
   // Market-only Tennis / Basketball / Baseball units (when unambiguous)

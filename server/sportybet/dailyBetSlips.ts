@@ -1,0 +1,688 @@
+import crypto from 'node:crypto';
+import type {
+  AnalyzedPrediction,
+  OddsSnapshotRecord,
+  SportyBetVerificationRecord,
+  Stage4RiskProfile,
+  Stage4TargetTier,
+  Stage4Ticket,
+  Stage4TicketLeg,
+} from '../../src/types/prediction';
+import {
+  getLagosDateKey,
+  getLagosTimeMinutes,
+  isFixtureAlreadyStarted,
+} from '../logic/marketMath';
+import { hasConfirmedResultTracking } from '../engine/supportedLane';
+import { ACTIVE_POLICY_VERSION } from '../engine/eligibilityService';
+import { ACTIVE_MODEL_VERSION } from '../modelVersion';
+import { computeLegSetHash } from './ticketEngine';
+
+export const MAX_DAILY_SLIP_EVENT_EXPOSURE = 2;
+export const MIN_DAILY_SLIP_ODDS = 1.05;
+export const JACKPOT_STAKE_NGN = 100;
+export const BIG_ODDS_MAX_LEGS_CAP = 35;
+
+export type DailySlipTierKey =
+  | 'DAILY_BEST_SELECTION'
+  | 'DAILY_TWO_ODDS'
+  | 'DAILY_THREE_TO_FIVE_ODDS'
+  | 'DAILY_TEN_ODDS'
+  | 'DAILY_MAXIMUM_ODDS'
+  | 'DAILY_HUNDRED_ODDS'
+  | 'DAILY_JACKPOT';
+
+export interface DailySlipSpec {
+  tierKey: DailySlipTierKey;
+  label: string;
+  riskProfile: Stage4RiskProfile;
+  minOdds: number;
+  maxOdds: number;
+  maxLegs: number;
+  preferredMinProb: number;
+  fallbackMinProb: number;
+  minLegOdds: number;
+  maxLegOdds: number;
+  description: string;
+  /** True for big-odds / ₦100 jackpot slips built on their own distinct-match lane. */
+  isBigOddsLane?: boolean;
+}
+
+export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
+  {
+    tierKey: 'DAILY_BEST_SELECTION',
+    label: 'Best Selection',
+    riskProfile: 'LOW_RISK',
+    minOdds: 1.12,
+    maxOdds: 2.0,
+    maxLegs: 2,
+    preferredMinProb: 0.68,
+    fallbackMinProb: 0.55,
+    minLegOdds: 1.12,
+    maxLegOdds: 1.85,
+    description: 'Strongest high-probability, lowest-margin pick (or tight pair) for the day.',
+  },
+  {
+    tierKey: 'DAILY_TWO_ODDS',
+    label: '2 Odds',
+    riskProfile: 'LOW_RISK',
+    minOdds: 1.75,
+    maxOdds: 2.6,
+    maxLegs: 3,
+    preferredMinProb: 0.55,
+    fallbackMinProb: 0.45,
+    minLegOdds: 1.12,
+    maxLegOdds: 2.2,
+    description: 'Balanced 2-odds target built from distinct verified fixtures.',
+  },
+  {
+    tierKey: 'DAILY_THREE_TO_FIVE_ODDS',
+    label: '3–5 Odds',
+    riskProfile: 'MODERATE_RISK',
+    minOdds: 3.0,
+    maxOdds: 5.5,
+    maxLegs: 4,
+    preferredMinProb: 0.48,
+    fallbackMinProb: 0.40,
+    minLegOdds: 1.14,
+    maxLegOdds: 2.4,
+    description: 'Moderate-risk 3–5 odds accumulator prioritising lower bookmaker margin.',
+  },
+  {
+    tierKey: 'DAILY_TEN_ODDS',
+    label: '10 Odds',
+    riskProfile: 'MODERATE_RISK',
+    minOdds: 8.5,
+    maxOdds: 13.5,
+    maxLegs: 7,
+    preferredMinProb: 0.42,
+    fallbackMinProb: 0.30,
+    minLegOdds: 1.15,
+    maxLegOdds: 3.6,
+    description: 'Diversified 10-odds accumulator capped at 2 appearances per fixture.',
+  },
+  {
+    tierKey: 'DAILY_MAXIMUM_ODDS',
+    label: 'Maximum Odds',
+    riskProfile: 'MODERATE_RISK',
+    minOdds: 10.0,
+    maxOdds: 100000.0,
+    maxLegs: BIG_ODDS_MAX_LEGS_CAP,
+    preferredMinProb: 0.42,
+    fallbackMinProb: 0.30,
+    minLegOdds: 1.15,
+    maxLegOdds: 3.5,
+    description: 'Largest reasonable multi-leg accumulator built from all eligible verified matches (can reach 1,000x+ when enough quality picks exist).',
+  },
+  {
+    tierKey: 'DAILY_HUNDRED_ODDS',
+    label: '100 Odds',
+    riskProfile: 'CALCULATED_RISK',
+    minOdds: 75.0,
+    maxOdds: 180.0,
+    maxLegs: 18,
+    preferredMinProb: 0.42,
+    fallbackMinProb: 0.30,
+    minLegOdds: 1.20,
+    maxLegOdds: 3.6,
+    isBigOddsLane: true,
+    description: 'High-upside ~100-odds ticket built from distinct verified matches with solid accuracy and controlled margin.',
+  },
+  {
+    tierKey: 'DAILY_JACKPOT',
+    label: '₦100 Jackpot',
+    riskProfile: 'CALCULATED_RISK',
+    minOdds: 10000.0,
+    maxOdds: 500000.0,
+    maxLegs: BIG_ODDS_MAX_LEGS_CAP,
+    preferredMinProb: 0.38,
+    fallbackMinProb: 0.25,
+    minLegOdds: 1.25,
+    maxLegOdds: 4.5,
+    isBigOddsLane: true,
+    description: 'Small-stake ₦100 jackpot chasing ₦1M+ from reasonable distinct verified matches (one pick per match, high variance).',
+  },
+];
+
+export const DAILY_BIG_ODDS_TIER_KEYS: ReadonlySet<string> = new Set(
+  DAILY_SLIP_SPECS.filter((s) => s.isBigOddsLane).map((s) => s.tierKey)
+);
+
+export function formatNgnCompact(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '₦0';
+  if (amount >= 1_000_000) return `₦${(amount / 1_000_000).toFixed(2)}M`;
+  return `₦${Math.round(amount).toLocaleString('en-NG')}`;
+}
+
+export const DAILY_SLIP_TIER_KEYS: ReadonlySet<string> = new Set(
+  DAILY_SLIP_SPECS.map((s) => s.tierKey)
+);
+
+export function isDailyAutoSlipTicket(ticket: Pick<Stage4Ticket, 'targetTier' | 'id'>): boolean {
+  return (
+    DAILY_SLIP_TIER_KEYS.has(String(ticket.targetTier)) ||
+    ticket.id.startsWith('daily_')
+  );
+}
+
+interface PoolCandidate {
+  prediction: AnalyzedPrediction;
+  verification: SportyBetVerificationRecord;
+  snapshotId: string;
+  eventKey: string;
+  odds: number;
+  pRaw: number;
+  pCons: number;
+  marketMargin: number | null;
+  expectedReturnPer100: number;
+  resultsTrackingAvailable: boolean;
+  isMarketBased: boolean;
+}
+
+function getNormalizedEventKey(
+  v: SportyBetVerificationRecord,
+  p?: AnalyzedPrediction
+): string {
+  if (v.sportybetEventId && v.sportybetEventId.trim().length > 0) {
+    return v.sportybetEventId.trim();
+  }
+  const raw = (v.fixture || `${p?.homeTeam ?? ''} vs ${p?.awayTeam ?? ''}`)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return `fixture:${raw}`;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+/** Keeps tiny jackpot probabilities accurate instead of rounding to 0. */
+function roundProb(n: number): number {
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (n >= 0.005) return round4(n);
+  return Math.round(n * 1_000_000) / 1_000_000;
+}
+
+function buildDeterministicTicketId(dateKey: string, tierKey: DailySlipTierKey): string {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`daily_auto::${dateKey}::${tierKey}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `daily_${hash}`;
+}
+
+function scoreCandidateForSlip(
+  cand: PoolCandidate,
+  spec: DailySlipSpec,
+  exposure: number,
+  currentOdds: number
+): number {
+  // Always strongly prefer games that haven't been used in another daily slip yet
+  let score = -exposure * 40;
+  // Reward expected return per 100 staked (less bookmaker vigorish = better)
+  score += (cand.expectedReturnPer100 - 80) * 1.1;
+  // Reward lower market margin directly
+  if (cand.marketMargin !== null) {
+    score -= cand.marketMargin * 80;
+  }
+  // Reward higher probability on conservative / best-selection slips;
+  // for big-odds / jackpot slips, balance solid probability with meaningful odds multiplier
+  if (spec.isBigOddsLane) {
+    score += cand.pRaw * 16 + Math.min(cand.odds, 3.2) * 8;
+  } else if (spec.tierKey === 'DAILY_BEST_SELECTION' || spec.tierKey === 'DAILY_TWO_ODDS') {
+    score += cand.pRaw * 25;
+  } else {
+    score += cand.pRaw * 10;
+  }
+  // Smart accuracy-odds sweet spot: 1.25–1.95 odds, margin <= 8%, hit prob >= 50%.
+  // Keep lighter on Best Selection so ultra-safe higher-probability picks still win there.
+  const inSweetSpot =
+    cand.odds >= 1.25 &&
+    cand.odds <= 1.95 &&
+    cand.pRaw >= 0.5 &&
+    (cand.marketMargin === null || cand.marketMargin <= 0.08);
+  if (inSweetSpot) {
+    score += spec.isBigOddsLane ? 10 : spec.tierKey === 'DAILY_BEST_SELECTION' ? 3 : 8;
+  }
+  // Slight nudge toward picks that help hit the slip target cleanly without over-shooting
+  const remainingRatio = spec.minOdds / Math.max(1, currentOdds);
+  if (remainingRatio > 1.0 && cand.odds >= 1.18 && cand.odds <= Math.max(2.2, remainingRatio * 1.15)) {
+    score += 4;
+  }
+  // Slightly prefer games with confirmed automated result settlement
+  if (cand.resultsTrackingAvailable) {
+    score += 3;
+  }
+  return score;
+}
+
+function buildLegsFromCandidates(
+  ticketId: string,
+  chosen: PoolCandidate[]
+): Stage4TicketLeg[] {
+  return chosen.map((c, idx) => {
+    const legId = crypto
+      .createHash('sha256')
+      .update(`${ticketId}::${c.prediction.id}::${idx + 1}`)
+      .digest('hex')
+      .slice(0, 16);
+    const trackingAvailable = c.resultsTrackingAvailable;
+    const lossRate = round4(Math.max(0, 1 - c.pCons));
+    return {
+      id: legId,
+      ticketId,
+      legOrder: idx + 1,
+      predictionId: c.prediction.id,
+      predictionRevision: c.prediction.revision ?? 1,
+      sport: c.prediction.sport,
+      competition: c.prediction.competition,
+      fixture: c.verification.fixture || `${c.prediction.homeTeam} vs ${c.prediction.awayTeam}`,
+      startTime: c.verification.startTime || c.prediction.startTime,
+      market: c.prediction.market,
+      selection: c.prediction.ourSelection,
+      pRaw: round4(c.pRaw),
+      pCons: round4(c.pCons),
+      odds: round2(c.odds),
+      oddsSnapshotId: c.snapshotId,
+      sportybetEventId: c.verification.sportybetEventId ?? '',
+      sportybetMarketId: c.verification.sportybetMarketId ?? '',
+      sportybetSpecifier: c.verification.sportybetSpecifier ?? '',
+      sportybetOutcomeId: c.verification.sportybetOutcomeId ?? '',
+      correlationGroup: `${c.eventKey}`,
+      legExplanation: c.isMarketBased
+        ? `Market-based verified SportyBet price @ ${c.odds.toFixed(2)} (E[Return] ${c.expectedReturnPer100.toFixed(1)}/100${c.marketMargin !== null ? `, margin ${(c.marketMargin * 100).toFixed(2)}%` : ''}).`
+        : `Verified SportyBet pick @ ${c.odds.toFixed(2)} (E[Return] ${c.expectedReturnPer100.toFixed(1)}/100).`,
+      lane: c.isMarketBased ? 'SUPPORTED' : 'VALUE',
+      laneLabel: c.isMarketBased
+        ? 'Supported (market-based, not independent)'
+        : 'Value',
+      probabilitySource: c.isMarketBased ? 'MARKET_BASED' : 'MODEL_ONLY',
+      expectedLossRate: lossRate,
+      marketMargin: c.marketMargin,
+      expectedReturnPer100: round2(c.expectedReturnPer100),
+      deVigMethod: c.verification.deVigMethod ?? null,
+      resultsTrackingAvailable: trackingAvailable,
+      resultsTrackingNote: trackingAvailable ? null : 'results tracking not yet available',
+    };
+  });
+}
+
+export interface EventExposureEntry {
+  eventKey: string;
+  fixture: string;
+  count: number;
+  slipTiers: string[];
+}
+
+export interface BuildDailyFiveSlipsResult {
+  tickets: Stage4Ticket[];
+  eventExposure: EventExposureEntry[];
+  maxExposureObserved: number;
+  eligibleUniqueEvents: number;
+}
+
+/**
+ * Automatically builds the 5 daily SportyBet Bet Slips from verified Desk predictions,
+ * enforcing a hard cap so no single match appears in more than `maxEventExposure` slips
+ * (default: 2) and preferring unused games first so one upset cannot wipe out multiple slips.
+ */
+export function buildDailyFiveSlips(params: {
+  dateKey: string;
+  verifications: SportyBetVerificationRecord[];
+  predictions: AnalyzedPrediction[];
+  snapshots?: Map<string, OddsSnapshotRecord>;
+  maxSelectionsCap?: number;
+  maxEventExposure?: number;
+  now?: Date;
+}): BuildDailyFiveSlipsResult {
+  const now = params.now ?? new Date();
+  const nowDateKey = getLagosDateKey(now);
+  const nowMinutes = getLagosTimeMinutes(now);
+  const maxExposure = Math.max(1, params.maxEventExposure ?? MAX_DAILY_SLIP_EVENT_EXPOSURE);
+  const cap = Math.max(1, params.maxSelectionsCap ?? 12);
+
+  const predMap = new Map(params.predictions.map((p) => [p.id, p]));
+  const bestByEvent = new Map<string, PoolCandidate>();
+  const bestBigOddsByEvent = new Map<string, PoolCandidate>();
+
+  for (const v of params.verifications) {
+    if (v.availabilityStatus !== 'VERIFIED' && v.availabilityStatus !== 'ODDS_CHANGED') {
+      continue;
+    }
+    if (!v.sportybetEventId || !v.sportybetMarketId || !v.sportybetOutcomeId) {
+      continue;
+    }
+    const odds = Number(v.sportybetOdds ?? 0);
+    if (!Number.isFinite(odds) || odds < MIN_DAILY_SLIP_ODDS) {
+      continue;
+    }
+    const pred = predMap.get(v.predictionId);
+    if (!pred) continue;
+    if (pred.decision === 'REJECTED' || pred.confidence === 'REJECTED' || pred.confidence === 'HIGH RISK') {
+      continue;
+    }
+    const startTime = v.startTime || pred.startTime;
+    if (isFixtureAlreadyStarted(params.dateKey, startTime, nowDateKey, nowMinutes, 0)) {
+      continue;
+    }
+
+    const pRaw =
+      typeof v.marketProbability === 'number' && v.marketProbability > 0 && v.marketProbability < 1
+        ? v.marketProbability
+        : Math.min(0.95, Math.max(0.05, 1 / odds * 0.93));
+    const pCons =
+      typeof v.marketPCons === 'number' && v.marketPCons > 0 && v.marketPCons < 1
+        ? v.marketPCons
+        : Math.max(0.01, pRaw - 0.04);
+    const margin =
+      typeof v.marketMargin === 'number' && Number.isFinite(v.marketMargin)
+        ? v.marketMargin
+        : null;
+    const expectedReturnPer100 =
+      typeof v.expectedReturnPer100 === 'number' && Number.isFinite(v.expectedReturnPer100)
+        ? v.expectedReturnPer100
+        : round2(pRaw * odds * 100);
+    const snap = params.snapshots?.get(pred.id);
+    const isMarketBased = pred.decision !== 'PUBLISHED';
+    const trackingAvailable = hasConfirmedResultTracking(
+      pred.sport,
+      pred.market,
+      pred.ourSelection
+    );
+    const eventKey = getNormalizedEventKey(v, pred);
+
+    const cand: PoolCandidate = {
+      prediction: pred,
+      verification: v,
+      snapshotId: snap?.id ?? v.id ?? '',
+      eventKey,
+      odds,
+      pRaw,
+      pCons,
+      marketMargin: margin,
+      expectedReturnPer100,
+      resultsTrackingAvailable: trackingAvailable,
+      isMarketBased,
+    };
+
+    const existing = bestByEvent.get(eventKey);
+    if (!existing) {
+      bestByEvent.set(eventKey, cand);
+    } else {
+      // Keep the single best cashout pick per match (highest E[return], lowest margin, higher pRaw)
+      const betterReturn = cand.expectedReturnPer100 > existing.expectedReturnPer100 + 0.25;
+      const tiedReturnBetterProb =
+        Math.abs(cand.expectedReturnPer100 - existing.expectedReturnPer100) <= 0.25 &&
+        cand.pRaw > existing.pRaw;
+      if (betterReturn || tiedReturnBetterProb) {
+        bestByEvent.set(eventKey, cand);
+      }
+    }
+
+    // For Big Odds & ₦100 Jackpot, prefer the strongest *higher-odds* verified pick
+    // per match that still keeps reasonable accuracy and bookmaker margin.
+    const existingBig = bestBigOddsByEvent.get(eventKey);
+    if (!existingBig) {
+      bestBigOddsByEvent.set(eventKey, cand);
+    } else {
+      const scoreBig = (c: PoolCandidate) => {
+        const marginPenalty = c.marketMargin !== null ? c.marketMargin * 70 : 4;
+        const oddsBonus = c.odds >= 1.25 && c.odds <= 4.0 ? Math.min(c.odds, 3.2) * 14 : 0;
+        const probOk = c.pRaw >= 0.35 ? c.pRaw * 22 : c.pRaw * 8;
+        const sweetSpot =
+          c.odds >= 1.25 &&
+          c.odds <= 1.95 &&
+          c.pRaw >= 0.5 &&
+          (c.marketMargin === null || c.marketMargin <= 0.08)
+            ? 8
+            : 0;
+        return (c.expectedReturnPer100 - 80) * 0.9 + probOk + oddsBonus + sweetSpot - marginPenalty;
+      };
+      if (scoreBig(cand) > scoreBig(existingBig)) {
+        bestBigOddsByEvent.set(eventKey, cand);
+      }
+    }
+  }
+
+  const pool = Array.from(bestByEvent.values());
+  const bigOddsPool = Array.from(bestBigOddsByEvent.values());
+  const eventExposureCount = new Map<string, number>();
+  const eventExposureTiers = new Map<string, string[]>();
+  const eventFixtureName = new Map<string, string>();
+  const usedLegSets = new Set<string>();
+  const tickets: Stage4Ticket[] = [];
+
+  for (const spec of DAILY_SLIP_SPECS) {
+    const isBigOdds = Boolean(spec.isBigOddsLane);
+    const activePool = isBigOdds ? bigOddsPool : pool;
+    const ticketId = buildDeterministicTicketId(params.dateKey, spec.tierKey);
+    const isExtendedMax = spec.tierKey === 'DAILY_MAXIMUM_ODDS';
+    const maxLegs =
+      isBigOdds || isExtendedMax
+        ? Math.min(spec.maxLegs, BIG_ODDS_MAX_LEGS_CAP)
+        : Math.min(spec.maxLegs, cap);
+    const chosen: PoolCandidate[] = [];
+    const chosenEvents = new Set<string>();
+    let combinedOdds = 1;
+    let untrackedCount = 0;
+
+    // Pass 1: preferred probability floor; Pass 2: fallback probability floor if shortfall
+    for (const minProb of [spec.preferredMinProb, spec.fallbackMinProb]) {
+      while (chosen.length < maxLegs && combinedOdds < spec.minOdds) {
+        const eligible = activePool.filter((c) => {
+          if (chosenEvents.has(c.eventKey)) return false;
+          if (!isBigOdds && (eventExposureCount.get(c.eventKey) ?? 0) >= maxExposure) return false;
+          if (c.odds < spec.minLegOdds || c.odds > spec.maxLegOdds) return false;
+          if (c.pRaw < minProb) return false;
+          if (!c.resultsTrackingAvailable && untrackedCount >= 1) return false;
+          if (chosen.length > 0 && combinedOdds * c.odds > spec.maxOdds * 1.15) return false;
+          return true;
+        });
+
+        if (eligible.length === 0) break;
+
+        eligible.sort((a, b) => {
+          const expA = isBigOdds ? 0 : (eventExposureCount.get(a.eventKey) ?? 0);
+          const expB = isBigOdds ? 0 : (eventExposureCount.get(b.eventKey) ?? 0);
+          const sa = scoreCandidateForSlip(a, spec, expA, combinedOdds);
+          const sb = scoreCandidateForSlip(b, spec, expB, combinedOdds);
+          return sb - sa;
+        });
+
+        const pick = eligible[0];
+        chosen.push(pick);
+        chosenEvents.add(pick.eventKey);
+        combinedOdds *= pick.odds;
+        if (!pick.resultsTrackingAvailable) untrackedCount++;
+
+        // Best Selection stays a single if odds already look solid (>= 1.25)
+        if (spec.tierKey === 'DAILY_BEST_SELECTION' && combinedOdds >= 1.25) {
+          break;
+        }
+        // Maximum Odds keeps growing reasonably beyond minOdds up to maxLegs & maxOdds
+        if (spec.tierKey === 'DAILY_MAXIMUM_ODDS' && combinedOdds >= spec.minOdds) {
+          break;
+        }
+      }
+      if (combinedOdds >= spec.minOdds || spec.tierKey === 'DAILY_BEST_SELECTION') {
+        break;
+      }
+    }
+
+    // For Maximum Odds, keep extending across all remaining reasonable verified matches
+    // (preferred probability first, then fallback floor) so it can reach 100x / 1,000x+
+    // when a full slate supports it while keeping cashout reuse capped at maxExposure.
+    if (spec.tierKey === 'DAILY_MAXIMUM_ODDS' && chosen.length > 0) {
+      for (const extMinProb of [spec.preferredMinProb, spec.fallbackMinProb]) {
+        while (chosen.length < maxLegs && combinedOdds < spec.maxOdds) {
+          const eligible = activePool.filter((c) => {
+            if (chosenEvents.has(c.eventKey)) return false;
+            if ((eventExposureCount.get(c.eventKey) ?? 0) >= maxExposure) return false;
+            if (c.odds < spec.minLegOdds || c.odds > spec.maxLegOdds) return false;
+            if (c.pRaw < extMinProb) return false;
+            if (!c.resultsTrackingAvailable && untrackedCount >= 1) return false;
+            if (combinedOdds * c.odds > spec.maxOdds) return false;
+            return true;
+          });
+          if (eligible.length === 0) break;
+          eligible.sort((a, b) => {
+            const expA = eventExposureCount.get(a.eventKey) ?? 0;
+            const expB = eventExposureCount.get(b.eventKey) ?? 0;
+            return (
+              scoreCandidateForSlip(b, spec, expB, combinedOdds) -
+              scoreCandidateForSlip(a, spec, expA, combinedOdds)
+            );
+          });
+          const pick = eligible[0];
+          chosen.push(pick);
+          chosenEvents.add(pick.eventKey);
+          combinedOdds *= pick.odds;
+          if (!pick.resultsTrackingAvailable) untrackedCount++;
+        }
+      }
+    }
+
+    // Prevent identical leg sets across two cashout slips; big-odds ladder tickets
+    // may still show if they match the only available distinct set on a quiet day.
+    const legs = buildLegsFromCandidates(ticketId, chosen);
+    const legHash = computeLegSetHash(legs);
+    const isDuplicateSet = !isBigOdds && chosen.length > 0 && usedLegSets.has(legHash);
+    const finalChosen = isDuplicateSet ? [] : chosen;
+    const finalLegs = isDuplicateSet ? [] : legs;
+
+    if (finalChosen.length > 0 && !isBigOdds) {
+      usedLegSets.add(legHash);
+      for (const c of finalChosen) {
+        eventExposureCount.set(c.eventKey, (eventExposureCount.get(c.eventKey) ?? 0) + 1);
+        const list = eventExposureTiers.get(c.eventKey) ?? [];
+        list.push(spec.label);
+        eventExposureTiers.set(c.eventKey, list);
+        eventFixtureName.set(
+          c.eventKey,
+          c.verification.fixture || `${c.prediction.homeTeam} vs ${c.prediction.awayTeam}`
+        );
+      }
+    }
+
+    const finalCombinedOdds =
+      finalLegs.length > 0
+        ? round2(finalLegs.reduce((acc, l) => acc * l.odds, 1))
+        : 0;
+    const pNaive =
+      finalLegs.length > 0
+        ? roundProb(finalLegs.reduce((acc, l) => acc * l.pRaw, 1))
+        : 0;
+    const pCons =
+      finalLegs.length > 0
+        ? roundProb(finalLegs.reduce((acc, l) => acc * l.pCons, 1))
+        : 0;
+    const marginVals = finalLegs
+      .map((l) => l.marketMargin)
+      .filter((m): m is number => typeof m === 'number' && Number.isFinite(m));
+    const avgMarketMargin =
+      marginVals.length > 0
+        ? round4(marginVals.reduce((a, b) => a + b, 0) / marginVals.length)
+        : null;
+    const maxMarketMargin =
+      marginVals.length > 0 ? round4(Math.max(...marginVals)) : null;
+    const expectedReturnPer100 =
+      finalLegs.length > 0 ? round2(pNaive * finalCombinedOdds * 100) : null;
+    const expectedValue =
+      finalLegs.length > 0 ? round4(pNaive * finalCombinedOdds - 1) : 0;
+    const evCons =
+      finalLegs.length > 0 ? round4(pCons * finalCombinedOdds - 1) : 0;
+
+    let status: Stage4Ticket['status'] = 'UNAVAILABLE';
+    let shortfallReason: string | null = null;
+    const potentialPayout = formatNgnCompact(JACKPOT_STAKE_NGN * finalCombinedOdds);
+    if (finalLegs.length === 0) {
+      status = 'UNAVAILABLE';
+      shortfallReason = isDuplicateSet
+        ? `Skipped duplicate combination to keep slips distinct (max ${maxExposure} slips per match).`
+        : activePool.length === 0
+          ? 'No upcoming verified SportyBet matches left for this date (matches may already have kicked off or are still scanning).'
+          : isBigOdds
+            ? `No eligible verified matches (odds ${spec.minLegOdds.toFixed(2)}–${spec.maxLegOdds.toFixed(2)}) available today.`
+            : `Not enough remaining verified fixtures under the max-${maxExposure}-slips-per-match rule.`;
+    } else if (finalCombinedOdds >= spec.minOdds) {
+      status = 'READY';
+    } else {
+      status = 'SHORTFALL';
+      shortfallReason = isBigOdds
+        ? `Built ${finalLegs.length} distinct leg(s) at ${finalCombinedOdds.toFixed(2)}x (₦100 → ${potentialPayout}) — below ${spec.minOdds.toLocaleString('en-US')}x target with ${activePool.length} verified match(es) available today.`
+        : `Built ${finalLegs.length} diversified leg(s) at ${finalCombinedOdds.toFixed(2)}x (below ${spec.minOdds.toFixed(2)}x target) to avoid reusing any match more than ${maxExposure} times.`;
+    }
+
+    const isoNow = now.toISOString();
+    tickets.push({
+      id: ticketId,
+      dateKey: params.dateKey,
+      riskProfile: spec.riskProfile,
+      targetTier: spec.tierKey as unknown as Stage4TargetTier,
+      version: 1,
+      isActive: true,
+      status,
+      combinedOdds: finalCombinedOdds,
+      pNaive,
+      pJoint: pNaive,
+      pCons,
+      pAllLose: finalLegs.length > 0 ? round4(finalLegs.reduce((acc, l) => acc * (1 - l.pRaw), 1)) : 0,
+      uncertaintyLow: roundProb(Math.max(0, pCons * 0.9)),
+      uncertaintyHigh: roundProb(Math.min(1, pNaive * 1.05)),
+      correlationHaircut: 1,
+      expectedValue,
+      evCons,
+      evidenceQuality: finalLegs.some((l) => l.lane === 'SUPPORTED') ? 'MARKET_BASED' : 'LIVE_VERIFIED',
+      expectedReturnPer100,
+      avgMarketMargin,
+      maxMarketMargin,
+      hitProbability: pNaive,
+      expiresAt: new Date(now.getTime() + 3 * 3600_000).toISOString(),
+      lastRefreshedAt: isoNow,
+      refreshCadenceMinutes: 120,
+      driftStatus: 'OK',
+      legSetHash: finalLegs.length > 0 ? legHash : 'e3b0c44298fc1c14',
+      shortfallReason,
+      explanation: isBigOdds
+        ? `${spec.description} Separate from cashout slips (max 1 pick per match).`
+        : `${spec.description} Max ${maxExposure} slips per match enforced.`,
+      policyVersion: ACTIVE_POLICY_VERSION,
+      modelVersion: ACTIVE_MODEL_VERSION,
+      bookingCode: null,
+      shareUrl: null,
+      bookingCodeStatus: 'NONE',
+      bookingCodeVerifiedAt: null,
+      bookingCodeError: null,
+      approvalStatus: 'PENDING',
+      settlementStatus: 'PENDING',
+      legs: finalLegs,
+      rejectedAlternatives: [],
+      createdAt: isoNow,
+      updatedAt: isoNow,
+    });
+  }
+
+  const eventExposure: EventExposureEntry[] = Array.from(eventExposureCount.entries())
+    .map(([eventKey, count]) => ({
+      eventKey,
+      fixture: eventFixtureName.get(eventKey) ?? eventKey,
+      count,
+      slipTiers: eventExposureTiers.get(eventKey) ?? [],
+    }))
+    .sort((a, b) => b.count - a.count || a.fixture.localeCompare(b.fixture));
+
+  const maxExposureObserved = eventExposure.reduce((m, e) => Math.max(m, e.count), 0);
+
+  return {
+    tickets,
+    eventExposure,
+    maxExposureObserved,
+    eligibleUniqueEvents: pool.length,
+  };
+}

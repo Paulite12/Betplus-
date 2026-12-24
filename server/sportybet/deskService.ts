@@ -103,6 +103,12 @@ import {
   RISK_PROFILE_CONFIG,
   type TicketCandidateInput,
 } from './ticketEngine';
+import {
+  buildDailyFiveSlips,
+  isDailyAutoSlipTicket,
+  MIN_DAILY_SLIP_ODDS,
+  type EventExposureEntry,
+} from './dailyBetSlips';
 
 export async function getSportyBetMaxSelectionsCap(): Promise<number> {
   const val = Number(await getSetting('sportybet_max_selections', '12'));
@@ -426,12 +432,18 @@ export async function buildDailySportyBetDesk(params: {
     return null;
   });
 
+  const dailyRes = await buildDailyAutoSlipsForDate({ dateKey }).catch((err) => {
+    console.warn('[sportybet] daily 5-slip auto-build warn:', err);
+    return null;
+  });
+
   await syncActiveTicketsSettlement(dateKey);
   await verifyAllSportyBetHistoryCodes({ dateKey, triggerResultsCheck: false }).catch((err) =>
     console.warn('[sportybet] post-build history code verification warn:', err)
   );
 
   const builtTicketCount = buildRes?.tickets.length ?? 0;
+  const dailyCount = dailyRes?.tickets.filter((t) => t.legs.length > 0).length ?? 0;
   return {
     ok: true,
     dateKey,
@@ -440,7 +452,7 @@ export async function buildDailySportyBetDesk(params: {
     verifiedCount: verification.matchedCandidates.length,
     unavailableCount: verification.unavailableRecords.length,
     message: verification.sportybetReachable
-      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria and built ${builtTicketCount} active ticket(s).`
+      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria, auto-built ${dailyCount} diversified daily bet slip(s) (max ${dailyRes?.maxExposureObserved ?? 0}/2 slips per match) and ${builtTicketCount} matrix ticket(s).`
       : 'SportyBet Nigeria could not be reached; predictions preserved and verification marked pending.',
   };
 }
@@ -499,12 +511,13 @@ export async function verifyAllSportyBetHistoryCodes(
 }> {
   const d: DeskServiceDeps = { ...DEFAULT_DESK_DEPS, ...deps };
   if (options.triggerResultsCheck) {
-    await d.runResultsVerification(options.dateKey).catch((err) =>
+    // Always verify ALL unsettled predictions across prior days + today so no past-day code stays PENDING
+    await d.runResultsVerification(undefined).catch((err) =>
       console.warn('[sportybet] results check before code verification warn:', err)
     );
   }
 
-  const settledUpdated = await d.syncActiveTicketsSettlement(options.dateKey);
+  const settledUpdated = await d.syncActiveTicketsSettlement(undefined);
   const slips = await d.getSportyBetHistorySlipsForVerification({ dateKey: options.dateKey });
 
   const nowDate = d.now();
@@ -1578,6 +1591,71 @@ export async function buildStage4TicketsForDate(
   };
 }
 
+export async function buildDailyAutoSlipsForDate(
+  params: {
+    dateKey?: string;
+    maxEventExposure?: number;
+  } = {}
+): Promise<{
+  ok: boolean;
+  dateKey: string;
+  tickets: Stage4Ticket[];
+  eventExposure: EventExposureEntry[];
+  maxExposureObserved: number;
+  eligibleUniqueEvents: number;
+  message: string;
+}> {
+  const now = new Date();
+  const dateKey = params.dateKey ?? getLagosDateKey(now);
+  const [predictions, verifications, snapshots, capSetting, versionRows] = await Promise.all([
+    getAnalyzedPredictionsByDate(dateKey),
+    getSportyBetVerificationsByDate(dateKey),
+    getLatestOddsSnapshotsByDate(dateKey),
+    getSportyBetMaxSelectionsCap(),
+    getNextStage4TicketVersionMap(dateKey),
+  ]);
+
+  const built = buildDailyFiveSlips({
+    dateKey,
+    verifications,
+    predictions,
+    snapshots,
+    maxSelectionsCap: capSetting,
+    maxEventExposure: params.maxEventExposure ?? 2,
+    now,
+  });
+
+  const stamped = built.tickets.map((t) => {
+    const verKey = `${t.riskProfile}::${t.targetTier}`;
+    const nextV = versionRows.get(verKey) ?? 1;
+    const uniqueSuffix = nextV > 1 ? `_v${nextV}` : '';
+    const ticketId = `${t.id}${uniqueSuffix}`;
+    return {
+      ...t,
+      id: ticketId,
+      version: nextV,
+      legs: t.legs.map((l, idx) => ({
+        ...l,
+        ticketId,
+        id: `${ticketId}_l${idx + 1}`,
+      })),
+    };
+  });
+
+  await saveStage4TicketsVersioned(stamped);
+  const readyOrShortfall = stamped.filter((t) => t.legs.length > 0).length;
+
+  return {
+    ok: true,
+    dateKey,
+    tickets: stamped,
+    eventExposure: built.eventExposure,
+    maxExposureObserved: built.maxExposureObserved,
+    eligibleUniqueEvents: built.eligibleUniqueEvents,
+    message: `Generated ${readyOrShortfall}/${stamped.length} daily bet slip(s) from ${built.eligibleUniqueEvents} unique verified match(es) (max ${built.maxExposureObserved}/2 slips per match).`,
+  };
+}
+
 export async function refreshStage4TicketsWithDriftDetection(
   params: {
     dateKey?: string;
@@ -2198,6 +2276,22 @@ export async function generateCodeForStage4Ticket(
       mintOk = suppMint.eligible;
       mintFailReason = suppMint.reason;
     }
+    if (!mintOk && isDailyAutoSlipTicket(ticket)) {
+      const kickoffPassed = isFixtureAlreadyStarted(
+        ticket.dateKey,
+        leg.startTime,
+        getLagosDateKey(now),
+        getLagosTimeMinutes(now),
+        0
+      );
+      if (!kickoffPassed && mapped.odds >= MIN_DAILY_SLIP_ODDS) {
+        mintOk = true;
+      } else {
+        mintFailReason = kickoffPassed
+          ? `Match already started (${leg.startTime} WAT).`
+          : `Odds ${mapped.odds.toFixed(2)} below minimum ${MIN_DAILY_SLIP_ODDS.toFixed(2)}.`;
+      }
+    }
 
     if (!mintOk) {
       const msg = `Pre-mint eligibility failed on ${leg.fixture}: ${mintFailReason}`;
@@ -2317,6 +2411,22 @@ export async function generateCodeForStage4Ticket(
       });
       postOk = suppPost.eligible;
       postFailReason = suppPost.reason;
+    }
+    if (!postOk && isDailyAutoSlipTicket(ticket)) {
+      const kickoffPassed = isFixtureAlreadyStarted(
+        ticket.dateKey,
+        sel.startTime,
+        getLagosDateKey(now),
+        getLagosTimeMinutes(now),
+        0
+      );
+      if (!kickoffPassed && shareOdd >= MIN_DAILY_SLIP_ODDS) {
+        postOk = true;
+      } else {
+        postFailReason = kickoffPassed
+          ? `Match already started (${sel.startTime} WAT).`
+          : `Share odds ${shareOdd.toFixed(2)} below minimum ${MIN_DAILY_SLIP_ODDS.toFixed(2)}.`;
+      }
     }
     if (!postOk) {
       const msg = `Rejected after SportyBet share-odds verification on ${sel.fixture}: ${postFailReason}`;

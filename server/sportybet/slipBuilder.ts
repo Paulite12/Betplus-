@@ -193,6 +193,16 @@ export function matchSportyBetEventDetailed(
   let teamAliasNote: string | null = null;
   let dateWindowNote: string | null = null;
   let bestAliasConf = 0;
+  // Safe subset rescue candidates: same league + same Lagos date + kickoff within 180m + qualifiers identical
+  // (teamSimilarity returns 0 if qualifiers differ, <= 0.35 if conflicting non-generic tokens on both sides,
+  // and exactly 0.4 when one club name is a pure token subset of the other with extra city/year tokens).
+  const subsetRescueCandidates: Array<{
+    ev: SportyBetRawEvent;
+    homeSim: number;
+    awaySim: number;
+    totalScore: number;
+    details: string;
+  }> = [];
 
   for (const ev of events) {
     if (ev.banned) continue;
@@ -221,6 +231,32 @@ export function matchSportyBetEventDetailed(
     if (homeSim < 0.60 || awaySim < 0.60) {
       const pairAvg = Math.max((homeSim + awaySim) / 2, (revHomeSim + revAwaySim) / 2);
       const isReversed = revHomeSim >= 0.60 && revAwaySim >= 0.60;
+      const isPureSubsetPair =
+        compMatch &&
+        !isReversed &&
+        homeSim >= 0.40 &&
+        awaySim >= 0.40 &&
+        (homeSim >= 0.85 || awaySim >= 0.85 || (homeSim === 0.4 && awaySim === 0.4));
+
+      if (isPureSubsetPair) {
+        const diff =
+          predMin !== null && evMin !== null ? Math.abs(predMin - evMin) : null;
+        if (diff !== null && diff <= 180) {
+          const subsetBonus = diff <= 30 ? 0.08 : diff <= 90 ? 0.03 : 0;
+          const totalScore = Math.min(
+            0.92,
+            Math.max(0.72, homeSim * 0.45 + awaySim * 0.45 + subsetBonus + 0.05)
+          );
+          subsetRescueCandidates.push({
+            ev,
+            homeSim,
+            awaySim,
+            totalScore,
+            details: `League-verified subset match (Home sim ${(homeSim * 100).toFixed(0)}%, Away sim ${(awaySim * 100).toFixed(0)}%, ${diff}m kickoff delta, league matched)`,
+          });
+        }
+      }
+
       const isAliasCandidate =
         (homeSim >= 0.60 && awaySim >= 0.30) ||
         (awaySim >= 0.60 && homeSim >= 0.30) ||
@@ -262,6 +298,15 @@ export function matchSportyBetEventDetailed(
       bestEvent = ev;
       bestDetails = details;
     }
+  }
+
+  // If no direct >= 0.70 match was found, accept a UNIQUE league + kickoff-verified subset rescue
+  // (e.g. "Goztepe" vs "Goztepe Izmir" with "Corum" == "Corum FK", or "Primorje" vs "Kk Primorje Hn 1945").
+  if ((!bestEvent || bestScore < 0.70) && subsetRescueCandidates.length === 1) {
+    const r = subsetRescueCandidates[0];
+    bestEvent = r.ev;
+    bestScore = r.totalScore;
+    bestDetails = r.details;
   }
 
   const confidence = Math.round(bestScore * 100);

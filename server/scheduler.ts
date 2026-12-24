@@ -21,6 +21,7 @@ import {
   ACTIVE_MODEL_VERSION,
   getAnalyzedPredictionsByDate,
   getDailyReport,
+  getPendingPredictionsForSettlement,
   getRawPredictionsByDate,
   getSetting,
   getSportyBetVerificationsByDate,
@@ -1106,15 +1107,26 @@ export async function ensureTodayDataOnStartup(): Promise<void> {
   }
 
   setTimeout(() => {
-    void enqueueBackgroundJob({
-      jobType: 'RESULTS_CHECK',
-      dateKey,
-      idempotencyKey: `results-startup:${dateKey}`,
-      payload: {},
-      maxAttempts: 1,
-    })
-      .then(() => kickBackgroundWorker())
-      .catch((e) => console.warn('[startup] Delayed results check enqueue warn:', e));
+    void (async () => {
+      const pendingAll = await getPendingPredictionsForSettlement().catch(() => []);
+      const hasStalePriorDay = pendingAll.some((p) => p.dateKey < dateKey);
+      const idempotencyKey = hasStalePriorDay
+        ? `results-startup-catchup:${dateKey}:${Math.floor(Date.now() / 60_000)}`
+        : `results-startup:${dateKey}`;
+      if (hasStalePriorDay) {
+        console.log(
+          `[startup] Detected ${pendingAll.filter((p) => p.dateKey < dateKey).length} unsettled prior-day prediction(s); queueing immediate catch-up results check...`
+        );
+      }
+      await enqueueBackgroundJob({
+        jobType: 'RESULTS_CHECK',
+        dateKey,
+        idempotencyKey,
+        payload: {},
+        maxAttempts: 2,
+      });
+      kickBackgroundWorker();
+    })().catch((e) => console.warn('[startup] Delayed results check enqueue warn:', e));
   }, 5000);
 }
 

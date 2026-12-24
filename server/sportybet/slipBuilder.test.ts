@@ -1535,4 +1535,120 @@ test('verifyAllSportyBetHistoryCodes verifies pre-kickoff share codes, flags mis
   assert.equal(slipsStore.get('s_won')?.settlementStatus, 'WON');
 });
 
+test('matchSportyBetEventDetailed rescues unique league+kickoff-verified city/year aliases and rejects ambiguous/qualifier mismatches', () => {
+  const startMs = Date.UTC(2026, 11, 24, 14, 0, 0); // 15:00 WAT
+  const events: SportyBetRawEvent[] = [
+    {
+      eventId: 'sr:match:tur1',
+      estimateStartTime: startMs,
+      status: 0,
+      homeTeamName: 'Goztepe Izmir',
+      awayTeamName: 'Corum FK',
+      sport: {
+        id: 'sr:sport:1',
+        name: 'Football',
+        category: { name: 'Turkey', tournament: { name: 'Turkish Cup' } },
+      },
+      markets: [],
+    },
+    {
+      eventId: 'sr:match:aba1',
+      estimateStartTime: Date.UTC(2026, 11, 24, 17, 0, 0), // 18:00 WAT
+      status: 0,
+      homeTeamName: 'KK Basket Zivinice',
+      awayTeamName: 'Kk Primorje Hn 1945',
+      sport: {
+        id: 'sr:sport:2',
+        name: 'Basketball',
+        category: { name: 'Europe', tournament: { name: 'ABA League 2' } },
+      },
+      markets: [],
+    },
+    {
+      eventId: 'sr:match:khl1',
+      estimateStartTime: Date.UTC(2026, 11, 24, 15, 0, 0), // 16:00 WAT
+      status: 0,
+      homeTeamName: 'HC Lada Togliatti',
+      awayTeamName: 'Avtomobilist Yekaterinburg',
+      sport: {
+        id: 'sr:sport:4',
+        name: 'Ice Hockey',
+        category: { name: 'Russia', tournament: { name: 'KHL' } },
+      },
+      markets: [],
+    },
+  ];
+
+  // Single-side city suffix rescue (Goztepe -> Goztepe Izmir, Corum == Corum FK)
+  const goztepe = matchSportyBetEventDetailed(
+    makePrediction({
+      dateKey: '2026-12-24',
+      startTime: '15:00',
+      sport: 'Football',
+      competition: 'Turkey: Turkish Cup - Qualification',
+      homeTeam: 'Goztepe',
+      awayTeam: 'Corum',
+    }),
+    events
+  );
+  assert.equal(goztepe.event?.eventId, 'sr:match:tur1');
+  assert.ok(goztepe.confidence >= 70);
+
+  // Founding-year + extra token rescue in Basketball
+  const aba = matchSportyBetEventDetailed(
+    makePrediction({
+      dateKey: '2026-12-24',
+      startTime: '18:00',
+      sport: 'Basketball',
+      competition: 'Europe: ABA League 2',
+      homeTeam: 'Basket Zivinice',
+      awayTeam: 'Primorje',
+    }),
+    events
+  );
+  assert.equal(aba.event?.eventId, 'sr:match:aba1');
+
+  // Ice Hockey hc prefix + single-side extra tokens on both sides
+  const khl = matchSportyBetEventDetailed(
+    makePrediction({
+      dateKey: '2026-12-24',
+      startTime: '16:00',
+      sport: 'Ice Hockey',
+      competition: 'Russia: KHL',
+      homeTeam: 'Lada',
+      awayTeam: 'Yekaterinburg',
+    }),
+    events
+  );
+  assert.equal(khl.event?.eventId, 'sr:match:khl1');
+
+  // Safety guard: qualifier mismatch (Women vs senior) MUST still return null
+  const womenMismatch = matchSportyBetEventDetailed(
+    makePrediction({
+      dateKey: '2026-12-24',
+      startTime: '15:00',
+      sport: 'Football',
+      competition: 'Turkey: Turkish Cup - Qualification',
+      homeTeam: 'Goztepe W',
+      awayTeam: 'Corum W',
+    }),
+    events
+  );
+  assert.equal(womenMismatch.event, null);
+
+  // Safety guard: wrong league must NOT trigger subset rescue
+  const wrongLeague = matchSportyBetEventDetailed(
+    makePrediction({
+      dateKey: '2026-12-24',
+      startTime: '15:00',
+      sport: 'Football',
+      competition: 'Mars: Galaxy League',
+      homeTeam: 'Goztepe',
+      awayTeam: 'Corum',
+    }),
+    events
+  );
+  assert.equal(wrongLeague.event, null);
+});
+
 

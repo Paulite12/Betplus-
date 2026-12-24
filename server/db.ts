@@ -727,9 +727,13 @@ export async function getRawPredictionsByDate(
 }
 
 export async function getPendingPredictionsForSettlement(dateKey?: string): Promise<AnalyzedPrediction[]> {
+  if (isPostgresConfigured()) {
+    await ensureStage4SchemaAndMigrate();
+  }
+  const ticketLegClause = `id IN (SELECT DISTINCT prediction_id FROM betpulse_ticket_legs WHERE prediction_id IS NOT NULL AND prediction_id != '')`;
   const sql = dateKey
-    ? `SELECT * FROM analyzed_predictions WHERE decision IN ('PUBLISHED', 'RISKY') AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND date_key = ?`
-    : `SELECT * FROM analyzed_predictions WHERE decision IN ('PUBLISHED', 'RISKY') AND status IN ('PENDING', 'RESULT UNCONFIRMED')`;
+    ? `SELECT * FROM analyzed_predictions WHERE (decision IN ('PUBLISHED', 'RISKY') OR ${ticketLegClause}) AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND date_key = ?`
+    : `SELECT * FROM analyzed_predictions WHERE (decision IN ('PUBLISHED', 'RISKY') OR ${ticketLegClause}) AND status IN ('PENDING', 'RESULT UNCONFIRMED')`;
   const rows = (dateKey ? await db.prepare(sql).all(dateKey) : await db.prepare(sql).all()) as Array<
     Record<string, unknown>
   >;

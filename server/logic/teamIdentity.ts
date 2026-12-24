@@ -32,8 +32,17 @@ export function normalizeTeamName(name: string): string {
   // Preserve distinct Ecuadorian/LatAm "Barcelona SC" from Spanish "FC Barcelona" before stripping generic "sc"
   const protectedSpecial = folded.replace(/\b(barcelona)\s+(sc)\b|\b(sc)\s+(barcelona)\b/g, 'barcelona sportingclubec');
 
-  return protectedSpecial
-    .replace(/\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club|vfl|vfb|tsg|fsv|bsc|sv|vvv|kv|ksv|rsb)\b/g, ' ')
+  // Strip trailing 3-letter country tags like "(EGY)", "(UAE)", "(TUR)" while keeping qualifiers like "(W)" / "(U23)"
+  const withoutCountryTag = protectedSpecial.replace(
+    /\(\s*(?!fem\b|res\b|u\d\d\b)[a-z]{3}\s*\)\s*$/g,
+    ' '
+  );
+
+  return withoutCountryTag
+    .replace(
+      /\b(fc|cf|sc|ac|as|us|cd|fk|sk|if|bk|afc|ssc|ud|rc|sd|ca|club|vfl|vfb|tsg|fsv|bsc|sv|vvv|kv|ksv|rsb|kk|bc|hc|hk|nk|kf|kulubu|klubu)\b/g,
+      ' '
+    )
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .replace(/\s+/g, ' ');
@@ -181,6 +190,7 @@ export function canonicalTeamKey(rawName: string): string {
 const GENERIC_CLUB_WORDS = new Set([
   'city', 'town', 'united', 'rovers', 'wanderers', 'albion', 'county', 'athletic', 'athletico',
   'sporting', 'real', 'olympique', 'hotspur', 'hove', 'rangers', 'celtic', 'sport', 'deportivo',
+  'al', 'el', 'spor', 'genclik',
 ]);
 
 /**

@@ -118,3 +118,19 @@ test('[SIMULATED] Stage 3 protects Barcelona vs Barcelona SC and distinct clubs 
   assert.ok(key.startsWith('football::premier_league::2026-12-16T19::'));
 });
 
+test('multi-sport club prefixes, Arabic al/el, Turkish kulubu/genclik, and (EGY) tags match safely', () => {
+  assert.ok(teamSimilarity('Al Sharjah', 'Sharjah FC') >= 0.8);
+  assert.ok(teamSimilarity('Al Ain', 'Al Ain FC') >= 0.9);
+  assert.ok(teamSimilarity('Al Kuwait', 'Kuwait SC') >= 0.8);
+  assert.ok(teamSimilarity('Al Fahaheel', 'Al-Fahaheel') >= 0.95);
+  assert.ok(teamSimilarity('Basket Zivinice', 'KK Basket Zivinice') >= 0.95);
+  assert.ok(teamSimilarity('Sebat Spor Kulubu', 'Sebat Genclik Spor') >= 0.8);
+  assert.ok(teamSimilarity('Teuta', 'KF Teuta') >= 0.95);
+  assert.ok(teamSimilarity('Al Ahly', 'AL Ahly SC (EGY)') >= 0.95);
+
+  // Conflict guards must remain intact for distinct Al-* clubs and qualifier mismatches
+  assert.ok(teamSimilarity('Al Nasr', 'Al Ain') <= 0.35);
+  assert.ok(teamSimilarity('Al Sharjah', 'Al Ittihad') <= 0.35);
+  assert.equal(teamSimilarity('Al Ahly', 'Al Ahly Women'), 0);
+  assert.equal(teamSimilarity('United FC U23', 'Dubai United'), 0);
+});

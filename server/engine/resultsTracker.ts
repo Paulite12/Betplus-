@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { AnalyzedPrediction, BackfillPreviewReport, PredictionStatus } from '../../src/types/prediction';
 import { mapApiSportsEventState, parseApiSportsBaseballGames, parseApiSportsRugbyGames, reconcileVerifiedOutcomes, type VerifiedOutcome } from './resultStatus';
-import { canonicalTeamKey } from '../logic/teamIdentity';
+import { canonicalTeamKey, teamSimilarity } from '../logic/teamIdentity';
 import {
   getAnalyzedPredictionsByDate,
   getPendingPredictionsForSettlement,
@@ -37,6 +37,185 @@ export function getMinimumMatchElapsedMinutes(sport: string): number {
     return 130;
   }
   return 110;
+}
+
+/**
+ * Looks up a completed VerifiedOutcome by exact canonical key first, then falls back
+ * to a unique, unambiguous teamSimilarity match (>= 0.70 on both sides, strict qualifier safety
+ * via teamSimilarity returning 0 for women/youth/reserve mismatches).
+ */
+export function lookupVerifiedOutcomeByTeamMatch(
+  map: Map<string, VerifiedOutcome>,
+  keyPrefix: string | null,
+  homeTeam: string,
+  awayTeam: string
+): VerifiedOutcome | undefined {
+  if (map.size === 0) return undefined;
+  const hKey = canonicalTeamKey(homeTeam);
+  const aKey = canonicalTeamKey(awayTeam);
+  const exactKey = keyPrefix ? `${keyPrefix}::${hKey}::${aKey}` : `${hKey}::${aKey}`;
+  const exact = map.get(exactKey);
+  if (exact) return exact;
+
+  const prefix = keyPrefix ? `${keyPrefix}::` : '';
+  const MIN_SIM = 0.7;
+  let best: VerifiedOutcome | undefined;
+  let bestAvg = 0;
+  let tie = false;
+
+  for (const [k, val] of map.entries()) {
+    if (prefix && !k.startsWith(prefix)) continue;
+    const rest = prefix ? k.slice(prefix.length) : k;
+    const sep = rest.indexOf('::');
+    if (sep <= 0) continue;
+    const candH = rest.slice(0, sep);
+    const candA = rest.slice(sep + 2);
+    if (!candH || !candA) continue;
+    const hSim = teamSimilarity(homeTeam, candH.replace(/#/g, ' '));
+    const aSim = teamSimilarity(awayTeam, candA.replace(/#/g, ' '));
+    // Re-check with canonical raw keys when qualifiers (#w/#u23/etc.) are present on either side
+    if (candH.includes('#') !== hKey.includes('#') || candA.includes('#') !== aKey.includes('#')) {
+      continue;
+    }
+    if (hSim < MIN_SIM || aSim < MIN_SIM) continue;
+    const avg = (hSim + aSim) / 2;
+    if (avg > bestAvg + 0.001) {
+      bestAvg = avg;
+      best = val;
+      tie = false;
+    } else if (Math.abs(avg - bestAvg) <= 0.001) {
+      tie = true;
+    }
+  }
+
+  return tie ? undefined : best;
+}
+
+const LIVESCORE_SPORT_MAP: ReadonlyArray<{ sport: string; slug: string; unit: 'goals' | 'points' }> = [
+  { sport: 'football', slug: 'soccer', unit: 'goals' },
+  { sport: 'basketball', slug: 'basketball', unit: 'points' },
+  { sport: 'ice hockey', slug: 'hockey', unit: 'goals' },
+];
+
+async function fetchLiveScoreCompletedScoresForDate(
+  dateKey: string,
+  sportsInDate: Set<string>
+): Promise<Map<string, VerifiedOutcome>> {
+  const map = new Map<string, VerifiedOutcome>();
+  const yyyymmdd = dateKey.replace(/-/g, '');
+  const targets = LIVESCORE_SPORT_MAP.filter((t) => sportsInDate.has(t.sport));
+  if (targets.length === 0) return map;
+
+  await Promise.all(
+    targets.map(async (tgt) => {
+      try {
+        const res = await fetch(
+          `https://prod-public-api.livescore.com/v1/api/app/date/${tgt.slug}/${yyyymmdd}/1?countryCode=NG&locale=en&MD=1`,
+          { signal: AbortSignal.timeout(9000) }
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          Stages?: Array<{
+            Events?: Array<{
+              Eps?: string;
+              Tr1?: string | number;
+              Tr2?: string | number;
+              Tr1OR?: string | number;
+              Tr2OR?: string | number;
+              T1?: Array<{ Nm?: string }>;
+              T2?: Array<{ Nm?: string }>;
+            }>;
+          }>;
+        };
+
+        for (const stage of json.Stages ?? []) {
+          for (const ev of stage.Events ?? []) {
+            const hName = ev.T1?.[0]?.Nm?.trim();
+            const aName = ev.T2?.[0]?.Nm?.trim();
+            if (!hName || !aName) continue;
+            const eps = String(ev.Eps ?? '').trim().toUpperCase();
+            const key = `${tgt.sport}::${canonicalTeamKey(hName)}::${canonicalTeamKey(aName)}`;
+
+            if (eps === 'POSTP.' || eps === 'POSTPONED') {
+              map.set(key, {
+                homeScore: null,
+                awayScore: null,
+                eventState: 'POSTPONED',
+                provider: 'LiveScore',
+                notes: 'Postponed per LiveScore.',
+              });
+              continue;
+            }
+            if (eps === 'CANC.' || eps === 'CANCELLED' || eps === 'CANCELED') {
+              map.set(key, {
+                homeScore: null,
+                awayScore: null,
+                eventState: 'CANCELLED',
+                provider: 'LiveScore',
+                notes: 'Cancelled per LiveScore.',
+              });
+              continue;
+            }
+            if (eps === 'ABAND.' || eps === 'ABANDONED') {
+              map.set(key, {
+                homeScore: null,
+                awayScore: null,
+                eventState: 'ABANDONED',
+                provider: 'LiveScore',
+                notes: 'Abandoned per LiveScore.',
+              });
+              continue;
+            }
+
+            const isFinished =
+              eps === 'FT' ||
+              eps === 'AET' ||
+              eps === 'AP' ||
+              eps === 'AOT' ||
+              eps === 'AFTER OT' ||
+              eps === 'FINAL';
+            if (!isFinished) continue;
+
+            const hasRegScores =
+              ev.Tr1OR !== undefined &&
+              ev.Tr2OR !== undefined &&
+              ev.Tr1OR !== '' &&
+              ev.Tr2OR !== '';
+            const rawH = hasRegScores ? ev.Tr1OR : ev.Tr1;
+            const rawA = hasRegScores ? ev.Tr2OR : ev.Tr2;
+            const hScore = rawH !== undefined && rawH !== '' ? Number(rawH) : Number.NaN;
+            const aScore = rawA !== undefined && rawA !== '' ? Number(rawA) : Number.NaN;
+            if (!Number.isFinite(hScore) || !Number.isFinite(aScore)) continue;
+
+            const wentToOvertime = eps === 'AET' || eps === 'AP' || eps === 'AOT' || eps === 'AFTER OT';
+            const scoreScope =
+              tgt.sport === 'basketball'
+                ? 'FINAL_INCL_OVERTIME'
+                : eps === 'FT' || hasRegScores
+                  ? 'REGULATION'
+                  : wentToOvertime
+                    ? 'FINAL_INCL_OVERTIME'
+                    : 'REGULATION';
+
+            map.set(key, {
+              homeScore: hScore,
+              awayScore: aScore,
+              eventState: 'FINISHED',
+              provider: 'LiveScore',
+              notes: `Official completed score (${eps}) from LiveScore.`,
+              scoreUnit: tgt.unit,
+              scoreScope,
+              wentToOvertime,
+            });
+          }
+        }
+      } catch {
+        // non-fatal provider timeout
+      }
+    })
+  );
+
+  return map;
 }
 
 async function fetchFootballDataScores(dateKey: string): Promise<Map<string, VerifiedOutcome>> {
@@ -981,6 +1160,7 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   const fdScoresByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const apiSportsByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const espnByDate = new Map<string, Map<string, VerifiedOutcome>>();
+  const liveScoreByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const openLigaByDate = new Map<string, Map<string, VerifiedOutcome>>();
   const euroLeagueByDate = new Map<string, Map<string, VerifiedOutcome>>();
 
@@ -989,16 +1169,21 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
       const sportsForDate = new Set(
         eligible.filter((e) => e.dateKey === dk).map((e) => e.sport.toLowerCase())
       );
-      const [fdMap, asMap, espnMap, olMap, elMap] = await Promise.all([
+      if (sportsForDate.has('unknown') || sportsForDate.has('')) {
+        sportsForDate.add('football');
+      }
+      const [fdMap, asMap, espnMap, lsMap, olMap, elMap] = await Promise.all([
         sportsForDate.has('football') ? fetchFootballDataScores(dk) : Promise.resolve(new Map()),
         fetchApiSportsScoresForDate(dk, sportsForDate),
         fetchEspnCompletedScoresForDate(dk, sportsForDate),
+        fetchLiveScoreCompletedScoresForDate(dk, sportsForDate),
         fetchOpenLigaDbHockeyScoresForDate(dk, sportsForDate),
         fetchOptionalEuroLeagueScoresForDate(dk, sportsForDate),
       ]);
       fdScoresByDate.set(dk, fdMap);
       apiSportsByDate.set(dk, asMap);
       espnByDate.set(dk, espnMap);
+      liveScoreByDate.set(dk, lsMap);
       openLigaByDate.set(dk, olMap);
       euroLeagueByDate.set(dk, elMap);
     })
@@ -1008,15 +1193,16 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   let unconfirmed = 0;
 
   for (const pred of eligible) {
-    const teamKey = `${canonicalTeamKey(pred.homeTeam)}::${canonicalTeamKey(pred.awayTeam)}`;
-    const sportTeamKey = `${pred.sport.toLowerCase()}::${teamKey}`;
+    const rawSportPrefix = pred.sport.toLowerCase();
+    const sportPrefix = !rawSportPrefix || rawSportPrefix === 'unknown' ? 'football' : rawSportPrefix;
 
-    const fd = fdScoresByDate.get(pred.dateKey)?.get(teamKey);
-    const asOut = apiSportsByDate.get(pred.dateKey)?.get(sportTeamKey);
-    const espnOut = espnByDate.get(pred.dateKey)?.get(sportTeamKey);
-    const olOut = openLigaByDate.get(pred.dateKey)?.get(sportTeamKey);
-    const elOut = euroLeagueByDate.get(pred.dateKey)?.get(sportTeamKey);
-    const providerOutcomes = [fd, asOut, espnOut, olOut, elOut].filter(
+    const fd = lookupVerifiedOutcomeByTeamMatch(fdScoresByDate.get(pred.dateKey) ?? new Map(), null, pred.homeTeam, pred.awayTeam);
+    const asOut = lookupVerifiedOutcomeByTeamMatch(apiSportsByDate.get(pred.dateKey) ?? new Map(), sportPrefix, pred.homeTeam, pred.awayTeam);
+    const espnOut = lookupVerifiedOutcomeByTeamMatch(espnByDate.get(pred.dateKey) ?? new Map(), sportPrefix, pred.homeTeam, pred.awayTeam);
+    const lsOut = lookupVerifiedOutcomeByTeamMatch(liveScoreByDate.get(pred.dateKey) ?? new Map(), sportPrefix, pred.homeTeam, pred.awayTeam);
+    const olOut = lookupVerifiedOutcomeByTeamMatch(openLigaByDate.get(pred.dateKey) ?? new Map(), sportPrefix, pred.homeTeam, pred.awayTeam);
+    const elOut = lookupVerifiedOutcomeByTeamMatch(euroLeagueByDate.get(pred.dateKey) ?? new Map(), sportPrefix, pred.homeTeam, pred.awayTeam);
+    const providerOutcomes = [fd, asOut, espnOut, lsOut, olOut, elOut].filter(
       (item): item is VerifiedOutcome => item !== undefined
     );
 
@@ -1064,12 +1250,17 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
       continue;
     }
 
+    const effectiveSport =
+      (!rawSportPrefix || rawSportPrefix === 'unknown') && outcome.scoreUnit === 'goals'
+        ? 'Football'
+        : pred.sport;
+
     const settledLeg = settleStage4SingleLeg({
       market: pred.market,
       selection: pred.ourSelection,
       homeTeam: pred.homeTeam,
       awayTeam: pred.awayTeam,
-      sport: pred.sport,
+      sport: effectiveSport,
       odds: pred.odds ?? 1,
       homeScore: outcome.homeScore,
       awayScore: outcome.awayScore,
@@ -1124,13 +1315,13 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
         const startMin = parseTimeToMinutes(rp.startTime);
         if (startMin === null || nowMinutesLagos < startMin + getMinimumMatchElapsedMinutes(rp.sport)) continue;
       }
-      const teamKey = `${canonicalTeamKey(rp.homeTeam)}::${canonicalTeamKey(rp.awayTeam)}`;
-      const sportTeamKey = `${rp.sport.toLowerCase()}::${teamKey}`;
-      const fdOutcome = fdScoresByDate.get(rp.dateKey)?.get(teamKey);
-      const apiOutcome = apiSportsByDate.get(rp.dateKey)?.get(sportTeamKey);
-      const espnOutcome = espnByDate.get(rp.dateKey)?.get(sportTeamKey);
+      const sportPrefix = rp.sport.toLowerCase();
+      const fdOutcome = lookupVerifiedOutcomeByTeamMatch(fdScoresByDate.get(rp.dateKey) ?? new Map(), null, rp.homeTeam, rp.awayTeam);
+      const apiOutcome = lookupVerifiedOutcomeByTeamMatch(apiSportsByDate.get(rp.dateKey) ?? new Map(), sportPrefix, rp.homeTeam, rp.awayTeam);
+      const espnOutcome = lookupVerifiedOutcomeByTeamMatch(espnByDate.get(rp.dateKey) ?? new Map(), sportPrefix, rp.homeTeam, rp.awayTeam);
+      const lsOutcome = lookupVerifiedOutcomeByTeamMatch(liveScoreByDate.get(rp.dateKey) ?? new Map(), sportPrefix, rp.homeTeam, rp.awayTeam);
       const outcome = reconcileVerifiedOutcomes(
-        [fdOutcome, apiOutcome, espnOutcome].filter((item): item is VerifiedOutcome => item !== undefined)
+        [fdOutcome, apiOutcome, espnOutcome, lsOutcome].filter((item): item is VerifiedOutcome => item !== undefined)
       );
       if (!outcome) continue;
       const settledResult = settlePredictionMarket({
@@ -1426,15 +1617,16 @@ export async function backfillHistoricalPredictionsSettlement(options?: {
     sportsForDate.delete('unknown');
     if (sportsForDate.size === 0) continue;
 
-    const [fdMap, asMap, espnMap, olMap, elMap] = await Promise.all([
+    const [fdMap, asMap, espnMap, lsMap, olMap, elMap] = await Promise.all([
       sportsForDate.has('football') ? fetchFootballDataScores(dk) : Promise.resolve(new Map<string, VerifiedOutcome>()),
       fetchApiSportsScoresForDate(dk, sportsForDate),
       fetchEspnCompletedScoresForDate(dk, sportsForDate),
+      fetchLiveScoreCompletedScoresForDate(dk, sportsForDate),
       fetchOpenLigaDbHockeyScoresForDate(dk, sportsForDate),
       fetchOptionalEuroLeagueScoresForDate(dk, sportsForDate),
     ]);
 
-    if (fdMap.size === 0 && asMap.size === 0 && espnMap.size === 0 && olMap.size === 0 && elMap.size === 0) {
+    if (fdMap.size === 0 && asMap.size === 0 && espnMap.size === 0 && lsMap.size === 0 && olMap.size === 0 && elMap.size === 0) {
       continue;
     }
 
@@ -1447,8 +1639,9 @@ export async function backfillHistoricalPredictionsSettlement(options?: {
       const awayTeam = String(row.away_team || '');
       const market = String(row.market || '');
       const selection = String(row.our_selection || '');
+      const sportPrefix = sport.toLowerCase();
       const teamKey = `${canonicalTeamKey(homeTeam)}::${canonicalTeamKey(awayTeam)}`;
-      const sportTeamKey = `${sport.toLowerCase()}::${teamKey}`;
+      const sportTeamKey = `${sportPrefix}::${teamKey}`;
       coveredAnalyzedKeys.add(`${sportTeamKey}::${market.toLowerCase()}::${selection.toLowerCase()}`);
 
       const st = String(row.status || 'PENDING');
@@ -1457,11 +1650,12 @@ export async function backfillHistoricalPredictionsSettlement(options?: {
 
       analyzedChecked += 1;
       const outcomes = [
-        fdMap.get(teamKey),
-        asMap.get(sportTeamKey),
-        espnMap.get(sportTeamKey),
-        olMap.get(sportTeamKey),
-        elMap.get(sportTeamKey),
+        lookupVerifiedOutcomeByTeamMatch(fdMap, null, homeTeam, awayTeam),
+        lookupVerifiedOutcomeByTeamMatch(asMap, sportPrefix, homeTeam, awayTeam),
+        lookupVerifiedOutcomeByTeamMatch(espnMap, sportPrefix, homeTeam, awayTeam),
+        lookupVerifiedOutcomeByTeamMatch(lsMap, sportPrefix, homeTeam, awayTeam),
+        lookupVerifiedOutcomeByTeamMatch(olMap, sportPrefix, homeTeam, awayTeam),
+        lookupVerifiedOutcomeByTeamMatch(elMap, sportPrefix, homeTeam, awayTeam),
       ].filter((x): x is VerifiedOutcome => x !== undefined);
       const outcome = reconcileVerifiedOutcomes(outcomes);
       if (!outcome) {

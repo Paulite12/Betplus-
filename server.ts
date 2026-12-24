@@ -49,6 +49,7 @@ import {
   initDatabase,
   listArchiveDates,
   setSportyBetSelectionApproval,
+  syncActiveTicketsSettlement,
   updateStage4TicketSettlementStatus,
   upsertBoundSelectionApproval,
 } from './server/db';
@@ -160,6 +161,7 @@ import {
 import {
   approveStage4Ticket,
   autoMintBookingCodesForStage4Tickets,
+  buildDailyAutoSlipsForDate,
   buildBoundApprovalsFromCleanItems,
   buildStage4TicketsForDate,
   evaluateCandidatesForDateStage4,
@@ -1989,7 +1991,11 @@ async function startServer() {
         requireUserApproval,
         refreshFromSportyBet,
       });
-      if (result.ok && !requireUserApproval && result.tickets.some((t) => t.legs.length > 0)) {
+      const dailyRes = await buildDailyAutoSlipsForDate({ dateKey }).catch((err) => {
+        console.warn('[sportybet] build daily slips warn:', err);
+        return null;
+      });
+      if (result.ok && !requireUserApproval && (result.tickets.some((t) => t.legs.length > 0) || dailyRes?.tickets.some((t) => t.legs.length > 0))) {
         const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');
         if (mintGate.allowed) {
           const probe = await getLatestCapabilityProbe();
@@ -2007,7 +2013,8 @@ async function startServer() {
               res.status(200).json({
                 ...result,
                 tickets: mintRes.tickets,
-                message: `${result.message} Booking codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused.`,
+                dailySlips: dailyRes,
+                message: `${dailyRes ? `${dailyRes.message} ` : ''}${result.message} Booking codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused.`,
               });
               return;
             }
@@ -2015,6 +2022,51 @@ async function startServer() {
         }
       }
       res.status(result.ok ? 200 : 400).json(result);
+    })
+  );
+
+  app.post(
+    '/api/sportybet/build-daily-slips',
+    requireDatabaseConfigured,
+    asyncHandler(async (req: Request, res: Response) => {
+      const dateKey = req.body?.dateKey ? String(req.body.dateKey) : getLagosDateKey();
+      if (!isValidDateKey(dateKey)) {
+        res.status(400).json({ error: 'Invalid dateKey.' });
+        return;
+      }
+      const deskGate = await assertAutomationAllowed('AUTO_DESK');
+      if (!deskGate.allowed) {
+        res.status(400).json({ error: deskGate.reason || 'Desk automation is paused by safety controls.' });
+        return;
+      }
+      const dailyRes = await buildDailyAutoSlipsForDate({ dateKey });
+      let mintSummary = '';
+      if (dailyRes.tickets.some((t) => t.legs.length > 0)) {
+        const mintGate = await assertAutomationAllowed('AUTO_BOOKING_CODES');
+        if (mintGate.allowed) {
+          const probe = await getLatestCapabilityProbe();
+          const probeAgeMs = Date.now() - Date.parse(probe.checkedAt || '');
+          const effectiveProbe =
+            probe.status === 'VERIFIED' && Number.isFinite(probeAgeMs) && probeAgeMs < 6 * 3600_000
+              ? probe
+              : await probeSportyBetCapability();
+          if (effectiveProbe.status === 'VERIFIED') {
+            const ticketIds = dailyRes.tickets.filter((t) => t.legs.length > 0).map((t) => t.id);
+            const mintRes = await autoMintBookingCodesForStage4Tickets({ dateKey, ticketIds }).catch((err) => {
+              console.warn('[sportybet] daily-slips auto-mint warn:', err);
+              return null;
+            });
+            if (mintRes) {
+              mintSummary = ` Booking codes: ${mintRes.mintedCount} minted, ${mintRes.reusedCount} reused.`;
+            }
+          }
+        }
+      }
+      await syncActiveTicketsSettlement(dateKey).catch(() => {});
+      res.status(200).json({
+        ...dailyRes,
+        message: `${dailyRes.message}${mintSummary}`,
+      });
     })
   );
 

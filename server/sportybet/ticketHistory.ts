@@ -22,11 +22,18 @@ export const RISK_PROFILE_ORDER: Record<Stage4RiskProfile, number> = {
   CALCULATED_RISK: 3,
 };
 
-export const TARGET_TIER_ORDER: Record<Stage4TargetTier, number> = {
-  TWO_ODDS: 1,
-  THREE_TO_SEVEN_ODDS: 2,
-  TEN_ODDS: 3,
-  MAX_REASONABLE: 4,
+export const TARGET_TIER_ORDER: Record<string, number> = {
+  DAILY_BEST_SELECTION: 0,
+  DAILY_TWO_ODDS: 1,
+  DAILY_THREE_TO_FIVE_ODDS: 2,
+  DAILY_TEN_ODDS: 3,
+  DAILY_MAXIMUM_ODDS: 4,
+  DAILY_HUNDRED_ODDS: 5,
+  DAILY_JACKPOT: 6,
+  TWO_ODDS: 7,
+  THREE_TO_SEVEN_ODDS: 8,
+  TEN_ODDS: 9,
+  MAX_REASONABLE: 10,
 };
 
 export const RISK_PROFILE_DISPLAY: Record<Stage4RiskProfile, string> = {
@@ -35,14 +42,28 @@ export const RISK_PROFILE_DISPLAY: Record<Stage4RiskProfile, string> = {
   CALCULATED_RISK: 'Calculated Risk',
 };
 
-export const TARGET_TIER_DISPLAY: Record<Stage4TargetTier, string> = {
+export const TARGET_TIER_DISPLAY: Record<string, string> = {
+  DAILY_BEST_SELECTION: 'Best Selection',
+  DAILY_TWO_ODDS: '2 Odds',
+  DAILY_THREE_TO_FIVE_ODDS: '3–5 Odds',
+  DAILY_TEN_ODDS: '10 Odds',
+  DAILY_MAXIMUM_ODDS: 'Maximum Odds',
+  DAILY_HUNDRED_ODDS: '100 Odds',
+  DAILY_JACKPOT: '₦100 Jackpot',
   TWO_ODDS: '2 Odds Target',
   THREE_TO_SEVEN_ODDS: '3–7 Odds Target',
   TEN_ODDS: '10 Odds Target',
   MAX_REASONABLE: 'Max Reasonable',
 };
 
-const TIER_TO_LEGACY_CATEGORY_KEY: Record<Stage4TargetTier, SlipCategory> = {
+const TIER_TO_LEGACY_CATEGORY_KEY: Record<string, SlipCategory> = {
+  DAILY_BEST_SELECTION: 'BEST_SELECTIONS',
+  DAILY_TWO_ODDS: 'TWO_ODDS',
+  DAILY_THREE_TO_FIVE_ODDS: 'THREE_TO_SEVEN_ODDS',
+  DAILY_TEN_ODDS: 'TEN_ODDS',
+  DAILY_MAXIMUM_ODDS: 'MAXIMUM_ODDS',
+  DAILY_HUNDRED_ODDS: 'MAXIMUM_ODDS',
+  DAILY_JACKPOT: 'MAXIMUM_ODDS',
   TWO_ODDS: 'TWO_ODDS',
   THREE_TO_SEVEN_ODDS: 'THREE_TO_SEVEN_ODDS',
   TEN_ODDS: 'TEN_ODDS',
@@ -80,8 +101,12 @@ export function formatTicketCategoryLabel(
   riskProfile: Stage4RiskProfile,
   targetTier: Stage4TargetTier
 ): string {
+  const tierKey = String(targetTier);
+  if (tierKey.startsWith('DAILY_')) {
+    return TARGET_TIER_DISPLAY[tierKey] ?? tierKey;
+  }
   const rp = RISK_PROFILE_DISPLAY[riskProfile] ?? riskProfile;
-  const tt = TARGET_TIER_DISPLAY[targetTier] ?? targetTier;
+  const tt = TARGET_TIER_DISPLAY[tierKey] ?? tierKey;
   return `${rp} · ${tt}`;
 }
 

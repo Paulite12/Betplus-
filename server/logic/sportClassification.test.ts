@@ -104,3 +104,88 @@ test('never defaults unknown competitions or conflicting signals to Football', (
   assert.equal(conflict.status, 'UNKNOWN');
   assert.match(conflict.reason, /conflicting sport signals/i);
 });
+
+test('resolves country-prefixed generic league titles via explicit adapterSectionSport and safe market fallbacks', () => {
+  // Country-prefixed generic titles in Basketball / Ice Hockey sections must NOT falsely conflict with Football
+  assert.equal(
+    classifySportAndCompetition({
+      adapterSectionSport: 'Basketball',
+      competition: 'Bahrain: Premier League',
+      rawMarket: 'Handicap',
+      rawSelection: 'Sitra Club +15.5',
+    }).sport,
+    'Basketball'
+  );
+  assert.equal(
+    classifySportAndCompetition({
+      adapterSectionSport: 'Basketball',
+      competition: 'Saudi Arabia: SAUDI ARABIA: Premier League',
+      rawMarket: 'Handicap',
+      rawSelection: 'Mudhar +12.5',
+    }).sport,
+    'Basketball'
+  );
+  assert.equal(
+    classifySportAndCompetition({
+      adapterSectionSport: 'Ice Hockey',
+      competition: 'Kazakhstan: Championship',
+      rawMarket: 'Handicap',
+      rawSelection: 'Beibarys Atyrau +1.5',
+    }).sport,
+    'Ice Hockey'
+  );
+
+  // Explicit England: Premier League STILL conflicts with Basketball
+  assert.equal(
+    classifySportAndCompetition({
+      adapterSectionSport: 'Basketball',
+      competition: 'England: Premier League',
+    }).sport,
+    'Unknown'
+  );
+
+  // Real 2026-12-24 Football competitions
+  for (const competition of [
+    'United Arab Emirates: UNITED ARAB EMIRATES: Pro League U23',
+    'Iraq: Stars League',
+    'India: IWL Women',
+    'Israel: Liga Alef South',
+    'Israel: State Cup',
+    'Kuwait: Emir Cup',
+    'Tanzania: Ligi Kuu Bara',
+    'Turkey: Turkish Cup - Qualification',
+  ]) {
+    assert.equal(
+      classifySportAndCompetition({ competition }).sport,
+      'Football',
+      `${competition} should classify as Football`
+    );
+  }
+
+  // Safe market-only fallbacks
+  assert.equal(
+    classifySportAndCompetition({
+      competition: 'Egypt: Division 2 A',
+      rawMarket: 'Over 1.5 Goals',
+      rawSelection: 'Over 1.5 Goals',
+    }).sport,
+    'Football'
+  );
+  assert.equal(
+    classifySportAndCompetition({
+      competition: 'Saudi Arabia: SAUDI ARABIA: Division 2',
+      rawMarket: 'Under 3.5 Goals',
+      rawSelection: 'Under 3.5 Goals',
+    }).sport,
+    'Football'
+  );
+  assert.equal(
+    classifySportAndCompetition({
+      competition: 'Bahrain: Premier League',
+      rawMarket: 'Handicap',
+      rawSelection: 'Sitra Club +15.5',
+    }).sport,
+    'Basketball'
+  );
+});
+
