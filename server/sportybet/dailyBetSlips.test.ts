@@ -234,3 +234,73 @@ test('DAILY_MAXIMUM_ODDS scales past 1,000x when enough reasonable verified matc
   assert.ok(res.maxExposureObserved <= 2, `Cashout exposure must remain <= 2, got ${res.maxExposureObserved}`);
 });
 
+test('Market predictions are not blocked and games are shared evenly across all 7 slips', () => {
+  const now = new Date('2026-12-23T09:00:00.000Z');
+  // Part 1: On a focused 4-game slate containing Draw (X), Match Winner, Basketball +17.5, and BTTS Yes,
+  // NONE should be blocked purely by market type.
+  const marketPreds: AnalyzedPrediction[] = [
+    makePred(1, 3.0, { market: 'Match Winner', ourSelection: 'Draw (X)' }),
+    makePred(2, 1.85, { market: 'Match Winner', ourSelection: 'Samsunspor Win (1)' }),
+    makePred(3, 1.28, { sport: 'Basketball', market: 'Handicap', ourSelection: 'Miami Heat +17.5' }),
+    makePred(4, 1.65, { market: 'Both Teams To Score', ourSelection: 'BTTS Yes (GG)' }),
+  ];
+  const marketVerifs: SportyBetVerificationRecord[] = [
+    { ...makeVerif(1, 3.0, 0.31, 0.06), market: 'Match Winner', selection: 'Draw (X)' },
+    { ...makeVerif(2, 1.85, 0.506, 0.06), market: 'Match Winner', selection: 'Samsunspor Win (1)' },
+    { ...makeVerif(3, 1.28, 0.74, 0.05), sport: 'Basketball', market: 'Handicap', selection: 'Miami Heat +17.5' },
+    { ...makeVerif(4, 1.65, 0.57, 0.06), market: 'Both Teams To Score', selection: 'BTTS Yes (GG)' },
+  ];
+  const smallRes = buildDailyFiveSlips({
+    dateKey: '2026-12-23',
+    verifications: marketVerifs,
+    predictions: marketPreds,
+    maxEventExposure: 2,
+    now,
+  });
+  const smallPickedIds = new Set(smallRes.tickets.flatMap((t) => t.legs.map((l) => l.predictionId)));
+  for (const id of ['pred_1', 'pred_2', 'pred_3', 'pred_4']) {
+    assert.ok(smallPickedIds.has(id), `${id} should remain eligible and not be market-blocked`);
+  }
+
+  // Part 2: On a 40-game slate, games are shared well and shuffled across ALL 7 slips
+  const predictions = [...marketPreds];
+  const verifications = [...marketVerifs];
+  for (let i = 5; i <= 40; i++) {
+    const odds = Number((1.28 + (i % 7) * 0.08).toFixed(2));
+    predictions.push(makePred(i, odds));
+    verifications.push(makeVerif(i, odds, Math.min(0.82, 0.94 / odds), 0.06));
+  }
+
+  const res = buildDailyFiveSlips({
+    dateKey: '2026-12-23',
+    verifications,
+    predictions,
+    maxEventExposure: 2,
+    now,
+  });
+
+  // Cashout cap stays <= 2 and cross-slip sharing spreads games cleanly across a 40-game slate
+  assert.ok(res.maxExposureObserved <= 2, `Cashout exposure must stay <= 2, got ${res.maxExposureObserved}`);
+  assert.ok(
+    res.maxTotalExposureObserved <= 3,
+    `Total exposure across ALL 7 slips should stay well-shared on a 40-match slate, got ${res.maxTotalExposureObserved}`
+  );
+
+  // 100 Odds and ₦100 Jackpot should NOT simply duplicate each other when plenty of games exist
+  const hundredIds = new Set(
+    res.tickets.find((t) => String(t.targetTier) === 'DAILY_HUNDRED_ODDS')!.legs.map((l) => l.sportybetEventId)
+  );
+  const jackpotIds = new Set(
+    res.tickets.find((t) => String(t.targetTier) === 'DAILY_JACKPOT')!.legs.map((l) => l.sportybetEventId)
+  );
+  let overlap = 0;
+  for (const id of hundredIds) {
+    if (jackpotIds.has(id)) overlap++;
+  }
+  assert.ok(
+    overlap < hundredIds.size,
+    `100 Odds (${hundredIds.size}) and Jackpot (${jackpotIds.size}) should shuffle games instead of copying identical sets (overlap=${overlap})`
+  );
+});
+
+

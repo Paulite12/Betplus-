@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lookupVerifiedOutcomeByTeamMatch } from './resultsTracker';
+import { lookupVerifiedOutcomeByTeamMatch, parseSportyBetEventOutcome } from './resultsTracker';
 import { canonicalTeamKey } from '../logic/teamIdentity';
 import type { VerifiedOutcome } from './resultStatus';
 
@@ -106,4 +106,106 @@ test('lookupVerifiedOutcomeByTeamMatch scopes lookups to the requested sport pre
     lookupVerifiedOutcomeByTeamMatch(map, 'basketball', 'Barcelona', 'Real Madrid')?.homeScore,
     84
   );
+});
+
+test('lookupVerifiedOutcomeByTeamMatch rescues unique single-side token-subset matches with exact opponent', () => {
+  const map = new Map<string, VerifiedOutcome>();
+  map.set(`football::${canonicalTeamKey('Teuta Durres')}::${canonicalTeamKey('KF Egnatia')}`, makeOutcome(3, 0));
+  map.set(`football::${canonicalTeamKey('Raja Casablanca')}::${canonicalTeamKey('Wydad Casablanca')}`, makeOutcome(3, 2));
+  map.set(`football::${canonicalTeamKey('Sharjah Cultural Club')}::${canonicalTeamKey('Al-Ain')}`, makeOutcome(1, 2));
+
+  assert.equal(lookupVerifiedOutcomeByTeamMatch(map, 'football', 'Teuta', 'Egnatia')?.homeScore, 3);
+  assert.equal(lookupVerifiedOutcomeByTeamMatch(map, 'football', 'Raja Casablanca', 'Wydad AC')?.awayScore, 2);
+  assert.equal(lookupVerifiedOutcomeByTeamMatch(map, 'football', 'Al Sharjah', 'Al Ain')?.awayScore, 2);
+
+  // Ambiguous subset candidates must still fail closed
+  const ambig = new Map<string, VerifiedOutcome>();
+  ambig.set(`football::${canonicalTeamKey('Wydad Casablanca')}::${canonicalTeamKey('Raja Casablanca')}`, makeOutcome(1, 0));
+  ambig.set(`football::${canonicalTeamKey('Wydad Fes')}::${canonicalTeamKey('Raja Casablanca')}`, makeOutcome(0, 1));
+  assert.equal(lookupVerifiedOutcomeByTeamMatch(ambig, 'football', 'Wydad AC', 'Raja Casablanca'), undefined);
+});
+
+test('parseSportyBetEventOutcome handles Football Ended, Ice Hockey AP regulation extraction, Basketball, Tennis, and non-ended guards', () => {
+  // Kuwait SC vs Al-Fahaheel (2:0 Ended)
+  const kuwait = parseSportyBetEventOutcome({
+    eventId: 'sr:match:77713124',
+    estimateStartTime: 1798130700000,
+    status: 4,
+    matchStatus: 'Ended',
+    setScore: '2:0',
+    gameScore: ['1:0', '1:0'],
+    homeTeamName: 'Kuwait SC',
+    awayTeamName: 'Al-Fahaheel',
+    sport: { id: 'sr:sport:1', name: 'Football' },
+    markets: [],
+  });
+  assert.ok(kuwait);
+  assert.equal(kuwait.homeScore, 2);
+  assert.equal(kuwait.awayScore, 0);
+  assert.equal(kuwait.scoreScope, 'REGULATION');
+  assert.equal(kuwait.wentToOvertime, false);
+  assert.equal(kuwait.provider, 'SportyBet Official');
+
+  // Lokomotiv Yaroslavl vs CSKA Moscow (2:3 AP -> regulation 2-2)
+  const khl = parseSportyBetEventOutcome({
+    eventId: 'sr:match:72166874',
+    estimateStartTime: 1798129800000,
+    status: 4,
+    matchStatus: 'AP',
+    setScore: '2:3',
+    gameScore: ['0:0', '1:1', '1:1', '0:0', '0:1'],
+    homeTeamName: 'Lokomotiv Yaroslavl',
+    awayTeamName: 'CSKA Moscow',
+    sport: { id: 'sr:sport:4', name: 'Ice Hockey' },
+    markets: [],
+  });
+  assert.ok(khl);
+  assert.equal(khl.homeScore, 2);
+  assert.equal(khl.awayScore, 2);
+  assert.equal(khl.scoreScope, 'REGULATION');
+  assert.equal(khl.wentToOvertime, true);
+
+  // Live or upcoming matches MUST return undefined
+  assert.equal(
+    parseSportyBetEventOutcome({
+      eventId: 'sr:match:999',
+      estimateStartTime: 1798130700000,
+      status: 1,
+      matchStatus: 'H1',
+      setScore: '1:0',
+      homeTeamName: 'A',
+      awayTeamName: 'B',
+      sport: { id: 'sr:sport:1', name: 'Football' },
+      markets: [],
+    }),
+    undefined
+  );
+
+  // Tennis completed set score
+  const tennis = parseSportyBetEventOutcome({
+    eventId: 'sr:match:888',
+    estimateStartTime: 1798130700000,
+    status: 4,
+    matchStatus: 'Ended',
+    setScore: '2:1',
+    homeTeamName: 'Popko D.',
+    awayTeamName: 'Azkara A.',
+    sport: { id: 'sr:sport:5', name: 'Tennis' },
+    markets: [],
+  });
+  assert.equal(tennis?.homeScore, 2);
+  assert.equal(tennis?.awayScore, 1);
+  assert.equal(tennis?.scoreUnit, 'sets');
+
+  // Postponed event
+  const ppd = parseSportyBetEventOutcome({
+    eventId: 'sr:match:777',
+    estimateStartTime: 1798130700000,
+    status: 0,
+    matchStatus: 'Postponed',
+    homeTeamName: 'A',
+    awayTeamName: 'B',
+    markets: [],
+  });
+  assert.equal(ppd?.eventState, 'POSTPONED');
 });

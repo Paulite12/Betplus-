@@ -421,29 +421,37 @@ export async function buildDailySportyBetDesk(params: {
   });
   await saveCandidateEvaluations(evalRecords);
 
-  const maxSelectionsCap = await getSportyBetMaxSelectionsCap();
-  const buildRes = await buildStage4TicketsForDate({
-    dateKey,
-    maxSelectionsCap,
-    requireUserApproval: false,
-    refreshFromSportyBet: false,
-  }).catch((err) => {
-    console.warn('[sportybet] ticket build warn:', err);
-    return null;
-  });
+  let builtTicketCount = 0;
+  let dailyCount = 0;
+  let maxExposureObserved = 0;
 
-  const dailyRes = await buildDailyAutoSlipsForDate({ dateKey }).catch((err) => {
-    console.warn('[sportybet] daily 5-slip auto-build warn:', err);
-    return null;
-  });
+  if (verification.sportybetReachable) {
+    const maxSelectionsCap = await getSportyBetMaxSelectionsCap();
+    const buildRes = await buildStage4TicketsForDate({
+      dateKey,
+      maxSelectionsCap,
+      requireUserApproval: false,
+      refreshFromSportyBet: false,
+    }).catch((err) => {
+      console.warn('[sportybet] ticket build warn:', err);
+      return null;
+    });
+
+    const dailyRes = await buildDailyAutoSlipsForDate({ dateKey }).catch((err) => {
+      console.warn('[sportybet] daily 5-slip auto-build warn:', err);
+      return null;
+    });
+
+    builtTicketCount = buildRes?.tickets.length ?? 0;
+    dailyCount = dailyRes?.tickets.filter((t) => t.legs.length > 0).length ?? 0;
+    maxExposureObserved = dailyRes?.maxExposureObserved ?? 0;
+  }
 
   await syncActiveTicketsSettlement(dateKey);
   await verifyAllSportyBetHistoryCodes({ dateKey, triggerResultsCheck: false }).catch((err) =>
     console.warn('[sportybet] post-build history code verification warn:', err)
   );
 
-  const builtTicketCount = buildRes?.tickets.length ?? 0;
-  const dailyCount = dailyRes?.tickets.filter((t) => t.legs.length > 0).length ?? 0;
   return {
     ok: true,
     dateKey,
@@ -452,8 +460,8 @@ export async function buildDailySportyBetDesk(params: {
     verifiedCount: verification.matchedCandidates.length,
     unavailableCount: verification.unavailableRecords.length,
     message: verification.sportybetReachable
-      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria, auto-built ${dailyCount} diversified daily bet slip(s) (max ${dailyRes?.maxExposureObserved ?? 0}/2 slips per match) and ${builtTicketCount} matrix ticket(s).`
-      : 'SportyBet Nigeria could not be reached; predictions preserved and verification marked pending.',
+      ? `Verified ${verification.matchedCandidates.length} market(s) on SportyBet Nigeria, auto-built ${dailyCount} diversified daily bet slip(s) (max ${maxExposureObserved}/2 slips per match) and ${builtTicketCount} matrix ticket(s).`
+      : 'SportyBet Nigeria could not be reached; existing launched slips, predictions, and booking codes were preserved.',
   };
 }
 

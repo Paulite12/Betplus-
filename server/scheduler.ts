@@ -27,6 +27,7 @@ import {
   getSportyBetVerificationsByDate,
   insertScanLog,
   listArchiveDates,
+  restoreClobberedBookedStage4Tickets,
   saveDailySnapshot,
   saveScanDiagnostics,
   setSetting,
@@ -1108,9 +1109,18 @@ export async function ensureTodayDataOnStartup(): Promise<void> {
 
   setTimeout(() => {
     void (async () => {
+      const restoredCount = await restoreClobberedBookedStage4Tickets().catch((err) => {
+        console.warn('[startup] Restore clobbered booked tickets warn:', err);
+        return 0;
+      });
+      if (restoredCount > 0) {
+        console.log(`[startup] Restored ${restoredCount} previously booked ticket(s) that were overwritten by empty rebuilds.`);
+      }
       const pendingAll = await getPendingPredictionsForSettlement().catch(() => []);
       const hasStalePriorDay = pendingAll.some((p) => p.dateKey < dateKey);
-      const idempotencyKey = hasStalePriorDay
+      const hasUnconfirmed = pendingAll.some((p) => p.status === 'RESULT UNCONFIRMED');
+      const needsCatchup = hasStalePriorDay || restoredCount > 0 || hasUnconfirmed;
+      const idempotencyKey = needsCatchup
         ? `results-startup-catchup:${dateKey}:${Math.floor(Date.now() / 60_000)}`
         : `results-startup:${dateKey}`;
       if (hasStalePriorDay) {

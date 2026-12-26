@@ -59,6 +59,8 @@ export interface SportyBetRawEvent {
   estimateStartTime: number;
   status: number;
   matchStatus?: string;
+  setScore?: string;
+  gameScore?: string[];
   homeTeamName: string;
   awayTeamName: string;
   sport?: {

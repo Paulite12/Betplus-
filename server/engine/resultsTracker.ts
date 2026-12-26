@@ -6,11 +6,14 @@ import {
   getAnalyzedPredictionsByDate,
   getPendingPredictionsForSettlement,
   getPendingRejectedBenchmarkPredictions,
+  getSportyBetEventIdsByPredictionIds,
   getStage4TicketsByDateAll,
   maybeRecordCalibrationSnapshot,
   settlePredictionRecord,
   updateStage4TicketSettlementStatus,
 } from '../db';
+import { fetchSportyBetEventDetail } from '../sportybet/sportybetClient';
+import type { SportyBetRawEvent } from '../sportybet/slipBuilder';
 import { isPostgresConfigured, postgresDb as db } from '../postgresDb';
 import {
   getLagosDateKey,
@@ -39,10 +42,32 @@ export function getMinimumMatchElapsedMinutes(sport: string): number {
   return 110;
 }
 
+const RESULT_GENERIC_TOKENS = new Set([
+  'al', 'el', 'fc', 'sc', 'ac', 'cf', 'bk', 'fk', 'sk', 'nk', 'kf', 'cd', 'ud', 'sd', 'rc',
+  'club', 'cultural', 'sport', 'sports', 'sporting', 'athletic', 'atletico', 'city', 'united',
+  'town', 'rovers', 'wanderers', 'real', 'inter', 'youth', 'reserve', 'reserves', 'team',
+]);
+
+function significantClubTokens(canonicalKey: string): string[] {
+  return canonicalKey
+    .replace(/#/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 4 && !RESULT_GENERIC_TOKENS.has(t));
+}
+
+function isSingleSideTokenSubset(keyA: string, keyB: string): boolean {
+  const a = significantClubTokens(keyA);
+  const b = significantClubTokens(keyB);
+  if (a.length === 0 || b.length === 0) return false;
+  const [shorter, longer] = a.length <= b.length ? [a, new Set(b)] : [b, new Set(a)];
+  return shorter.every((tok) => longer.has(tok));
+}
+
 /**
  * Looks up a completed VerifiedOutcome by exact canonical key first, then falls back
- * to a unique, unambiguous teamSimilarity match (>= 0.70 on both sides, strict qualifier safety
- * via teamSimilarity returning 0 for women/youth/reserve mismatches).
+ * to a unique, unambiguous teamSimilarity match (>= 0.70 on both sides, or a unique
+ * single-side token-subset rescue when the opponent is >= 0.90). Strict qualifier safety
+ * prevents women/youth/reserve cross-matching.
  */
 export function lookupVerifiedOutcomeByTeamMatch(
   map: Map<string, VerifiedOutcome>,
@@ -63,6 +88,9 @@ export function lookupVerifiedOutcomeByTeamMatch(
   let bestAvg = 0;
   let tie = false;
 
+  let subsetBest: VerifiedOutcome | undefined;
+  let subsetCount = 0;
+
   for (const [k, val] of map.entries()) {
     if (prefix && !k.startsWith(prefix)) continue;
     const rest = prefix ? k.slice(prefix.length) : k;
@@ -71,24 +99,34 @@ export function lookupVerifiedOutcomeByTeamMatch(
     const candH = rest.slice(0, sep);
     const candA = rest.slice(sep + 2);
     if (!candH || !candA) continue;
-    const hSim = teamSimilarity(homeTeam, candH.replace(/#/g, ' '));
-    const aSim = teamSimilarity(awayTeam, candA.replace(/#/g, ' '));
-    // Re-check with canonical raw keys when qualifiers (#w/#u23/etc.) are present on either side
     if (candH.includes('#') !== hKey.includes('#') || candA.includes('#') !== aKey.includes('#')) {
       continue;
     }
-    if (hSim < MIN_SIM || aSim < MIN_SIM) continue;
-    const avg = (hSim + aSim) / 2;
-    if (avg > bestAvg + 0.001) {
-      bestAvg = avg;
-      best = val;
-      tie = false;
-    } else if (Math.abs(avg - bestAvg) <= 0.001) {
-      tie = true;
+    const hSim = teamSimilarity(homeTeam, candH.replace(/#/g, ' '));
+    const aSim = teamSimilarity(awayTeam, candA.replace(/#/g, ' '));
+    if (hSim >= MIN_SIM && aSim >= MIN_SIM) {
+      const avg = (hSim + aSim) / 2;
+      if (avg > bestAvg + 0.001) {
+        bestAvg = avg;
+        best = val;
+        tie = false;
+      } else if (Math.abs(avg - bestAvg) <= 0.001) {
+        tie = true;
+      }
+      continue;
+    }
+
+    // Strict unique single-side subset rescue (e.g., Teuta vs Egnatia <-> Teuta Durres vs KF Egnatia)
+    const homeExact = hSim >= 0.9 && isSingleSideTokenSubset(aKey, candA);
+    const awayExact = aSim >= 0.9 && isSingleSideTokenSubset(hKey, candH);
+    if (homeExact || awayExact) {
+      subsetBest = val;
+      subsetCount++;
     }
   }
 
-  return tie ? undefined : best;
+  if (best) return tie ? undefined : best;
+  return subsetCount === 1 ? subsetBest : undefined;
 }
 
 const LIVESCORE_SPORT_MAP: ReadonlyArray<{ sport: string; slug: string; unit: 'goals' | 'points' }> = [
@@ -96,6 +134,191 @@ const LIVESCORE_SPORT_MAP: ReadonlyArray<{ sport: string; slug: string; unit: 'g
   { sport: 'basketball', slug: 'basketball', unit: 'points' },
   { sport: 'ice hockey', slug: 'hockey', unit: 'goals' },
 ];
+
+function parseColonScorePair(raw: string | undefined): [number, number] | null {
+  if (!raw) return null;
+  const m = String(raw).trim().match(/^(\d+)\s*:\s*(\d+)$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const a = Number(m[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(a)) return null;
+  return [h, a];
+}
+
+function sumPeriodScores(periods: string[] | undefined, count: number): [number, number] | null {
+  if (!Array.isArray(periods) || periods.length < count) return null;
+  let home = 0;
+  let away = 0;
+  for (let i = 0; i < count; i++) {
+    const pair = parseColonScorePair(periods[i]);
+    if (!pair) return null;
+    home += pair[0];
+    away += pair[1];
+  }
+  return [home, away];
+}
+
+/**
+ * Converts a SportyBet Nigeria event detail payload (/factsCenter/event) into a
+ * verified completed VerifiedOutcome with exact regulation-time extraction for
+ * Football (2 halves) and Ice Hockey (3 periods) whenever OT/penalties occurred.
+ */
+export function parseSportyBetEventOutcome(
+  raw: SportyBetRawEvent | null | undefined,
+  sportHint?: string
+): VerifiedOutcome | undefined {
+  if (!raw) return undefined;
+  const ms = String(raw.matchStatus ?? '').trim().toUpperCase();
+  if (ms === 'POSTPONED' || ms === 'POSTP.') {
+    return {
+      homeScore: null,
+      awayScore: null,
+      eventState: 'POSTPONED',
+      provider: 'SportyBet Official',
+      notes: 'Postponed per SportyBet Official event feed.',
+    };
+  }
+  if (ms === 'CANCELLED' || ms === 'CANCELED' || ms === 'CANC.') {
+    return {
+      homeScore: null,
+      awayScore: null,
+      eventState: 'CANCELLED',
+      provider: 'SportyBet Official',
+      notes: 'Cancelled per SportyBet Official event feed.',
+    };
+  }
+  if (ms === 'ABANDONED' || ms === 'ABAND.') {
+    return {
+      homeScore: null,
+      awayScore: null,
+      eventState: 'ABANDONED',
+      provider: 'SportyBet Official',
+      notes: 'Abandoned per SportyBet Official event feed.',
+    };
+  }
+  if (ms === 'RETIRED') {
+    return {
+      homeScore: null,
+      awayScore: null,
+      eventState: 'RETIRED',
+      provider: 'SportyBet Official',
+      notes: 'Retired per SportyBet Official event feed.',
+    };
+  }
+  if (ms === 'WALKOVER') {
+    return {
+      homeScore: null,
+      awayScore: null,
+      eventState: 'RETIRED',
+      provider: 'SportyBet Official',
+      notes: 'Walkover per SportyBet Official event feed.',
+    };
+  }
+
+  const isEnded =
+    ms === 'ENDED' ||
+    ms === 'FT' ||
+    ms === 'AET' ||
+    ms === 'AP' ||
+    ms === 'AOT' ||
+    ms === 'AFTER OT' ||
+    ms === 'AFTER PENALTIES' ||
+    ms === 'FINAL' ||
+    (raw.status === 4 && Boolean(raw.setScore));
+  if (!isEnded) return undefined;
+
+  const finalPair = parseColonScorePair(raw.setScore);
+  if (!finalPair) return undefined;
+
+  const sportLower = String(raw.sport?.name || sportHint || '').toLowerCase().trim();
+  const isOt = ms === 'AET' || ms === 'AP' || ms === 'AOT' || ms === 'AFTER OT' || ms === 'AFTER PENALTIES';
+
+  if (sportLower === 'ice hockey') {
+    const regPair =
+      isOt || (Array.isArray(raw.gameScore) && raw.gameScore.length > 3)
+        ? sumPeriodScores(raw.gameScore, 3)
+        : finalPair;
+    if (regPair) {
+      return {
+        homeScore: regPair[0],
+        awayScore: regPair[1],
+        eventState: 'FINISHED',
+        provider: 'SportyBet Official',
+        notes: isOt
+          ? `Official regulation score ${regPair[0]}-${regPair[1]} (final incl. ${ms}: ${finalPair[0]}-${finalPair[1]}) from SportyBet Official.`
+          : `Official final score (${ms || 'ENDED'}) from SportyBet Official.`,
+        scoreUnit: 'goals',
+        scoreScope: 'REGULATION',
+        wentToOvertime: isOt,
+      };
+    }
+    return {
+      homeScore: finalPair[0],
+      awayScore: finalPair[1],
+      eventState: 'FINISHED',
+      provider: 'SportyBet Official',
+      notes: `Official final score (${ms || 'ENDED'}) from SportyBet Official.`,
+      scoreUnit: 'goals',
+      scoreScope: isOt ? 'FINAL_INCL_OVERTIME' : 'REGULATION',
+      wentToOvertime: isOt,
+    };
+  }
+
+  if (sportLower === 'basketball' || sportLower === 'volleyball') {
+    return {
+      homeScore: finalPair[0],
+      awayScore: finalPair[1],
+      eventState: 'FINISHED',
+      provider: 'SportyBet Official',
+      notes: `Official final score (${ms || 'ENDED'}) from SportyBet Official.`,
+      scoreUnit: 'points',
+      scoreScope: 'FINAL_INCL_OVERTIME',
+      wentToOvertime: isOt,
+    };
+  }
+
+  if (sportLower === 'tennis') {
+    return {
+      homeScore: finalPair[0],
+      awayScore: finalPair[1],
+      eventState: 'FINISHED',
+      provider: 'SportyBet Official',
+      notes: `Official final set score (${ms || 'ENDED'}) from SportyBet Official.`,
+      scoreUnit: 'sets',
+      scoreScope: 'FINAL_INCL_OVERTIME',
+      wentToOvertime: false,
+    };
+  }
+
+  // Football / handball / default goals regulation-time extraction
+  const footballOt = isOt || (Array.isArray(raw.gameScore) && raw.gameScore.length > 2);
+  const regPair = footballOt ? sumPeriodScores(raw.gameScore, 2) : finalPair;
+  if (regPair) {
+    return {
+      homeScore: regPair[0],
+      awayScore: regPair[1],
+      eventState: 'FINISHED',
+      provider: 'SportyBet Official',
+      notes: footballOt
+        ? `Official 90m regulation score ${regPair[0]}-${regPair[1]} (final incl. ${ms}: ${finalPair[0]}-${finalPair[1]}) from SportyBet Official.`
+        : `Official full-time score (${ms || 'ENDED'}) from SportyBet Official.`,
+      scoreUnit: 'goals',
+      scoreScope: 'REGULATION',
+      wentToOvertime: footballOt,
+    };
+  }
+
+  return {
+    homeScore: finalPair[0],
+    awayScore: finalPair[1],
+    eventState: 'FINISHED',
+    provider: 'SportyBet Official',
+    notes: `Official final score (${ms || 'ENDED'}) from SportyBet Official.`,
+    scoreUnit: 'goals',
+    scoreScope: isOt ? 'FINAL_INCL_OVERTIME' : 'REGULATION',
+    wentToOvertime: isOt,
+  };
+}
 
 async function fetchLiveScoreCompletedScoresForDate(
   dateKey: string,
@@ -1192,6 +1415,13 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
   let settled = 0;
   let unconfirmed = 0;
 
+  // Pre-load exact SportyBet event IDs for eligible predictions so any match missed by
+  // ESPN/LiveScore/FD/API-Sports (e.g., Kuwait Emir Cup, KHL, ITF Tennis) resolves officially.
+  const predEventIds = await getSportyBetEventIdsByPredictionIds(eligible.map((p) => p.id)).catch(
+    () => new Map<string, string>()
+  );
+  const sportyBetOutcomeCache = new Map<string, VerifiedOutcome | null>();
+
   for (const pred of eligible) {
     const rawSportPrefix = pred.sport.toLowerCase();
     const sportPrefix = !rawSportPrefix || rawSportPrefix === 'unknown' ? 'football' : rawSportPrefix;
@@ -1205,6 +1435,21 @@ export async function runResultsVerification(targetDateKey?: string): Promise<{
     const providerOutcomes = [fd, asOut, espnOut, lsOut, olOut, elOut].filter(
       (item): item is VerifiedOutcome => item !== undefined
     );
+
+    if (providerOutcomes.length === 0) {
+      const evId = predEventIds.get(pred.id);
+      if (evId) {
+        let sbOutcome = sportyBetOutcomeCache.get(evId);
+        if (sbOutcome === undefined) {
+          const detail = await fetchSportyBetEventDetail(evId).catch(() => null);
+          sbOutcome = parseSportyBetEventOutcome(detail, pred.sport) ?? null;
+          sportyBetOutcomeCache.set(evId, sbOutcome);
+        }
+        if (sbOutcome) {
+          providerOutcomes.push(sbOutcome);
+        }
+      }
+    }
 
     const resolution = resolveMultiSourceVerification(providerOutcomes);
 

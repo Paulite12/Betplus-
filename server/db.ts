@@ -740,6 +740,51 @@ export async function getPendingPredictionsForSettlement(dateKey?: string): Prom
   return rows.map(mapAnalyzedRow);
 }
 
+export async function getSportyBetEventIdsByPredictionIds(
+  predictionIds: string[]
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (!isPostgresConfigured() || predictionIds.length === 0) return result;
+  await ensureStage4SchemaAndMigrate();
+  const uniqueIds = Array.from(new Set(predictionIds.filter(Boolean)));
+  const chunkSize = 200;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const legRows = (await db
+      .prepare(
+        `SELECT DISTINCT prediction_id, sportybet_event_id
+         FROM betpulse_ticket_legs
+         WHERE prediction_id IN (${placeholders})
+           AND sportybet_event_id IS NOT NULL AND sportybet_event_id != ''`
+      )
+      .all(...chunk)) as Array<{ prediction_id: string; sportybet_event_id: string }>;
+    for (const r of legRows) {
+      if (r.prediction_id && r.sportybet_event_id && !result.has(r.prediction_id)) {
+        result.set(String(r.prediction_id), String(r.sportybet_event_id));
+      }
+    }
+    const missing = chunk.filter((id) => !result.has(id));
+    if (missing.length > 0) {
+      const mPlaceholders = missing.map(() => '?').join(',');
+      const verRows = (await db
+        .prepare(
+          `SELECT DISTINCT prediction_id, sportybet_event_id
+           FROM sportybet_verifications
+           WHERE prediction_id IN (${mPlaceholders})
+             AND sportybet_event_id IS NOT NULL AND sportybet_event_id != ''`
+        )
+        .all(...missing)) as Array<{ prediction_id: string; sportybet_event_id: string }>;
+      for (const r of verRows) {
+        if (r.prediction_id && r.sportybet_event_id && !result.has(r.prediction_id)) {
+          result.set(String(r.prediction_id), String(r.sportybet_event_id));
+        }
+      }
+    }
+  }
+  return result;
+}
+
 export async function getPendingRejectedBenchmarkPredictions(dateKey?: string): Promise<AnalyzedPrediction[]> {
   const sql = dateKey
     ? `SELECT * FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING' AND date_key = ?`
@@ -2173,11 +2218,121 @@ export async function getNextStage4TicketVersionMap(
   return map;
 }
 
+export interface ActiveTicketProtectionInput {
+  existingBookingCode: string | null;
+  existingSettlementStatus: string;
+  existingLegCount: number;
+  incomingLegCount: number;
+  incomingBookingCode: string | null;
+}
+
+/**
+ * Prevents automatic or late-day rebuilds from wiping out real launched slips:
+ * 1) Never replace an active ticket that has legs or a booking code with an empty 0-leg rebuild.
+ * 2) Never replace an active ticket that already has a booking code and is settled (WON/LOST).
+ * 3) Never replace an active ticket that already has a booking code with an unbooked rebuild.
+ */
+export function shouldProtectActiveStage4Ticket(input: ActiveTicketProtectionInput): boolean {
+  const hasExistingCode = Boolean(input.existingBookingCode && input.existingBookingCode.trim());
+  const hasIncomingCode = Boolean(input.incomingBookingCode && input.incomingBookingCode.trim());
+  const settled =
+    input.existingSettlementStatus === 'WON' || input.existingSettlementStatus === 'LOST';
+
+  if (input.incomingLegCount === 0 && (hasExistingCode || input.existingLegCount > 0 || settled)) {
+    return true;
+  }
+  if (hasExistingCode && settled) {
+    return true;
+  }
+  if (hasExistingCode && !hasIncomingCode && input.incomingLegCount < input.existingLegCount) {
+    return true;
+  }
+  return false;
+}
+
+export async function restoreClobberedBookedStage4Tickets(dateKey?: string): Promise<number> {
+  if (!isPostgresConfigured()) return 0;
+  await ensureStage4SchemaAndMigrate();
+  let restored = 0;
+
+  await db.transaction(async () => {
+    const scopeClause = dateKey ? 'WHERE t.date_key = ?' : '';
+    const rows = (await db
+      .prepare(
+        `SELECT
+           t.id, t.date_key, t.risk_profile, t.target_tier, t.version, t.is_active,
+           t.booking_code, t.settlement_status,
+           (SELECT COUNT(*) FROM betpulse_ticket_legs l WHERE l.ticket_id = t.id) AS leg_count
+         FROM betpulse_tickets t
+         ${scopeClause}
+         ORDER BY t.date_key DESC, t.risk_profile, t.target_tier, t.version DESC, t.created_at DESC`
+      )
+      .all(...(dateKey ? [dateKey] : []))) as Array<{
+      id: string;
+      date_key: string;
+      risk_profile: string;
+      target_tier: string;
+      version: number;
+      is_active: number;
+      booking_code: string | null;
+      settlement_status: string;
+      leg_count: number | string;
+    }>;
+
+    const groups = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const k = `${r.date_key}::${r.risk_profile}::${r.target_tier}`;
+      const list = groups.get(k) ?? [];
+      list.push(r);
+      groups.set(k, list);
+    }
+
+    const deactivateGroupStmt = db.prepare(
+      `UPDATE betpulse_tickets SET is_active = 0
+       WHERE date_key = ? AND risk_profile = ? AND target_tier = ?`
+    );
+    const activateStmt = db.prepare(`UPDATE betpulse_tickets SET is_active = 1 WHERE id = ?`);
+
+    for (const list of groups.values()) {
+      const active = list.find((r) => Number(r.is_active) === 1);
+      const activeHasRealContent =
+        active &&
+        (Number(active.leg_count) > 0 ||
+          Boolean(active.booking_code && active.booking_code.trim()));
+      if (activeHasRealContent) continue;
+
+      const bestBooked = list.find(
+        (r) => Boolean(r.booking_code && r.booking_code.trim()) && Number(r.leg_count) > 0
+      );
+      if (!bestBooked) continue;
+
+      await deactivateGroupStmt.run(
+        bestBooked.date_key,
+        bestBooked.risk_profile,
+        bestBooked.target_tier
+      );
+      await activateStmt.run(bestBooked.id);
+      restored++;
+    }
+  });
+
+  if (restored > 0) {
+    invalidateSportyBetPerformanceCache();
+  }
+  return restored;
+}
+
 export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promise<void> {
   if (!isPostgresConfigured() || tickets.length === 0) return;
   await ensureStage4SchemaAndMigrate();
   await ensureTicketLegLaneColumns();
   await db.transaction(async () => {
+    const existingActiveStmt = db.prepare(
+      `SELECT t.id, t.booking_code, t.settlement_status,
+              (SELECT COUNT(*) FROM betpulse_ticket_legs l WHERE l.ticket_id = t.id) AS leg_count
+       FROM betpulse_tickets t
+       WHERE t.date_key = ? AND t.risk_profile = ? AND t.target_tier = ? AND t.is_active = 1`
+    );
     const deactivateStmt = db.prepare(
       `UPDATE betpulse_tickets SET is_active = 0
        WHERE date_key = ? AND risk_profile = ? AND target_tier = ?`
@@ -2215,6 +2370,29 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
     );
 
     for (const t of tickets) {
+      const existingRows = (await existingActiveStmt.all(
+        t.dateKey,
+        t.riskProfile,
+        t.targetTier
+      )) as Array<{
+        id: string;
+        booking_code: string | null;
+        settlement_status: string;
+        leg_count: number | string;
+      }>;
+      const shouldKeepExisting = existingRows.some((r) =>
+        shouldProtectActiveStage4Ticket({
+          existingBookingCode: r.booking_code,
+          existingSettlementStatus: String(r.settlement_status || 'PENDING'),
+          existingLegCount: Number(r.leg_count || 0),
+          incomingLegCount: t.legs.length,
+          incomingBookingCode: t.bookingCode,
+        })
+      );
+      if (shouldKeepExisting) {
+        continue;
+      }
+
       await deactivateStmt.run(t.dateKey, t.riskProfile, t.targetTier);
       await insTicketStmt.run(
         t.id,

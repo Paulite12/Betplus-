@@ -56,23 +56,23 @@ export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
     minOdds: 1.12,
     maxOdds: 2.0,
     maxLegs: 2,
-    preferredMinProb: 0.68,
+    preferredMinProb: 0.65,
     fallbackMinProb: 0.55,
     minLegOdds: 1.12,
     maxLegOdds: 1.85,
-    description: 'Strongest high-probability, lowest-margin pick (or tight pair) for the day.',
+    description: 'Strongest high-probability pick (or tight pair) for the day.',
   },
   {
     tierKey: 'DAILY_TWO_ODDS',
     label: '2 Odds',
     riskProfile: 'LOW_RISK',
     minOdds: 1.75,
-    maxOdds: 2.6,
+    maxOdds: 2.5,
     maxLegs: 3,
-    preferredMinProb: 0.55,
-    fallbackMinProb: 0.45,
+    preferredMinProb: 0.58,
+    fallbackMinProb: 0.48,
     minLegOdds: 1.12,
-    maxLegOdds: 2.2,
+    maxLegOdds: 2.1,
     description: 'Balanced 2-odds target built from distinct verified fixtures.',
   },
   {
@@ -82,11 +82,11 @@ export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
     minOdds: 3.0,
     maxOdds: 5.5,
     maxLegs: 4,
-    preferredMinProb: 0.48,
-    fallbackMinProb: 0.40,
+    preferredMinProb: 0.52,
+    fallbackMinProb: 0.42,
     minLegOdds: 1.14,
     maxLegOdds: 2.4,
-    description: 'Moderate-risk 3–5 odds accumulator prioritising lower bookmaker margin.',
+    description: 'Moderate-risk 3–5 odds accumulator shuffled across unused games first.',
   },
   {
     tierKey: 'DAILY_TEN_ODDS',
@@ -95,11 +95,11 @@ export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
     minOdds: 8.5,
     maxOdds: 13.5,
     maxLegs: 7,
-    preferredMinProb: 0.42,
-    fallbackMinProb: 0.30,
+    preferredMinProb: 0.46,
+    fallbackMinProb: 0.36,
     minLegOdds: 1.15,
-    maxLegOdds: 3.6,
-    description: 'Diversified 10-odds accumulator capped at 2 appearances per fixture.',
+    maxLegOdds: 2.8,
+    description: 'Diversified 10-odds accumulator capped at 2 cashout appearances per fixture.',
   },
   {
     tierKey: 'DAILY_MAXIMUM_ODDS',
@@ -108,11 +108,11 @@ export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
     minOdds: 10.0,
     maxOdds: 100000.0,
     maxLegs: BIG_ODDS_MAX_LEGS_CAP,
-    preferredMinProb: 0.42,
-    fallbackMinProb: 0.30,
+    preferredMinProb: 0.44,
+    fallbackMinProb: 0.34,
     minLegOdds: 1.15,
-    maxLegOdds: 3.5,
-    description: 'Largest reasonable multi-leg accumulator built from all eligible verified matches (can reach 1,000x+ when enough quality picks exist).',
+    maxLegOdds: 2.8,
+    description: 'Largest reasonable multi-leg accumulator built from verified matches (can reach 1,000x+ when enough matches exist).',
   },
   {
     tierKey: 'DAILY_HUNDRED_ODDS',
@@ -121,12 +121,12 @@ export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
     minOdds: 75.0,
     maxOdds: 180.0,
     maxLegs: 18,
-    preferredMinProb: 0.42,
-    fallbackMinProb: 0.30,
-    minLegOdds: 1.20,
-    maxLegOdds: 3.6,
+    preferredMinProb: 0.44,
+    fallbackMinProb: 0.34,
+    minLegOdds: 1.2,
+    maxLegOdds: 3.2,
     isBigOddsLane: true,
-    description: 'High-upside ~100-odds ticket built from distinct verified matches with solid accuracy and controlled margin.',
+    description: 'High-upside ~100-odds ticket built from well-shared verified matches with controlled margin.',
   },
   {
     tierKey: 'DAILY_JACKPOT',
@@ -135,10 +135,10 @@ export const DAILY_SLIP_SPECS: DailySlipSpec[] = [
     minOdds: 10000.0,
     maxOdds: 500000.0,
     maxLegs: BIG_ODDS_MAX_LEGS_CAP,
-    preferredMinProb: 0.38,
-    fallbackMinProb: 0.25,
+    preferredMinProb: 0.4,
+    fallbackMinProb: 0.3,
     minLegOdds: 1.25,
-    maxLegOdds: 4.5,
+    maxLegOdds: 3.4,
     isBigOddsLane: true,
     description: 'Small-stake ₦100 jackpot chasing ₦1M+ from reasonable distinct verified matches (one pick per match, high variance).',
   },
@@ -217,14 +217,35 @@ function buildDeterministicTicketId(dateKey: string, tierKey: DailySlipTierKey):
   return `daily_${hash}`;
 }
 
+/**
+ * Deterministic shuffle jitter in [-6, +6] per (dateKey, tierKey, eventKey)
+ * so equally strong fixtures rotate cleanly across tickets instead of clustering.
+ */
+function deterministicShuffleJitter(dateKey: string, tierKey: string, eventKey: string): number {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${dateKey}::${tierKey}::${eventKey}`)
+    .digest();
+  // Map first 2 bytes (0..65535) linearly to [-6, +6]
+  const u = hash.readUInt16BE(0) / 65535;
+  return (u * 2 - 1) * 6;
+}
+
 function scoreCandidateForSlip(
   cand: PoolCandidate,
   spec: DailySlipSpec,
-  exposure: number,
-  currentOdds: number
+  cashoutExposure: number,
+  currentOdds: number,
+  context: {
+    dateKey: string;
+    totalExposure: number;
+    chosenSports: Map<string, number>;
+  }
 ): number {
-  // Always strongly prefer games that haven't been used in another daily slip yet
-  let score = -exposure * 40;
+  const isBig = Boolean(spec.isBigOddsLane);
+  // Share games evenly across ALL 7 tickets: strictly prefer unused games first
+  // (exposure 0 >> 1 >> 2 >> ...) so one upset cannot wipe out many tickets.
+  let score = -context.totalExposure * 120 - cashoutExposure * 60;
   // Reward expected return per 100 staked (less bookmaker vigorish = better)
   score += (cand.expectedReturnPer100 - 80) * 1.1;
   // Reward lower market margin directly
@@ -233,22 +254,27 @@ function scoreCandidateForSlip(
   }
   // Reward higher probability on conservative / best-selection slips;
   // for big-odds / jackpot slips, balance solid probability with meaningful odds multiplier
-  if (spec.isBigOddsLane) {
-    score += cand.pRaw * 16 + Math.min(cand.odds, 3.2) * 8;
+  if (isBig) {
+    score += cand.pRaw * 20 + Math.min(cand.odds, 2.8) * 7;
   } else if (spec.tierKey === 'DAILY_BEST_SELECTION' || spec.tierKey === 'DAILY_TWO_ODDS') {
-    score += cand.pRaw * 25;
+    score += cand.pRaw * 30;
   } else {
-    score += cand.pRaw * 10;
+    score += cand.pRaw * 16;
+  }
+  // Mild sport balance nudge once a slip already has multiple legs
+  if (context.chosenSports.size > 0) {
+    const sportKey = cand.prediction.sport.toLowerCase().trim();
+    const existingForSport = context.chosenSports.get(sportKey) ?? 0;
+    if (existingForSport === 0) score += 4;
   }
   // Smart accuracy-odds sweet spot: 1.25–1.95 odds, margin <= 8%, hit prob >= 50%.
-  // Keep lighter on Best Selection so ultra-safe higher-probability picks still win there.
   const inSweetSpot =
     cand.odds >= 1.25 &&
     cand.odds <= 1.95 &&
     cand.pRaw >= 0.5 &&
     (cand.marketMargin === null || cand.marketMargin <= 0.08);
   if (inSweetSpot) {
-    score += spec.isBigOddsLane ? 10 : spec.tierKey === 'DAILY_BEST_SELECTION' ? 3 : 8;
+    score += isBig ? 10 : spec.tierKey === 'DAILY_BEST_SELECTION' ? 3 : 8;
   }
   // Slight nudge toward picks that help hit the slip target cleanly without over-shooting
   const remainingRatio = spec.minOdds / Math.max(1, currentOdds);
@@ -258,6 +284,10 @@ function scoreCandidateForSlip(
   // Slightly prefer games with confirmed automated result settlement
   if (cand.resultsTrackingAvailable) {
     score += 3;
+  }
+  // Deterministic shuffling among comparable games (never shuffles Best Selection)
+  if (spec.tierKey !== 'DAILY_BEST_SELECTION') {
+    score += deterministicShuffleJitter(context.dateKey, spec.tierKey, cand.eventKey);
   }
   return score;
 }
@@ -324,6 +354,7 @@ export interface BuildDailyFiveSlipsResult {
   tickets: Stage4Ticket[];
   eventExposure: EventExposureEntry[];
   maxExposureObserved: number;
+  maxTotalExposureObserved: number;
   eligibleUniqueEvents: number;
 }
 
@@ -415,26 +446,23 @@ export function buildDailyFiveSlips(params: {
     if (!existing) {
       bestByEvent.set(eventKey, cand);
     } else {
-      // Keep the single best cashout pick per match (highest E[return], lowest margin, higher pRaw)
-      const betterReturn = cand.expectedReturnPer100 > existing.expectedReturnPer100 + 0.25;
-      const tiedReturnBetterProb =
-        Math.abs(cand.expectedReturnPer100 - existing.expectedReturnPer100) <= 0.25 &&
-        cand.pRaw > existing.pRaw;
-      if (betterReturn || tiedReturnBetterProb) {
+      // Keep the single strongest, highest-probability verified pick per match
+      const scoreSafe = (c: PoolCandidate) => c.expectedReturnPer100 + c.pRaw * 20;
+      if (scoreSafe(cand) > scoreSafe(existing)) {
         bestByEvent.set(eventKey, cand);
       }
     }
 
     // For Big Odds & ₦100 Jackpot, prefer the strongest *higher-odds* verified pick
-    // per match that still keeps reasonable accuracy and bookmaker margin.
+    // per match that still keeps reasonable accuracy and controlled margin.
     const existingBig = bestBigOddsByEvent.get(eventKey);
     if (!existingBig) {
       bestBigOddsByEvent.set(eventKey, cand);
     } else {
       const scoreBig = (c: PoolCandidate) => {
         const marginPenalty = c.marketMargin !== null ? c.marketMargin * 70 : 4;
-        const oddsBonus = c.odds >= 1.25 && c.odds <= 4.0 ? Math.min(c.odds, 3.2) * 14 : 0;
-        const probOk = c.pRaw >= 0.35 ? c.pRaw * 22 : c.pRaw * 8;
+        const oddsBonus = c.odds >= 1.25 && c.odds <= 3.4 ? Math.min(c.odds, 2.8) * 14 : 0;
+        const probOk = c.pRaw >= 0.35 ? c.pRaw * 24 : c.pRaw * 8;
         const sweetSpot =
           c.odds >= 1.25 &&
           c.odds <= 1.95 &&
@@ -453,6 +481,7 @@ export function buildDailyFiveSlips(params: {
   const pool = Array.from(bestByEvent.values());
   const bigOddsPool = Array.from(bestBigOddsByEvent.values());
   const eventExposureCount = new Map<string, number>();
+  const allSlipExposureCount = new Map<string, number>();
   const eventExposureTiers = new Map<string, string[]>();
   const eventFixtureName = new Map<string, string>();
   const usedLegSets = new Set<string>();
@@ -469,6 +498,7 @@ export function buildDailyFiveSlips(params: {
         : Math.min(spec.maxLegs, cap);
     const chosen: PoolCandidate[] = [];
     const chosenEvents = new Set<string>();
+    const chosenSports = new Map<string, number>();
     let combinedOdds = 1;
     let untrackedCount = 0;
 
@@ -490,14 +520,24 @@ export function buildDailyFiveSlips(params: {
         eligible.sort((a, b) => {
           const expA = isBigOdds ? 0 : (eventExposureCount.get(a.eventKey) ?? 0);
           const expB = isBigOdds ? 0 : (eventExposureCount.get(b.eventKey) ?? 0);
-          const sa = scoreCandidateForSlip(a, spec, expA, combinedOdds);
-          const sb = scoreCandidateForSlip(b, spec, expB, combinedOdds);
+          const sa = scoreCandidateForSlip(a, spec, expA, combinedOdds, {
+            dateKey: params.dateKey,
+            totalExposure: allSlipExposureCount.get(a.eventKey) ?? 0,
+            chosenSports,
+          });
+          const sb = scoreCandidateForSlip(b, spec, expB, combinedOdds, {
+            dateKey: params.dateKey,
+            totalExposure: allSlipExposureCount.get(b.eventKey) ?? 0,
+            chosenSports,
+          });
           return sb - sa;
         });
 
         const pick = eligible[0];
         chosen.push(pick);
         chosenEvents.add(pick.eventKey);
+        const sKey = pick.prediction.sport.toLowerCase().trim();
+        chosenSports.set(sKey, (chosenSports.get(sKey) ?? 0) + 1);
         combinedOdds *= pick.odds;
         if (!pick.resultsTrackingAvailable) untrackedCount++;
 
@@ -515,7 +555,7 @@ export function buildDailyFiveSlips(params: {
       }
     }
 
-    // For Maximum Odds, keep extending across all remaining reasonable verified matches
+    // For Maximum Odds, keep extending across all remaining verified matches
     // (preferred probability first, then fallback floor) so it can reach 100x / 1,000x+
     // when a full slate supports it while keeping cashout reuse capped at maxExposure.
     if (spec.tierKey === 'DAILY_MAXIMUM_ODDS' && chosen.length > 0) {
@@ -535,13 +575,23 @@ export function buildDailyFiveSlips(params: {
             const expA = eventExposureCount.get(a.eventKey) ?? 0;
             const expB = eventExposureCount.get(b.eventKey) ?? 0;
             return (
-              scoreCandidateForSlip(b, spec, expB, combinedOdds) -
-              scoreCandidateForSlip(a, spec, expA, combinedOdds)
+              scoreCandidateForSlip(b, spec, expB, combinedOdds, {
+                dateKey: params.dateKey,
+                totalExposure: allSlipExposureCount.get(b.eventKey) ?? 0,
+                chosenSports,
+              }) -
+              scoreCandidateForSlip(a, spec, expA, combinedOdds, {
+                dateKey: params.dateKey,
+                totalExposure: allSlipExposureCount.get(a.eventKey) ?? 0,
+                chosenSports,
+              })
             );
           });
           const pick = eligible[0];
           chosen.push(pick);
           chosenEvents.add(pick.eventKey);
+          const sKey = pick.prediction.sport.toLowerCase().trim();
+          chosenSports.set(sKey, (chosenSports.get(sKey) ?? 0) + 1);
           combinedOdds *= pick.odds;
           if (!pick.resultsTrackingAvailable) untrackedCount++;
         }
@@ -556,17 +606,22 @@ export function buildDailyFiveSlips(params: {
     const finalChosen = isDuplicateSet ? [] : chosen;
     const finalLegs = isDuplicateSet ? [] : legs;
 
-    if (finalChosen.length > 0 && !isBigOdds) {
-      usedLegSets.add(legHash);
+    if (finalChosen.length > 0) {
       for (const c of finalChosen) {
-        eventExposureCount.set(c.eventKey, (eventExposureCount.get(c.eventKey) ?? 0) + 1);
-        const list = eventExposureTiers.get(c.eventKey) ?? [];
-        list.push(spec.label);
-        eventExposureTiers.set(c.eventKey, list);
-        eventFixtureName.set(
-          c.eventKey,
-          c.verification.fixture || `${c.prediction.homeTeam} vs ${c.prediction.awayTeam}`
-        );
+        allSlipExposureCount.set(c.eventKey, (allSlipExposureCount.get(c.eventKey) ?? 0) + 1);
+      }
+      if (!isBigOdds) {
+        usedLegSets.add(legHash);
+        for (const c of finalChosen) {
+          eventExposureCount.set(c.eventKey, (eventExposureCount.get(c.eventKey) ?? 0) + 1);
+          const list = eventExposureTiers.get(c.eventKey) ?? [];
+          list.push(spec.label);
+          eventExposureTiers.set(c.eventKey, list);
+          eventFixtureName.set(
+            c.eventKey,
+            c.verification.fixture || `${c.prediction.homeTeam} vs ${c.prediction.awayTeam}`
+          );
+        }
       }
     }
 
@@ -678,11 +733,16 @@ export function buildDailyFiveSlips(params: {
     .sort((a, b) => b.count - a.count || a.fixture.localeCompare(b.fixture));
 
   const maxExposureObserved = eventExposure.reduce((m, e) => Math.max(m, e.count), 0);
+  const maxTotalExposureObserved = Array.from(allSlipExposureCount.values()).reduce(
+    (m, c) => Math.max(m, c),
+    0
+  );
 
   return {
     tickets,
     eventExposure,
     maxExposureObserved,
+    maxTotalExposureObserved,
     eligibleUniqueEvents: pool.length,
   };
 }
