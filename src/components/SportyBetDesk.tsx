@@ -207,7 +207,7 @@ export function SportyBetDesk({
         const target = dateKeyToLoad || 'today';
         const results = await Promise.allSettled([
           fetch(`/api/sportybet/desk/${target}`),
-          fetch(`/api/daily/${target}`),
+          fetch(`/api/daily/${target}?includeRaw=0`),
           fetch('/api/models/validation-registry'),
           fetch('/api/sportybet/scorecard'),
           fetch('/api/diagnostics/measured-lift'),
@@ -254,7 +254,8 @@ export function SportyBetDesk({
   const pollJobUntilDone = useCallback(
     async (jobId: string, fallbackDateKey: string) => {
       for (let attempt = 0; attempt < 90; attempt++) {
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 4000));
+        if (document.hidden) continue;
         try {
           const res = await fetch(`/api/jobs/${jobId}`);
           if (!res.ok) continue;
@@ -694,6 +695,9 @@ export function SportyBetDesk({
   const readyDailySlipCount = (usingDedicatedDailySlips ? dedicatedDailySlips : fallbackAutoBuiltSlips.map((i) => i.ticket)).filter(
     (t) => t.legs.length > 0
   ).length;
+  const standbyDailySlipCount = usingDedicatedDailySlips
+    ? dedicatedDailySlips.filter((t) => t.status === 'UNAVAILABLE' && t.legs.length === 0).length
+    : 0;
   const queueSummary = useMemo(
     () =>
       summarizeApprovableCandidates({
@@ -722,7 +726,7 @@ export function SportyBetDesk({
               SPORTYBET DESK — {formatBannerDisplayDate(deskData?.displayDate || 'TODAY')}
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 max-w-2xl">
-              Automatically built daily from verified SportyBet Nigeria matches across cashout slips (<strong>Best Selection</strong>, <strong>2 Odds</strong>, <strong>3–5 Odds</strong>, <strong>10 Odds</strong>, <strong>Maximum Odds</strong> — capped at <strong>max 2 slips</strong> per match) plus <strong>100 Odds</strong> and <strong>₦100 Jackpot</strong> big-odds tickets chasing ₦1M+ with one pick per match.
+              Automatically built daily from verified, low-margin SportyBet Nigeria matches across cashout slips (<strong>Best Selection</strong>, <strong>2 Odds</strong>, <strong>3–5 Odds</strong>, <strong>10 Odds</strong>, <strong>Maximum Odds</strong> — capped at <strong>max 2 slips</strong> per match). <strong>100 Odds</strong> and <strong>₦100 Jackpot</strong> only release when enough high-probability, low-margin matches exist to protect win/loss ratio.
             </p>
           </div>
 
@@ -870,10 +874,11 @@ export function SportyBetDesk({
         <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800 flex flex-col gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Daily Bet Slips ({readyDailySlipCount})
+              Daily Bet Slips ({readyDailySlipCount}
+              {standbyDailySlipCount > 0 ? ` · ${standbyDailySlipCount} standby` : ''})
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Cashout slips cap every match at <strong>2 slips max</strong>. Big-odds tickets (<strong>100 Odds</strong> &amp; <strong>₦100 Jackpot</strong>) use one balanced pick per distinct match for small ₦100 stakes.
+              Cashout slips cap every match at <strong>2 slips max</strong> and exclude high-vig markets. Big-odds tickets (<strong>100 Odds</strong> &amp; <strong>₦100 Jackpot</strong>) stay on <strong>Standby</strong> whenever the day&apos;s slate isn&apos;t strong enough.
             </p>
           </div>
           {usingDedicatedDailySlips && (
@@ -970,25 +975,42 @@ export function SportyBetDesk({
                                 ? 'text-emerald-700 dark:text-emerald-400'
                                 : t.status === 'SHORTFALL'
                                   ? 'text-amber-700 dark:text-amber-400'
-                                  : 'text-slate-500'
+                                  : isBigOddsCard
+                                    ? 'text-slate-600 dark:text-slate-300'
+                                    : 'text-slate-500'
                             }`}
                           >
-                            {t.status}
+                            {t.status === 'UNAVAILABLE' && isBigOddsCard ? 'STANDBY' : t.status}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span className={`font-semibold ${getTicketStatusColorClass(resultBadge)}`}>
-                            {formatTicketStatusIndicator(resultBadge)}
-                          </span>
+                          {t.legs.length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className={`font-semibold ${getTicketStatusColorClass(resultBadge)}`}>
+                                {formatTicketStatusIndicator(resultBadge)}
+                              </span>
+                            </>
+                          )}
                         </div>
                         <h3 className="mt-0.5 font-display text-base font-bold text-slate-900 dark:text-white">
                           {title} — {formatBannerDisplayDate(deskData?.displayDate || effectiveDate)}
                         </h3>
                         {t.shortfallReason && (
-                          <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                          <p
+                            className={`mt-0.5 text-[11px] ${
+                              t.status === 'UNAVAILABLE'
+                                ? 'text-slate-600 dark:text-slate-400'
+                                : 'text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
                             {t.shortfallReason}
                           </p>
                         )}
                       </div>
+                      {t.legs.length === 0 && t.status === 'UNAVAILABLE' && (
+                        <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                          No booking code minted
+                        </div>
+                      )}
                       {t.legs.length > 0 && (
                         <div className="flex flex-wrap items-center gap-4 text-right font-mono tabular-nums">
                           <div>

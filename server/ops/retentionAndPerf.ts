@@ -195,6 +195,11 @@ export function buildRetentionDeleteStatements(now: Date = new Date()): Array<{
       sql: 'DELETE FROM custom_tickets WHERE expires_at < ?',
       cutoffIso: isoMinusDays(7),
     },
+    {
+      table: 'background_jobs',
+      sql: `DELETE FROM background_jobs WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND finished_at IS NOT NULL AND finished_at < ?`,
+      cutoffIso: isoMinusDays(14),
+    },
   ];
 }
 

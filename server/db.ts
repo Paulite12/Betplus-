@@ -67,17 +67,27 @@ const ANALYZED_COLUMNS = `id, date_key, fixture_key, sport, competition, fixture
 
 const ANALYZED_PERF_COLUMNS = `id, date_key, sport, competition, market, source_names_json, odds, implied_probability, estimated_probability, expected_value, value_classification, confidence, decision, status, model_version, source_agreement, revision, is_latest_revision`;
 
+// Lean projection for score settlement, slip syncing, and booking-code history (omits heavy narrative/JSON blobs)
+const ANALYZED_SETTLEMENT_COLUMNS = `id, date_key, fixture_key, sport, competition, fixture, home_team, away_team, start_time, market, our_selection, source_ids_json, source_names_json, odds, implied_probability, estimated_probability, expected_value, value_classification, confidence, decision, status, actual_score, settled_at, settlement_notes, model_version, created_at, source_agreement, revision, is_latest_revision, evidence_level, tier, p_cons, ev_cons, uncertainty_low, uncertainty_high, kickoff_utc`;
+
 const RAW_COLUMNS = `id, date_key, source_id, source_name, section_url, section_name, sport, competition, fixture, home_team, away_team, start_time, market, selection, odds, source_confidence, source_win_prob, extra_context_json, collected_at, is_duplicate, duplicate_of_id`;
 
 const RAW_LIGHT_COLUMNS = `id, date_key, source_id, source_name, section_url, section_name, sport, competition, fixture, home_team, away_team, start_time, market, selection, odds, source_confidence, source_win_prob, collected_at, is_duplicate, duplicate_of_id`;
 
-const PERFORMANCE_CACHE_TTL_MS = 60 * 1000;
-const SPORTYBET_PERF_CACHE_TTL_MS = 60 * 1000;
-const CALIBRATION_ROWS_CACHE_TTL_MS = 5 * 60 * 1000;
+const PERFORMANCE_CACHE_TTL_MS = 2 * 60 * 1000;
+const SPORTYBET_PERF_CACHE_TTL_MS = 2 * 60 * 1000;
+const CALIBRATION_ROWS_CACHE_TTL_MS = 10 * 60 * 1000;
+const DAILY_READ_CACHE_TTL_MS = 2 * 60 * 1000;
+const DIAGNOSTICS_CACHE_TTL_MS = 5 * 60 * 1000;
+const HISTORY_CACHE_TTL_MS = 2 * 60 * 1000;
 
 let performanceCache: { data: PerformanceSummary; expiresAt: number } | null = null;
 let sportyBetPerfCache: { data: SportyBetCategoryPerformanceRow[]; expiresAt: number } | null = null;
 let calibrationRowsCache: { data: SettledCalibrationRow[]; expiresAt: number } | null = null;
+const dailyAnalyzedCache = new Map<string, { data: AnalyzedPrediction[]; expiresAt: number }>();
+const verificationsCache = new Map<string, { data: SportyBetVerificationRecord[]; expiresAt: number }>();
+const scanDiagnosticsCache = new Map<string, { data: ScanDiagnosticsReport; expiresAt: number }>();
+let historyCache: { data: SportyBetHistoryResponse; expiresAt: number } | null = null;
 
 export function invalidatePerformanceCache(): void {
   performanceCache = null;
@@ -85,10 +95,24 @@ export function invalidatePerformanceCache(): void {
 
 export function invalidateSportyBetPerformanceCache(): void {
   sportyBetPerfCache = null;
+  historyCache = null;
 }
 
 export function invalidateSettledCalibrationRowsCache(): void {
   calibrationRowsCache = null;
+}
+
+export function invalidateDailyReadCaches(dateKey?: string): void {
+  if (dateKey) {
+    dailyAnalyzedCache.delete(dateKey);
+    verificationsCache.delete(dateKey);
+    scanDiagnosticsCache.delete(dateKey);
+  } else {
+    dailyAnalyzedCache.clear();
+    verificationsCache.clear();
+    scanDiagnosticsCache.clear();
+  }
+  historyCache = null;
 }
 
 registerCalibrationInvalidationListener(invalidateSettledCalibrationRowsCache);
@@ -503,6 +527,7 @@ export async function saveDailySnapshot(params: {
 
   });
   invalidatePerformanceCache();
+  invalidateDailyReadCaches(report.dateKey);
   await checkpointWal();
 }
 
@@ -609,11 +634,11 @@ function mapAnalyzedRow(r: Record<string, unknown>): AnalyzedPrediction {
     valueClassification: r.value_classification as AnalyzedPrediction['valueClassification'],
     confidence: r.confidence as AnalyzedPrediction['confidence'],
     decision: r.decision as AnalyzedPrediction['decision'],
-    decisionReason: String(r.decision_reason),
+    decisionReason: String(r.decision_reason ?? ''),
     supportingEvidence: JSON.parse(String(r.supporting_evidence_json || '[]')),
     riskFactors: JSON.parse(String(r.risk_factors_json || '[]')),
-    analyticalExplanation: String(r.analytical_explanation),
-    mainRiskWarning: String(r.main_risk_warning),
+    analyticalExplanation: String(r.analytical_explanation ?? ''),
+    mainRiskWarning: String(r.main_risk_warning ?? ''),
     status: r.status as PredictionStatus,
     actualScore: r.actual_score ? String(r.actual_score) : null,
     settledAt: r.settled_at ? String(r.settled_at) : null,
@@ -656,9 +681,16 @@ function mapAnalyzedRow(r: Record<string, unknown>): AnalyzedPrediction {
 
 export async function getAnalyzedPredictionsByDate(
   dateKey: string,
-  options?: { limit?: number; offset?: number }
+  options?: { limit?: number; offset?: number; forceRefresh?: boolean }
 ): Promise<AnalyzedPrediction[]> {
   const { limit, offset } = clampPagination(options, 1000);
+  const canUseCache = limit === null && offset === 0 && !options?.forceRefresh;
+  if (canUseCache) {
+    const cached = dailyAnalyzedCache.get(dateKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.data;
+    }
+  }
   const baseSql = `SELECT ${ANALYZED_COLUMNS} FROM analyzed_predictions WHERE date_key = ? AND is_latest_revision = 1 ORDER BY
      CASE decision WHEN 'PUBLISHED' THEN 1 WHEN 'RISKY' THEN 2 WHEN 'SOURCE_ONLY' THEN 3 ELSE 4 END,
      estimated_probability DESC, start_time ASC`;
@@ -667,7 +699,15 @@ export async function getAnalyzedPredictionsByDate(
       ? await db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(dateKey, limit, offset)
       : await db.prepare(baseSql).all(dateKey)
   ) as Array<Record<string, unknown>>;
-  return rows.map(mapAnalyzedRow);
+  const mapped = rows.map(mapAnalyzedRow);
+  if (canUseCache) {
+    if (dailyAnalyzedCache.size > 15) dailyAnalyzedCache.clear();
+    dailyAnalyzedCache.set(dateKey, {
+      data: mapped,
+      expiresAt: Date.now() + DAILY_READ_CACHE_TTL_MS,
+    });
+  }
+  return mapped;
 }
 
 export async function getRawCountsBySource(dateKey: string): Promise<Record<string, number>> {
@@ -732,8 +772,8 @@ export async function getPendingPredictionsForSettlement(dateKey?: string): Prom
   }
   const ticketLegClause = `id IN (SELECT DISTINCT prediction_id FROM betpulse_ticket_legs WHERE prediction_id IS NOT NULL AND prediction_id != '')`;
   const sql = dateKey
-    ? `SELECT * FROM analyzed_predictions WHERE (decision IN ('PUBLISHED', 'RISKY') OR ${ticketLegClause}) AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND date_key = ?`
-    : `SELECT * FROM analyzed_predictions WHERE (decision IN ('PUBLISHED', 'RISKY') OR ${ticketLegClause}) AND status IN ('PENDING', 'RESULT UNCONFIRMED')`;
+    ? `SELECT ${ANALYZED_SETTLEMENT_COLUMNS} FROM analyzed_predictions WHERE (decision IN ('PUBLISHED', 'RISKY') OR ${ticketLegClause}) AND status IN ('PENDING', 'RESULT UNCONFIRMED') AND date_key = ?`
+    : `SELECT ${ANALYZED_SETTLEMENT_COLUMNS} FROM analyzed_predictions WHERE (decision IN ('PUBLISHED', 'RISKY') OR ${ticketLegClause}) AND status IN ('PENDING', 'RESULT UNCONFIRMED')`;
   const rows = (dateKey ? await db.prepare(sql).all(dateKey) : await db.prepare(sql).all()) as Array<
     Record<string, unknown>
   >;
@@ -787,8 +827,8 @@ export async function getSportyBetEventIdsByPredictionIds(
 
 export async function getPendingRejectedBenchmarkPredictions(dateKey?: string): Promise<AnalyzedPrediction[]> {
   const sql = dateKey
-    ? `SELECT * FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING' AND date_key = ?`
-    : `SELECT * FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING'`;
+    ? `SELECT ${ANALYZED_SETTLEMENT_COLUMNS} FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING' AND date_key = ?`
+    : `SELECT ${ANALYZED_SETTLEMENT_COLUMNS} FROM analyzed_predictions WHERE decision = 'REJECTED' AND status = 'PENDING'`;
   const rows = (dateKey ? await db.prepare(sql).all(dateKey) : await db.prepare(sql).all()) as Array<
     Record<string, unknown>
   >;
@@ -835,6 +875,7 @@ export async function settlePredictionRecord(params: {
   );
   invalidatePerformanceCache();
   invalidateSettledCalibrationRowsCache();
+  invalidateDailyReadCaches(params.dateKey);
 }
 
 export async function getRecentResultLogs(limit: number = 50): Promise<ResultVerificationLog[]> {
@@ -1229,16 +1270,26 @@ export async function saveSportyBetVerifications(
         exact_book_de_vig = excluded.exact_book_de_vig`
     );
   });
+  invalidateDailyReadCaches(dateKey);
   await checkpointWal();
 }
 
-export async function getSportyBetVerificationsByDate(dateKey: string): Promise<SportyBetVerificationRecord[]> {
+export async function getSportyBetVerificationsByDate(
+  dateKey: string,
+  options?: { forceRefresh?: boolean }
+): Promise<SportyBetVerificationRecord[]> {
+  if (!options?.forceRefresh) {
+    const cached = verificationsCache.get(dateKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.data;
+    }
+  }
   await ensureSportyBetVerificationMetaColumns();
   const rows = await db
     .prepare('SELECT * FROM sportybet_verifications WHERE date_key = ? ORDER BY availability_status, sport, start_time')
     .all(dateKey) as Array<Record<string, unknown>>;
 
-  return rows.map((r) => {
+  const mapped = rows.map((r) => {
     const marketProb =
       r.market_probability !== null && r.market_probability !== undefined
         ? Number(r.market_probability)
@@ -1310,6 +1361,12 @@ export async function getSportyBetVerificationsByDate(dateKey: string): Promise<
       verifiedAt: String(r.verified_at),
     };
   });
+  if (verificationsCache.size > 15) verificationsCache.clear();
+  verificationsCache.set(dateKey, {
+    data: mapped,
+    expiresAt: Date.now() + DAILY_READ_CACHE_TTL_MS,
+  });
+  return mapped;
 }
 
 export async function getSportyBetApprovalsByDate(
@@ -1587,9 +1644,11 @@ export async function syncSportyBetSlipsSettlement(targetDateKey?: string): Prom
   const dates = Array.from(new Set(slips.map((s) => s.dateKey)));
   const predMap = new Map<string, AnalyzedPrediction>();
   for (const d of dates) {
-    // Load ALL revisions so slips created against earlier or latest model revisions settle consistently.
+    // Load ALL revisions using lean settlement columns (omits heavy narrative/JSON blobs).
     const allRevisionRows = (await db
-      .prepare('SELECT * FROM analyzed_predictions WHERE date_key = ? ORDER BY revision ASC')
+      .prepare(
+        `SELECT ${ANALYZED_SETTLEMENT_COLUMNS} FROM analyzed_predictions WHERE date_key = ? ORDER BY revision ASC`
+      )
       .all(d)) as Array<Record<string, unknown>>;
     for (const row of allRevisionRows) {
       const p = mapAnalyzedRow(row);
@@ -1636,14 +1695,19 @@ async function loadPredictionsMapForDates(
   dates: string[]
 ): Promise<Map<string, AnalyzedPrediction>> {
   const predMap = new Map<string, AnalyzedPrediction>();
-  for (const d of dates) {
-    const allRevisionRows = (await db
-      .prepare('SELECT * FROM analyzed_predictions WHERE date_key = ? ORDER BY revision ASC')
-      .all(d)) as Array<Record<string, unknown>>;
-    for (const row of allRevisionRows) {
-      const p = mapAnalyzedRow(row);
-      predMap.set(p.id, p);
-    }
+  if (dates.length === 0) return predMap;
+  const uniqueDates = Array.from(new Set(dates));
+  const placeholders = uniqueDates.map(() => '?').join(', ');
+  const allRevisionRows = (await db
+    .prepare(
+      `SELECT ${ANALYZED_SETTLEMENT_COLUMNS} FROM analyzed_predictions
+       WHERE date_key IN (${placeholders})
+       ORDER BY date_key ASC, revision ASC`
+    )
+    .all(...uniqueDates)) as Array<Record<string, unknown>>;
+  for (const row of allRevisionRows) {
+    const p = mapAnalyzedRow(row);
+    predMap.set(p.id, p);
   }
   return predMap;
 }
@@ -1670,7 +1734,7 @@ export async function syncActiveTicketsSettlement(targetDateKey?: string): Promi
   ) as Array<Record<string, unknown>>;
 
   if (ticketRows.length === 0) return 0;
-  const tickets = await hydrateStage4Tickets(ticketRows);
+  const tickets = await hydrateStage4Tickets(ticketRows, { includeRejectedAlternatives: false });
   const dates = Array.from(new Set(tickets.map((t) => t.dateKey)));
   const predMap = await loadPredictionsMapForDates(dates);
 
@@ -1715,7 +1779,9 @@ export async function getSportyBetHistorySlipsForVerification(options?: {
   const rows = (await db.prepare(sql).all(...params)) as Array<Record<string, unknown>>;
 
   if (rows.length === 0) return [];
-  const tickets = (await hydrateStage4Tickets(rows)).filter((t) => t.legs.length > 0);
+  const tickets = (
+    await hydrateStage4Tickets(rows, { includeRejectedAlternatives: false })
+  ).filter((t) => t.legs.length > 0);
   const dates = Array.from(new Set(tickets.map((t) => t.dateKey)));
   const predMap = await loadPredictionsMapForDates(dates);
 
@@ -1725,8 +1791,13 @@ export async function getSportyBetHistorySlipsForVerification(options?: {
 export async function getSportyBetAllTimeHistory(options?: {
   limit?: number;
   offset?: number;
+  forceRefresh?: boolean;
 }): Promise<SportyBetHistoryResponse> {
   const { limit, offset } = clampPagination(options, 200);
+  const canUseCache = limit === null && offset === 0 && !options?.forceRefresh;
+  if (canUseCache && historyCache && Date.now() < historyCache.expiresAt) {
+    return historyCache.data;
+  }
   const slips = sortHistorySlipsNewestFirst(
     await getSportyBetHistorySlipsForVerification({ limit: limit ?? undefined, offset })
   );
@@ -1764,7 +1835,7 @@ export async function getSportyBetAllTimeHistory(options?: {
   const lost = slips.filter((s) => s.settlementStatus === 'LOST').length;
   const pending = slips.filter((s) => s.settlementStatus === 'PENDING').length;
 
-  return {
+  const response: SportyBetHistoryResponse = {
     slips,
     totals: {
       totalTickets: slips.length,
@@ -1776,6 +1847,10 @@ export async function getSportyBetAllTimeHistory(options?: {
       unconfirmed: 0,
     },
   };
+  if (canUseCache) {
+    historyCache = { data: response, expiresAt: Date.now() + HISTORY_CACHE_TTL_MS };
+  }
+  return response;
 }
 
 export async function getSportyBetPerformance(options?: {
@@ -1796,7 +1871,9 @@ export async function getSportyBetPerformance(options?: {
   const result =
     rows.length === 0
       ? computeActiveTicketPerformance([])
-      : computeActiveTicketPerformance(await hydrateStage4Tickets(rows));
+      : computeActiveTicketPerformance(
+          await hydrateStage4Tickets(rows, { includeRejectedAlternatives: false })
+        );
   sportyBetPerfCache = { data: result, expiresAt: Date.now() + SPORTYBET_PERF_CACHE_TTL_MS };
   return result;
 }
@@ -1812,11 +1889,23 @@ export async function saveScanDiagnostics(diagnostics: ScanDiagnosticsReport): P
          updated_at = excluded.updated_at`
     )
     .run(diagnostics.dateKey, JSON.stringify(diagnostics), new Date().toISOString());
+  if (scanDiagnosticsCache.size > 15) scanDiagnosticsCache.clear();
+  scanDiagnosticsCache.set(diagnostics.dateKey, {
+    data: diagnostics,
+    expiresAt: Date.now() + DIAGNOSTICS_CACHE_TTL_MS,
+  });
 }
 
 export async function getScanDiagnosticsByDate(
-  dateKey: string
+  dateKey: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<ScanDiagnosticsReport | null> {
+  if (!options?.forceRefresh) {
+    const cached = scanDiagnosticsCache.get(dateKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.data;
+    }
+  }
   await ensureDurableJobsSchema();
   const row = (await db
     .prepare('SELECT diagnostics_json FROM scan_diagnostics WHERE date_key = ?')
@@ -1824,7 +1913,13 @@ export async function getScanDiagnosticsByDate(
 
   if (row?.diagnostics_json) {
     try {
-      return JSON.parse(row.diagnostics_json) as ScanDiagnosticsReport;
+      const parsed = JSON.parse(row.diagnostics_json) as ScanDiagnosticsReport;
+      if (scanDiagnosticsCache.size > 15) scanDiagnosticsCache.clear();
+      scanDiagnosticsCache.set(dateKey, {
+        data: parsed,
+        expiresAt: Date.now() + DIAGNOSTICS_CACHE_TTL_MS,
+      });
+      return parsed;
     } catch {
       // Fall through to deterministic reconstruction from stored tables
     }
@@ -2491,14 +2586,17 @@ export async function saveStage4TicketsVersioned(tickets: Stage4Ticket[]): Promi
       }
     }
   });
+  invalidateSportyBetPerformanceCache();
 }
 
 async function hydrateStage4Tickets(
-  ticketRows: Array<Record<string, unknown>>
+  ticketRows: Array<Record<string, unknown>>,
+  options?: { includeRejectedAlternatives?: boolean }
 ): Promise<Stage4Ticket[]> {
   if (ticketRows.length === 0) return [];
   const ids = ticketRows.map((r) => String(r.id));
   const placeholders = new Array(ids.length).fill('?').join(', ');
+  const includeRej = options?.includeRejectedAlternatives !== false;
 
   const [legRows, rejRows, appRows] = await Promise.all([
     db
@@ -2506,9 +2604,11 @@ async function hydrateStage4Tickets(
         `SELECT * FROM betpulse_ticket_legs WHERE ticket_id IN (${placeholders}) ORDER BY leg_order ASC`
       )
       .all(...ids) as Promise<Array<Record<string, unknown>>>,
-    db
-      .prepare(`SELECT * FROM betpulse_rejected_alternatives WHERE ticket_id IN (${placeholders})`)
-      .all(...ids) as Promise<Array<Record<string, unknown>>>,
+    includeRej
+      ? (db
+          .prepare(`SELECT * FROM betpulse_rejected_alternatives WHERE ticket_id IN (${placeholders})`)
+          .all(...ids) as Promise<Array<Record<string, unknown>>>)
+      : Promise.resolve([] as Array<Record<string, unknown>>),
     db
       .prepare(`SELECT * FROM ticket_approvals WHERE ticket_id IN (${placeholders})`)
       .all(...ids) as Promise<Array<Record<string, unknown>>>,

@@ -115,7 +115,12 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'efl championship': 'Football',
   'england championship': 'Football',
   'league one': 'Football',
+  'england league one': 'Football',
+  'scotland league one': 'Football',
   'league two': 'Football',
+  'england league two': 'Football',
+  'scotland league two': 'Football',
+  'scotland championship': 'Football',
   'fa cup': 'Football',
   'efl cup': 'Football',
   'carabao cup': 'Football',
@@ -224,13 +229,22 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'v.league 2': 'Football',
   'primera nacional': 'Football',
   'nifl premiership': 'Football',
+  'nifl championship': 'Football',
   'northern ireland premiership': 'Football',
   'northern ireland championship': 'Football',
   'jordan cup': 'Football',
+  'cymru premier': 'Football',
+  'wales cymru premier': 'Football',
   'cymru north': 'Football',
+  'cymru south': 'Football',
+  'wales cymru south': 'Football',
   'npl premier division': 'Football',
   'northern premier league': 'Football',
   'england national league': 'Football',
+  'national league south': 'Football',
+  'england national league south': 'Football',
+  'national league north': 'Football',
+  'england national league north': 'Football',
   'vanarama national league': 'Football',
   'hnl': 'Football',
   'supersport hnl': 'Football',
@@ -332,6 +346,10 @@ const RAW_COMPETITION_DICTIONARY: Record<string, string> = {
   'lnb': 'Basketball',
   'lega a': 'Basketball',
   'basket league': 'Basketball',
+  'austria superliga': 'Basketball',
+  'austria basketball superliga': 'Basketball',
+  'bsl austria': 'Basketball',
+  'austrian bsl': 'Basketball',
 
   // Ice Hockey
   'nhl': 'Ice Hockey',
@@ -777,9 +795,20 @@ export function classifySport(input: ClassifySportInput): ClassifySportResult {
         return finalizeStage3Result(refined, 'HIGH', evidence);
       }
       // Country-prefixed generic league titles (e.g. "Bahrain: Premier League", "Kazakhstan: Championship")
-      // exist in Basketball/Ice Hockey/Handball too — trust explicit adapter section sport rather than
-      // flagging a false conflict against Football's bare "premier league"/"championship" entry.
-      if (isStrippedGenericComp && !compKeywordTrap) {
+      // exist in Basketball/Ice Hockey/Handball too — trust explicit adapter section sport unless the market
+      // itself is unmistakably Football-exclusive (e.g. Over 0.5 Goals / BTTS inside Basketball or Table Tennis).
+      const isNonGoalSport =
+        adapterSport === 'Basketball' ||
+        adapterSport === 'Table Tennis' ||
+        adapterSport === 'Tennis' ||
+        adapterSport === 'Volleyball' ||
+        adapterSport === 'Baseball' ||
+        adapterSport === 'Badminton';
+      const isGoalExclusiveMarket =
+        /\b(?:(?:over|under)\s+\d+(?:\.5)\s+goals|btts|both\s+teams\s+to\s+score|clean\s+sheet|win\s+to\s+nil|result\s*&\s*total\s+goals)\b/i.test(
+          marketText
+        );
+      if (isStrippedGenericComp && !compKeywordTrap && !(exactCompSport === 'Football' && isNonGoalSport && isGoalExclusiveMarket)) {
         evidence.push(`generic_title_deferred:${league}`);
         return finalizeStage3Result(adapterSport, 'HIGH', evidence);
       }

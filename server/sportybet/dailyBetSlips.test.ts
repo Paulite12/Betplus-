@@ -113,8 +113,15 @@ test('buildDailyFiveSlips generates all 5 daily categories and enforces <= 2 sli
     ]
   );
 
-  // Every single slip must contain at least 1 leg on a healthy 18-match slate
+  // Cashout slips and 100 Odds should build cleanly on a healthy 18-match slate,
+  // while ₦100 Jackpot stands down (UNAVAILABLE) because 18 matches @ 1.22–2.00 cannot hit 10,000x.
   for (const t of res.tickets) {
+    if (String(t.targetTier) === 'DAILY_JACKPOT') {
+      assert.equal(t.status, 'UNAVAILABLE');
+      assert.equal(t.legs.length, 0);
+      assert.match(t.shortfallReason ?? '', /Standby/i);
+      continue;
+    }
     assert.ok(t.legs.length >= 1, `${t.targetTier} should have >= 1 leg`);
     // No duplicate event inside a single slip
     const events = t.legs.map((l) => l.sportybetEventId);
@@ -151,9 +158,14 @@ test('buildDailyFiveSlips stops reusing a match after 2 cashout slips even on a 
   for (const t of res.tickets) {
     assert.ok(t.legs.every((l) => l.odds >= 1.05));
   }
+  const hundred = res.tickets.find((t) => String(t.targetTier) === 'DAILY_HUNDRED_ODDS')!;
   const jackpot = res.tickets.find((t) => String(t.targetTier) === 'DAILY_JACKPOT')!;
-  assert.equal(jackpot.status, 'SHORTFALL');
-  assert.ok((jackpot.shortfallReason ?? '').includes('₦100 →'));
+  assert.equal(hundred.status, 'UNAVAILABLE');
+  assert.equal(hundred.legs.length, 0);
+  assert.match(hundred.shortfallReason ?? '', /Standby/i);
+  assert.equal(jackpot.status, 'UNAVAILABLE');
+  assert.equal(jackpot.legs.length, 0);
+  assert.match(jackpot.shortfallReason ?? '', /Standby/i);
 });
 
 test('DAILY_JACKPOT chooses balanced higher-odds verified picks per match and hits 10,000x+ on a full slate', () => {
@@ -303,4 +315,190 @@ test('Market predictions are not blocked and games are shared evenly across all 
   );
 });
 
+test('respects seedCashoutExposure & protectedTierKeys and spreads picks across leagues', () => {
+  const now = new Date('2026-12-23T09:00:00.000Z');
+  // 8 matches across 4 leagues (LeagueA has slightly better raw margin, but other leagues are comparable)
+  const predictions: AnalyzedPrediction[] = [];
+  const verifications: SportyBetVerificationRecord[] = [];
+  const leagues = ['League A', 'League B', 'League C', 'League D'];
+  for (let i = 1; i <= 8; i++) {
+    const comp = i <= 5 ? 'League A' : leagues[(i - 4) % leagues.length];
+    const odds = 1.62;
+    const pRaw = i <= 5 ? 0.585 : 0.58;
+    predictions.push(makePred(i, odds, { competition: comp }));
+    verifications.push({ ...makeVerif(i, odds, pRaw, 0.06), competition: comp });
+  }
 
+  // Event 1001 and 1002 are already locked in 2 protected cashout slips -> must NOT be selected again in cashout slips
+  const seedCashoutExposure = new Map<string, number>([
+    ['sr:match:1001', 2],
+    ['sr:match:1002', 2],
+  ]);
+  const seedAllSlipExposure = new Map<string, number>([
+    ['sr:match:1001', 2],
+    ['sr:match:1002', 2],
+  ]);
+  const protectedTierKeys = new Set<string>(['DAILY_BEST_SELECTION', 'DAILY_TWO_ODDS']);
+
+  const res = buildDailyFiveSlips({
+    dateKey: '2026-12-23',
+    verifications,
+    predictions,
+    maxEventExposure: 2,
+    seedCashoutExposure,
+    seedAllSlipExposure,
+    protectedTierKeys,
+    now,
+  });
+
+  // Protected tiers are omitted from regeneration output
+  assert.ok(!res.tickets.some((t) => String(t.targetTier) === 'DAILY_BEST_SELECTION'));
+  assert.ok(!res.tickets.some((t) => String(t.targetTier) === 'DAILY_TWO_ODDS'));
+
+  // Cashout slips must NOT reuse already-capped sr:match:1001 or sr:match:1002
+  for (const t of res.tickets) {
+    if (String(t.targetTier) === 'DAILY_HUNDRED_ODDS' || String(t.targetTier) === 'DAILY_JACKPOT') continue;
+    for (const l of t.legs) {
+      assert.ok(
+        l.sportybetEventId !== 'sr:match:1001' && l.sportybetEventId !== 'sr:match:1002',
+        `${t.targetTier} reused already-protected capped event ${l.sportybetEventId}`
+      );
+    }
+  }
+
+  // Competition correlation check: DAILY_THREE_TO_FIVE_ODDS (3 legs) should NOT take all 3 from League A when other leagues exist
+  const midSlip = res.tickets.find((t) => String(t.targetTier) === 'DAILY_THREE_TO_FIVE_ODDS')!;
+  const leagueACount = midSlip.legs.filter((l) => l.competition === 'League A').length;
+  assert.ok(
+    leagueACount <= 2,
+    `Expected <= 2 League A legs in 3-5 Odds slip when other leagues exist, got ${leagueACount}`
+  );
+});
+
+test('refuses high-vig (>9% margin) filler legs and holds back big-odds tickets when margin or probability fails release gate', () => {
+  const now = new Date('2026-12-23T09:00:00.000Z');
+  const predictions: AnalyzedPrediction[] = [];
+  const verifications: SportyBetVerificationRecord[] = [];
+
+  // 20 fixtures with heavy bookmaker vigorish (10.5% margin) — must NOT populate big-odds or cashout slips
+  for (let i = 1; i <= 20; i++) {
+    predictions.push(makePred(i, 1.75, { competition: `League ${i}` }));
+    verifications.push({
+      ...makeVerif(i, 1.75, 0.51, 0.105),
+      competition: `League ${i}`,
+    });
+  }
+  // Plus 3 clean low-margin fixtures (5.5% margin)
+  for (let i = 21; i <= 23; i++) {
+    predictions.push(makePred(i, 1.45, { competition: `Clean League ${i}` }));
+    verifications.push({
+      ...makeVerif(i, 1.45, 0.65, 0.055),
+      competition: `Clean League ${i}`,
+    });
+  }
+
+  const res = buildDailyFiveSlips({
+    dateKey: '2026-12-23',
+    verifications,
+    predictions,
+    maxEventExposure: 2,
+    now,
+  });
+
+  // Zero tickets may contain a 10.5% margin filler leg
+  for (const t of res.tickets) {
+    for (const l of t.legs) {
+      assert.ok(
+        (l.marketMargin ?? 0) <= 0.09,
+        `${t.targetTier} included high-vig leg ${l.fixture} (margin ${l.marketMargin})`
+      );
+    }
+  }
+
+  // Big-odds slips MUST stay on standby rather than forcing weak or padded picks
+  const hundred = res.tickets.find((t) => String(t.targetTier) === 'DAILY_HUNDRED_ODDS')!;
+  const jackpot = res.tickets.find((t) => String(t.targetTier) === 'DAILY_JACKPOT')!;
+  assert.equal(hundred.status, 'UNAVAILABLE');
+  assert.equal(hundred.legs.length, 0);
+  assert.equal(jackpot.status, 'UNAVAILABLE');
+  assert.equal(jackpot.legs.length, 0);
+
+  // Best Selection and 2 Odds still work cleanly using the 3 low-margin fixtures
+  const best = res.tickets.find((t) => String(t.targetTier) === 'DAILY_BEST_SELECTION')!;
+  const twoOdds = res.tickets.find((t) => String(t.targetTier) === 'DAILY_TWO_ODDS')!;
+  assert.equal(best.status, 'READY');
+  assert.equal(twoOdds.status, 'READY');
+});
+
+test('DAILY_HUNDRED_ODDS and DAILY_JACKPOT hold back when average leg probability is below release gate', () => {
+  const now = new Date('2026-12-23T09:00:00.000Z');
+  const predictions: AnalyzedPrediction[] = [];
+  const verifications: SportyBetVerificationRecord[] = [];
+
+  // 22 low-margin long-shots (odds 2.60, pRaw 0.36 -> hits huge odds, low avg hit probability)
+  for (let i = 1; i <= 22; i++) {
+    predictions.push(makePred(i, 2.6, { competition: `League ${i}` }));
+    verifications.push({
+      ...makeVerif(i, 2.6, 0.36, 0.064),
+      competition: `League ${i}`,
+    });
+  }
+
+  const res = buildDailyFiveSlips({
+    dateKey: '2026-12-23',
+    verifications,
+    predictions,
+    maxEventExposure: 2,
+    now,
+  });
+
+  const hundred = res.tickets.find((t) => String(t.targetTier) === 'DAILY_HUNDRED_ODDS')!;
+  const jackpot = res.tickets.find((t) => String(t.targetTier) === 'DAILY_JACKPOT')!;
+  assert.equal(hundred.status, 'UNAVAILABLE');
+  assert.equal(hundred.legs.length, 0);
+  assert.match(hundred.shortfallReason ?? '', /avg hit prob/i);
+  assert.equal(jackpot.status, 'UNAVAILABLE');
+  assert.equal(jackpot.legs.length, 0);
+  assert.match(jackpot.shortfallReason ?? '', /avg hit prob/i);
+});
+
+test('DAILY_MAXIMUM_ODDS prioritizes high-probability picks and refuses sub-55% legs during extension beyond 10x', () => {
+  const now = new Date('2026-12-23T09:00:00.000Z');
+  const predictions: AnalyzedPrediction[] = [];
+  const verifications: SportyBetVerificationRecord[] = [];
+
+  // 8 strong high-probability picks (odds 1.48, pRaw 0.64, margin 0.055) -> product 1.48^8 = 23.0x (> 10x)
+  for (let i = 1; i <= 8; i++) {
+    predictions.push(makePred(i, 1.48, { competition: `Top League ${i}` }));
+    verifications.push({
+      ...makeVerif(i, 1.48, 0.64, 0.055),
+      competition: `Top League ${i}`,
+    });
+  }
+  // 8 lower-probability picks (odds 1.95, pRaw 0.48, margin 0.065) -> must NOT be added during extension
+  for (let i = 9; i <= 16; i++) {
+    predictions.push(makePred(i, 1.95, { competition: `Risky League ${i}` }));
+    verifications.push({
+      ...makeVerif(i, 1.95, 0.48, 0.065),
+      competition: `Risky League ${i}`,
+    });
+  }
+
+  const res = buildDailyFiveSlips({
+    dateKey: '2026-12-23',
+    verifications,
+    predictions,
+    maxEventExposure: 2,
+    now,
+  });
+
+  const maxSlip = res.tickets.find((t) => String(t.targetTier) === 'DAILY_MAXIMUM_ODDS')!;
+  assert.equal(maxSlip.status, 'READY');
+  assert.ok(maxSlip.legs.length >= 6, `Expected >= 6 high-prob legs, got ${maxSlip.legs.length}`);
+  assert.ok(
+    maxSlip.legs.every((l) => l.pRaw >= 0.55),
+    `DAILY_MAXIMUM_ODDS included sub-55% leg(s): ${maxSlip.legs.map((l) => `${l.fixture}:${l.pRaw}`).join(', ')}`
+  );
+  const avgProb = maxSlip.legs.reduce((a, l) => a + l.pRaw, 0) / maxSlip.legs.length;
+  assert.ok(avgProb >= 0.62, `Expected avg probability >= 62%, got ${(avgProb * 100).toFixed(1)}%`);
+});

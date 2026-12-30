@@ -1615,13 +1615,43 @@ export async function buildDailyAutoSlipsForDate(
 }> {
   const now = new Date();
   const dateKey = params.dateKey ?? getLagosDateKey(now);
-  const [predictions, verifications, snapshots, capSetting, versionRows] = await Promise.all([
-    getAnalyzedPredictionsByDate(dateKey),
-    getSportyBetVerificationsByDate(dateKey),
-    getLatestOddsSnapshotsByDate(dateKey),
-    getSportyBetMaxSelectionsCap(),
-    getNextStage4TicketVersionMap(dateKey),
-  ]);
+  const [predictions, verifications, snapshots, capSetting, versionRows, existingActiveTickets] =
+    await Promise.all([
+      getAnalyzedPredictionsByDate(dateKey),
+      getSportyBetVerificationsByDate(dateKey),
+      getLatestOddsSnapshotsByDate(dateKey),
+      getSportyBetMaxSelectionsCap(),
+      getNextStage4TicketVersionMap(dateKey),
+      getActiveStage4TicketsByDate(dateKey),
+    ]);
+
+  // Seed exposure from already-booked or settled daily slips that saveStage4TicketsVersioned protects,
+  // so re-scans never push a fixture past the maxEventExposure cap across active tickets.
+  const seedCashoutExposure = new Map<string, number>();
+  const seedAllSlipExposure = new Map<string, number>();
+  const protectedTierKeys = new Set<string>();
+  const bigOddsTiers = new Set(['DAILY_HUNDRED_ODDS', 'DAILY_JACKPOT']);
+  for (const t of existingActiveTickets) {
+    const tierKey = String(t.targetTier);
+    const isDaily = tierKey.startsWith('DAILY_') || t.id.startsWith('daily_');
+    if (!isDaily) continue;
+    const isProtected =
+      Boolean(t.bookingCode && t.bookingCode.trim().length > 0) ||
+      (t.settlementStatus && t.settlementStatus !== 'PENDING');
+    if (!isProtected) continue;
+    protectedTierKeys.add(tierKey);
+    const isBig = bigOddsTiers.has(tierKey);
+    for (const leg of t.legs) {
+      const eventKey =
+        leg.sportybetEventId && leg.sportybetEventId.trim().length > 0
+          ? leg.sportybetEventId.trim()
+          : `fixture:${(leg.fixture || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`;
+      seedAllSlipExposure.set(eventKey, (seedAllSlipExposure.get(eventKey) ?? 0) + 1);
+      if (!isBig) {
+        seedCashoutExposure.set(eventKey, (seedCashoutExposure.get(eventKey) ?? 0) + 1);
+      }
+    }
+  }
 
   const built = buildDailyFiveSlips({
     dateKey,
@@ -1630,6 +1660,9 @@ export async function buildDailyAutoSlipsForDate(
     snapshots,
     maxSelectionsCap: capSetting,
     maxEventExposure: params.maxEventExposure ?? 2,
+    seedCashoutExposure,
+    seedAllSlipExposure,
+    protectedTierKeys,
     now,
   });
 
@@ -1660,7 +1693,7 @@ export async function buildDailyAutoSlipsForDate(
     eventExposure: built.eventExposure,
     maxExposureObserved: built.maxExposureObserved,
     eligibleUniqueEvents: built.eligibleUniqueEvents,
-    message: `Generated ${readyOrShortfall}/${stamped.length} daily bet slip(s) from ${built.eligibleUniqueEvents} unique verified match(es) (max ${built.maxExposureObserved}/2 slips per match).`,
+    message: `Generated ${readyOrShortfall}/${stamped.length} daily bet slip(s) from ${built.eligibleUniqueEvents} unique verified match(es) (${protectedTierKeys.size} protected, max ${built.maxExposureObserved}/${params.maxEventExposure ?? 2} slips per match).`,
   };
 }
 

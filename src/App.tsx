@@ -129,18 +129,37 @@ export default function App() {
     }
   }, []);
 
+  const fetchStatusOnly = useCallback(async () => {
+    try {
+      const statusRes = await fetch('/api/status');
+      if (!statusRes.ok) return;
+      const s = (await statusRes.json()) as SystemStatusResponse;
+      const wasActive = runningPipeline || status.isPipelineRunning || Boolean(status.activeJob);
+      const nowActive = s.isPipelineRunning || Boolean(s.activeJob);
+      setStatus(s);
+      setRunningPipeline(nowActive);
+      // Only re-fetch heavy daily predictions & diagnostics once when a job finishes.
+      if (wasActive && !nowActive) {
+        void fetchDashboardData();
+      }
+    } catch {
+      // Keep current state on transient status poll failures
+    }
+  }, [runningPipeline, status.isPipelineRunning, status.activeJob, fetchDashboardData]);
+
   useEffect(() => {
     void fetchDashboardData();
   }, [fetchDashboardData]);
 
-  // Automatically poll while a durable background job is running so UI shows progress and populates on completion
+  // Poll ONLY lightweight /api/status every 6s while a job is running (never pull 1 MB+ predictions/diagnostics in a loop).
   useEffect(() => {
     if (!runningPipeline && !status.isPipelineRunning && !status.activeJob) return;
     const timer = window.setInterval(() => {
-      void fetchDashboardData();
-    }, 2000);
+      if (document.hidden) return;
+      void fetchStatusOnly();
+    }, 6000);
     return () => window.clearInterval(timer);
-  }, [runningPipeline, status.isPipelineRunning, status.activeJob, fetchDashboardData]);
+  }, [runningPipeline, status.isPipelineRunning, status.activeJob, fetchStatusOnly]);
 
   const handleRunAnalysis = async (overridePasscode?: string) => {
     if (runningPipeline || status.isPipelineRunning) return;

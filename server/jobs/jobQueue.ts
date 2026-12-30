@@ -215,17 +215,16 @@ export async function recoverStaleRunningJobs(nowMs: number = Date.now()): Promi
   const nowIso = new Date(nowMs).toISOString();
   const expired = await db
     .prepare(
-      `SELECT * FROM background_jobs
+      `SELECT id, attempt, max_attempts FROM background_jobs
        WHERE status = 'RUNNING' AND lock_expires_at IS NOT NULL AND lock_expires_at < ?`
     )
     .all(nowIso);
 
   let recovered = 0;
   for (const row of expired) {
-    const job = mapJobRow(row);
     const transition = classifyExpiredRunningJob({
-      attempt: job.attempt,
-      maxAttempts: job.maxAttempts,
+      attempt: Number(row.attempt ?? 0),
+      maxAttempts: Number(row.max_attempts ?? 2),
       nowMs,
     });
     const res = await db
@@ -243,7 +242,7 @@ export async function recoverStaleRunningJobs(nowMs: number = Date.now()): Promi
         nowIso,
         transition.nextStatus,
         nowIso,
-        job.id,
+        String(row.id),
         nowIso
       );
     if (res.changes > 0) recovered += 1;
@@ -466,7 +465,15 @@ export async function getActiveBackgroundJob(jobTypes?: BackgroundJobType[]): Pr
 export async function listRecentBackgroundJobs(limit: number = 25): Promise<BackgroundJobRecord[]> {
   await ensureDurableJobsSchema();
   const rows = await db
-    .prepare('SELECT * FROM background_jobs ORDER BY created_at DESC LIMIT ?')
+    .prepare(
+      `SELECT id, job_type, date_key, idempotency_key, status,
+              '{}' AS payload_json, checkpoint_json,
+              progress_percent, current_stage, processed_items, total_items,
+              attempt, max_attempts, run_after, lock_owner, lock_expires_at,
+              result_summary, error_message, created_at, started_at, finished_at, updated_at
+       FROM background_jobs
+       ORDER BY created_at DESC LIMIT ?`
+    )
     .all(limit);
   return rows.map(mapJobRow);
 }

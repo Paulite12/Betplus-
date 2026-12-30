@@ -118,3 +118,40 @@ test('computePerformanceSummary tracks Brier score, log loss, sample sufficiency
   assert.equal(v23.settledNonVoid, 1);
   assert.deepEqual(v23.evaluationPeriod, { fromDate: '2026-11-28', toDate: '2026-11-28' });
 });
+
+test('computePerformanceSummary computes byOddsRange and rejectedOutcomeAudit including missed winners', () => {
+  const allItems: AnalyzedPrediction[] = [
+    makePred({ id: 'pub_low', decision: 'PUBLISHED', odds: 1.22, status: 'WON' }),
+    makePred({ id: 'pub_mid', decision: 'PUBLISHED', odds: 1.75, status: 'LOST' }),
+    makePred({ id: 'pub_high', decision: 'PUBLISHED', odds: 3.1, status: 'WON' }),
+    makePred({ id: 'rej_win', decision: 'REJECTED', confidence: 'REJECTED', odds: 2.2, status: 'WON' }),
+    makePred({ id: 'rej_loss', decision: 'REJECTED', confidence: 'REJECTED', odds: 1.9, status: 'LOST' }),
+    makePred({ id: 'risky_loss', decision: 'RISKY', confidence: 'HIGH RISK', odds: 2.5, status: 'LOST' }),
+    makePred({ id: 'src_win', decision: 'SOURCE_ONLY', confidence: 'SOURCE ONLY', odds: 1.5, status: 'WON' }),
+  ];
+
+  const summary = computePerformanceSummary(allItems, allItems);
+  assert.ok(summary.byOddsRange && summary.byOddsRange.length === 3);
+  assert.equal(summary.byOddsRange.find((r) => r.key === '< 1.30')?.won, 1);
+  assert.equal(summary.byOddsRange.find((r) => r.key === '1.60 – 1.99')?.lost, 1);
+  assert.equal(summary.byOddsRange.find((r) => r.key === '3.00+')?.won, 1);
+
+  assert.ok(summary.rejectedOutcomeAudit && summary.rejectedOutcomeAudit.length === 3);
+  const rejRow = summary.rejectedOutcomeAudit.find((r) => r.decision === 'REJECTED')!;
+  assert.equal(rejRow.total, 2);
+  assert.equal(rejRow.settledNonVoid, 2);
+  assert.equal(rejRow.won, 1);
+  assert.equal(rejRow.lost, 1);
+  assert.equal(rejRow.winRate, 50);
+  assert.equal(rejRow.roiPercent, 10); // (+1.2 - 1.0) / 2 = +10%
+  assert.match(rejRow.missedWinnersNote, /inspect filter strictness/i);
+
+  const riskyRow = summary.rejectedOutcomeAudit.find((r) => r.decision === 'RISKY / HIGH RISK')!;
+  assert.equal(riskyRow.lost, 1);
+  assert.equal(riskyRow.roiPercent, -100);
+
+  const srcRow = summary.rejectedOutcomeAudit.find((r) => r.decision === 'SOURCE_ONLY')!;
+  assert.equal(srcRow.won, 1);
+  assert.equal(srcRow.roiPercent, 50);
+});
+

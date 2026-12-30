@@ -520,6 +520,75 @@ export function PerformanceView() {
         <BreakdownTable title="Performance by Source Website" rows={data.bySource} />
         <BreakdownTable title="Performance by Sport" rows={data.bySport} />
         <BreakdownTable title="Performance by Market Type" rows={data.byMarket} />
+        <BreakdownTable title="Performance by Odds Range" rows={data.byOddsRange ?? []} />
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Rejected &amp; Excluded Predictions Audit (Counterfactual)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Tracks settled outcomes of excluded, risky, and source-only predictions to surface missed winners versus avoided losses.
+            </p>
+          </div>
+          {(data.rejectedOutcomeAudit ?? []).length === 0 ? (
+            <div className="p-6 text-sm text-slate-500 dark:text-slate-400">
+              No excluded prediction audit rows recorded yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-100 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Excluded Tier</th>
+                    <th className="px-2 py-2 font-medium text-right">Total</th>
+                    <th className="px-2 py-2 font-medium text-right">Settled</th>
+                    <th className="px-2 py-2 font-medium text-right">Won</th>
+                    <th className="px-2 py-2 font-medium text-right">Lost</th>
+                    <th className="px-2 py-2 font-medium text-right">Win %</th>
+                    <th className="px-2 py-2 font-medium text-right">ROI</th>
+                    <th className="px-4 py-2 font-medium">Audit Note</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(data.rejectedOutcomeAudit ?? []).map((row) => (
+                    <tr key={row.decision} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-2 font-medium text-slate-900 dark:text-slate-100">
+                        {row.decision}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums">{row.total}</td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums">{row.settledNonVoid}</td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {row.won}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums text-rose-700 dark:text-rose-400">
+                        {row.lost}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono font-semibold tabular-nums">
+                        {row.winRate !== null ? `${row.winRate.toFixed(1)}%` : '—'}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono font-semibold tabular-nums ${
+                          row.roiPercent === null
+                            ? 'text-slate-400'
+                            : row.roiPercent >= 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-700 dark:text-rose-400'
+                        }`}
+                      >
+                        {row.roiPercent !== null
+                          ? `${row.roiPercent >= 0 ? '+' : ''}${row.roiPercent.toFixed(1)}%`
+                          : '—'}
+                      </td>
+                      <td className="px-4 py-2 text-slate-600 dark:text-slate-300">
+                        {row.missedWinnersNote}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
         <BreakdownTable title="Performance by Competition (Top 25)" rows={(data.byCompetition ?? []).slice(0, 25)} />
         <BreakdownTable title="Daily Historical Performance" rows={data.byDate} />
       </div>

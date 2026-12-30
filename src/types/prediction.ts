@@ -512,6 +512,17 @@ export interface PerformanceBreakdownRow {
   };
 }
 
+export interface RejectedOutcomeAuditRow {
+  decision: string;
+  total: number;
+  settledNonVoid: number;
+  won: number;
+  lost: number;
+  winRate: number | null;
+  roiPercent: number | null;
+  missedWinnersNote: string;
+}
+
 export interface PerformanceSummary {
   overall: {
     totalPredictions: number;
@@ -532,9 +543,11 @@ export interface PerformanceSummary {
   byCompetition: PerformanceBreakdownRow[];
   bySource: PerformanceBreakdownRow[];
   byMarket: PerformanceBreakdownRow[];
+  byOddsRange?: PerformanceBreakdownRow[];
   byConfidence: PerformanceBreakdownRow[];
   byDate: Array<PerformanceBreakdownRow & { displayDate: string }>;
   byModelVersion: PerformanceBreakdownRow[];
+  rejectedOutcomeAudit?: RejectedOutcomeAuditRow[];
   calibrationBuckets: Array<{
     bucketLabel: string;
     count: number;

@@ -189,3 +189,41 @@ test('resolves country-prefixed generic league titles via explicit adapterSectio
   );
 });
 
+test('resolves 2026-12-26 UK/Austrian competitions and prevents League One cross-sport duplicates', () => {
+  for (const competition of [
+    'Wales: Cymru Premier',
+    'Wales: Cymru South',
+    'Northern Ireland: NORTHERN IRELAND: NIFL Championship',
+    'England: National League South',
+    'England: League One',
+    'Scotland: Championship',
+  ]) {
+    assert.equal(
+      classifySportAndCompetition({ competition }).sport,
+      'Football',
+      `${competition} should classify as Football`
+    );
+  }
+
+  assert.equal(
+    classifySportAndCompetition({
+      competition: 'Austria: Superliga',
+      homeTeam: 'Traiskirchen Lions',
+      awayTeam: 'Graz UBSC',
+    }).sport,
+    'Basketball'
+  );
+
+  // Bogus non-goal adapterSectionSport on England: League One with Over 0.5 Goals must NOT leak as Basketball/Table Tennis/Volleyball
+  for (const bogusSport of ['Basketball', 'Table Tennis', 'Volleyball']) {
+    const res = classifySportAndCompetition({
+      adapterSectionSport: bogusSport,
+      competition: 'England: League One',
+      homeTeam: 'Oxford Utd',
+      awayTeam: 'Plymouth',
+      rawMarket: 'Over 0.5 Goals',
+      rawSelection: 'Over 0.5 Goals',
+    });
+    assert.notEqual(res.sport, bogusSport, `England: League One Over 0.5 Goals must not classify as ${bogusSport}`);
+  }
+});

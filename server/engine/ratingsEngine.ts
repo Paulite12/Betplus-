@@ -7,7 +7,8 @@ import { isPostgresConfigured, postgresDb as db } from '../postgresDb';
 import { ensureRatingsSchema } from '../migrations/ratingsStore';
 
 export const DEFAULT_RATINGS_MAX_AGE_DAYS = 120;
-const RATINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+const RATINGS_CACHE_TTL_MS = 60 * 60 * 1000;
+const RATINGS_SUMMARY_CACHE_TTL_MS = 15 * 60 * 1000;
 
 export function getRatingsMaxAgeDays(): number {
   const raw = process.env.RATINGS_MAX_AGE_DAYS;
@@ -53,9 +54,11 @@ export interface RatingPoolIndex {
 }
 
 let cachedPool: RatingPoolIndex | null = null;
+let cachedLeagueSummary: { data: RatingsLeagueSummary[]; expiresAt: number } | null = null;
 
 export function invalidateRatingsCache(): void {
   cachedPool = null;
+  cachedLeagueSummary = null;
 }
 
 export function normalizeStrictName(raw: string): string {
@@ -1210,8 +1213,17 @@ async function runRefreshEntityRatings(options?: {
   return { results, summary };
 }
 
-export async function getRatingsLeagueSummary(): Promise<RatingsLeagueSummary[]> {
+export async function getRatingsLeagueSummary(opts?: {
+  forceRefresh?: boolean;
+}): Promise<RatingsLeagueSummary[]> {
   if (!isPostgresConfigured()) return [];
+  if (
+    !opts?.forceRefresh &&
+    cachedLeagueSummary &&
+    Date.now() < cachedLeagueSummary.expiresAt
+  ) {
+    return cachedLeagueSummary.data;
+  }
   try {
     const maxAgeDays = getRatingsMaxAgeDays();
     const todayIso = new Date().toISOString().slice(0, 10);
@@ -1245,7 +1257,7 @@ export async function getRatingsLeagueSummary(): Promise<RatingsLeagueSummary[]>
       matchRows.map((r) => [String(r.league_key), Number(r.matches_applied ?? 0)])
     );
 
-    return entityRows.map((r) => ({
+    const result = entityRows.map((r) => ({
       sport: String(r.sport),
       leagueKey: String(r.league_key),
       entitiesCount: Number(r.entities_count ?? 0),
@@ -1256,6 +1268,8 @@ export async function getRatingsLeagueSummary(): Promise<RatingsLeagueSummary[]>
       maxAgeDays,
       sourceLicense: String(r.source_license || ''),
     }));
+    cachedLeagueSummary = { data: result, expiresAt: Date.now() + RATINGS_SUMMARY_CACHE_TTL_MS };
+    return result;
   } catch (err) {
     console.warn('[ratings] getRatingsLeagueSummary warning:', err instanceof Error ? err.message : err);
     return [];

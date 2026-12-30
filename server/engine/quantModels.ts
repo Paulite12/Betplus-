@@ -713,16 +713,21 @@ export function evaluateCandidateQuantitative(params: {
       }
     }
 
-    // Informational market breakdown (strictly metadata, no pick-swapping or synthetic odds)
+    // Informational market breakdown across the full Football market spectrum
+    // (including higher-odds markets like Draw (X), Over 2.5, BTTS Yes/No — strictly metadata,
+    // no silent pick-swapping and zero fabricated synthetic odds)
     const candidateAlts: Array<{ market: string; selection: string; prob: number }> = [
       { market: 'Match Winner', selection: `${cand.homeTeam} Win (1)`, prob: poissonMatrix.homeWin },
+      { market: 'Match Result (1X2)', selection: 'Draw (X)', prob: poissonMatrix.draw },
       { market: 'Match Winner', selection: `${cand.awayTeam} Win (2)`, prob: poissonMatrix.awayWin },
       { market: 'Double Chance', selection: `1X (${cand.homeTeam} or Draw)`, prob: poissonMatrix.dc1X },
       { market: 'Double Chance', selection: `X2 (Draw or ${cand.awayTeam})`, prob: poissonMatrix.dcX2 },
+      { market: 'Double Chance', selection: `12 (${cand.homeTeam} or ${cand.awayTeam})`, prob: poissonMatrix.dc12 },
       { market: 'Over 1.5 Goals', selection: 'Over 1.5 Goals', prob: poissonMatrix.over15 },
       { market: 'Over 2.5 Goals', selection: 'Over 2.5 Goals', prob: poissonMatrix.over25 },
       { market: 'Under 3.5 Goals', selection: 'Under 3.5 Goals', prob: poissonMatrix.under35 },
       { market: 'Both Teams To Score', selection: 'BTTS Yes (GG)', prob: poissonMatrix.bttsYes },
+      { market: 'Both Teams To Score', selection: 'BTTS No (NG)', prob: poissonMatrix.bttsNo },
     ];
 
     if (hasStandingsOrForm) {
@@ -732,17 +737,26 @@ export function evaluateCandidateQuantitative(params: {
           alt.selection.toLowerCase() === cand.selection.toLowerCase();
         const oddsUsed = isSource ? cand.bestOdds : null;
         const ev = oddsUsed ? Number((alt.prob * oddsUsed - 1).toFixed(4)) : null;
+        const edgePct = ev !== null ? ` · EV ${(ev * 100).toFixed(1)}%` : '';
+        const riskAdjustedScore = Number(
+          (alt.prob + (ev !== null && ev > 0 ? Math.min(0.15, ev * 0.5) : 0)).toFixed(4)
+        );
         alternativeOptions.push({
           market: alt.market,
           selection: alt.selection,
           estimatedProbability: alt.prob,
           odds: oddsUsed,
           expectedValue: ev,
-          riskAdjustedScore: Number(alt.prob.toFixed(4)),
+          riskAdjustedScore,
           isSourceProposed: isSource,
-          note: `Poisson prob ${(alt.prob * 100).toFixed(1)}% (λ=${poissonMatrix.lambdaHome}/${poissonMatrix.lambdaAway})`,
+          note: `Poisson prob ${(alt.prob * 100).toFixed(1)}% (λ=${poissonMatrix.lambdaHome}/${poissonMatrix.lambdaAway})${edgePct}`,
         });
       }
+      alternativeOptions.sort(
+        (a, b) =>
+          Number(b.isSourceProposed) - Number(a.isSourceProposed) ||
+          b.riskAdjustedScore - a.riskAdjustedScore
+      );
     } else {
       // Do not expose alternatives derived only from generic league priors as fixture probabilities.
       poissonMatrix = undefined;

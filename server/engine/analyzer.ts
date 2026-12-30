@@ -738,9 +738,18 @@ export async function analyzeCandidates(
       confidence: effectiveConfidence,
       decision: effectiveDecision,
       decisionReason,
-      supportingEvidence: isSourceCalibratedTierB && sourceCalibration
-        ? [sourceCalibration.reason, ...quant.signals]
-        : quant.signals,
+      supportingEvidence: (() => {
+        const base =
+          isSourceCalibratedTierB && sourceCalibration
+            ? [sourceCalibration.reason, ...quant.signals]
+            : [...quant.signals];
+        if (cand.sourceIds.length >= 2) {
+          base.push(
+            `Repeated across ${cand.sourceIds.length} source sites — treated as one research lead only (no source-count probability boost).`
+          );
+        }
+        return base;
+      })(),
       riskFactors: quant.risks,
       analyticalExplanation,
       mainRiskWarning,

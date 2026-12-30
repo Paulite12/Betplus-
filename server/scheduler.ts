@@ -659,14 +659,14 @@ export async function runScheduledResultsCheck(targetDateKey?: string): Promise<
 }
 
 async function executeClaimedJob(job: BackgroundJobRecord): Promise<void> {
-  const leaseMs = 150_000;
+  const leaseMs = 180_000;
   const heartbeatInterval = setInterval(() => {
     void heartbeatBackgroundJob({
       jobId: job.id,
       workerId: WORKER_ID,
       leaseMs,
     }).catch(() => undefined);
-  }, 30_000);
+  }, 60_000);
 
   try {
     if (job.jobType === 'DAILY_SCAN' || job.jobType === 'SOURCE_RETRY') {
@@ -866,9 +866,11 @@ export function kickBackgroundWorker(): void {
 export function startBackgroundWorkerLoop(): void {
   if (!isPostgresConfigured()) return;
   if (workerTimer) return;
+  // Idle fallback poll every 60s instead of 4s (cuts idle DB egress/queries by ~93%).
+  // Newly enqueued jobs wake the worker immediately via kickBackgroundWorker().
   workerTimer = setInterval(() => {
     void processNextBackgroundJob();
-  }, 4000);
+  }, 60_000);
   // Immediately recover any stale running jobs on boot and check queue
   kickBackgroundWorker();
 }

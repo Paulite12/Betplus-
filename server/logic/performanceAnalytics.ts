@@ -2,6 +2,7 @@ import type {
   AnalyzedPrediction,
   PerformanceBreakdownRow,
   PerformanceSummary,
+  RejectedOutcomeAuditRow,
 } from '../../src/types/prediction';
 import { formatLagosDisplayDate, normalizeConfidenceTier } from './marketMath';
 
@@ -171,6 +172,20 @@ export function computePerformanceSummary(
   );
   const bySource = buildPerformanceBreakdown(items, (x) => x.sourceNames, minimumSampleThreshold);
   const byMarket = buildPerformanceBreakdown(items, (x) => [x.market], minimumSampleThreshold);
+  const oddsRangeOrder = ['< 1.30', '1.30 – 1.59', '1.60 – 1.99', '2.00 – 2.99', '3.00+', 'No Odds'];
+  const getOddsRangeLabel = (odds: number | null | undefined): string => {
+    if (typeof odds !== 'number' || !Number.isFinite(odds) || odds <= 1) return 'No Odds';
+    if (odds < 1.3) return '< 1.30';
+    if (odds < 1.6) return '1.30 – 1.59';
+    if (odds < 2.0) return '1.60 – 1.99';
+    if (odds < 3.0) return '2.00 – 2.99';
+    return '3.00+';
+  };
+  const byOddsRange = buildPerformanceBreakdown(
+    items,
+    (x) => [getOddsRangeLabel(x.odds)],
+    minimumSampleThreshold
+  ).sort((a, b) => oddsRangeOrder.indexOf(a.key) - oddsRangeOrder.indexOf(b.key));
   const tierOrder = ['VERY STRONG', 'STRONG', 'MODERATE', 'HIGH RISK', 'SOURCE ONLY', 'REJECTED'];
   const byConfidence = buildPerformanceBreakdown(
     allItems,
@@ -187,6 +202,57 @@ export function computePerformanceSummary(
     (x) => [x.modelVersion],
     minimumSampleThreshold
   );
+
+  // Counterfactual audit of excluded/non-published predictions to measure missed winners vs avoided losses
+  const auditGroups: Array<{ label: string; filter: (x: AnalyzedPrediction) => boolean }> = [
+    { label: 'REJECTED', filter: (x) => x.decision === 'REJECTED' },
+    {
+      label: 'RISKY / HIGH RISK',
+      filter: (x) =>
+        x.decision === 'RISKY' ||
+        (x.decision !== 'PUBLISHED' &&
+          x.decision !== 'REJECTED' &&
+          normalizeConfidenceTier(x.confidence) === 'HIGH RISK'),
+    },
+    { label: 'SOURCE_ONLY', filter: (x) => x.decision === 'SOURCE_ONLY' },
+  ];
+  const rejectedOutcomeAudit: RejectedOutcomeAuditRow[] = auditGroups.map((g) => {
+    const sub = allItems.filter(g.filter);
+    const w = sub.filter((x) => x.status === 'WON').length;
+    const l = sub.filter((x) => x.status === 'LOST').length;
+    const snv = w + l;
+    const winRateVal = snv > 0 ? Number(((w / snv) * 100).toFixed(1)) : null;
+    const withOdds = sub.filter(
+      (x) => (x.status === 'WON' || x.status === 'LOST') && x.odds && x.odds > 1
+    );
+    const roiVal =
+      withOdds.length > 0
+        ? Number(
+            (
+              (withOdds.reduce((acc, x) => acc + (x.status === 'WON' ? (x.odds as number) - 1 : -1), 0) /
+                withOdds.length) *
+              100
+            ).toFixed(1)
+          )
+        : null;
+    let missedWinnersNote = 'Awaiting settled scores for counterfactual audit.';
+    if (snv > 0) {
+      missedWinnersNote =
+        roiVal !== null && roiVal > 0
+          ? `${w} won vs ${l} lost (${roiVal > 0 ? '+' : ''}${roiVal.toFixed(1)}% flat ROI) — inspect filter strictness.`
+          : `${w} won vs ${l} lost${roiVal !== null ? ` (${roiVal >= 0 ? '+' : ''}${roiVal.toFixed(1)}% flat ROI)` : ''} — filter avoided losses on average.`;
+    }
+    return {
+      decision: g.label,
+      total: sub.length,
+      settledNonVoid: snv,
+      won: w,
+      lost: l,
+      winRate: winRateVal,
+      roiPercent: roiVal,
+      missedWinnersNote,
+    };
+  });
 
   const bucketDefs = [
     { label: '< 45%', min: 0, max: 0.45 },
@@ -388,9 +454,11 @@ export function computePerformanceSummary(
     byCompetition,
     bySource,
     byMarket,
+    byOddsRange,
     byConfidence,
     byDate,
     byModelVersion,
+    rejectedOutcomeAudit,
     calibrationBuckets,
     sourceComparison,
     betpulseVsSources,
